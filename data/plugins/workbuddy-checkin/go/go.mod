@@ -1,6 +1,6 @@
 module github.com/router-for-me/CLIProxyAPI/v8/data/plugins/workbuddy-checkin/go
 
-go 1.27.0
+go 1.27.1
 
 require (
 	github.com/router-for-me/CLIProxyAPI/v8 v8.0.0

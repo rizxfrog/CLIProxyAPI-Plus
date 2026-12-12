@@ -1,9 +1,16 @@
 package executor
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
 func TestTraeSSEDoneEmitsRawJSONOnly(t *testing.T) {
@@ -67,5 +74,77 @@ func TestTraeToolCallFunctionCallMapsToOpenAIFunction(t *testing.T) {
 	call := chunk.Choices[0].Delta.ToolCalls[0]
 	if call.Function.Name != "bash" || call.Function.Arguments != `{"command":"printf hi"}` {
 		t.Fatalf("tool function = %+v", call.Function)
+	}
+}
+
+func TestTraeSSEErrorEventBecomesTerminalError(t *testing.T) {
+	state := newTraeSSEState("deepseek-v4.1-flash")
+	frames := state.dispatchEvent("error", `{"code":4011,"message":"We're sorry, your requests have exceeded the rate limit."}`)
+	if len(frames) != 0 {
+		t.Fatalf("error event frames = %d, want 0", len(frames))
+	}
+	if state.err == nil {
+		t.Fatal("error event did not set terminal error")
+	}
+	status, ok := state.err.(interface{ StatusCode() int })
+	if !ok || status.StatusCode() != http.StatusTooManyRequests {
+		t.Fatalf("status = %v, want 429", state.err)
+	}
+	if !strings.Contains(state.err.Error(), "code=4011") {
+		t.Fatalf("error message = %q, want upstream code", state.err.Error())
+	}
+}
+
+func TestTraeExecuteStreamSurfacesUpstreamErrorEvent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: error\ndata: {\"code\":4011,\"message\":\"We're sorry, your requests have exceeded the rate limit.\"}\n\n"))
+	}))
+	defer server.Close()
+
+	executor := NewTraeExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{
+		"api_key":  "test-token",
+		"base_url": server.URL,
+	}}
+	req := cliproxyexecutor.Request{
+		Model:   "deepseek-v4.1-flash",
+		Payload: []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`),
+	}
+
+	streamResult, errStream := executor.ExecuteStream(context.Background(), auth, req, cliproxyexecutor.Options{})
+	if errStream != nil {
+		t.Fatalf("ExecuteStream() error = %v", errStream)
+	}
+	var streamErr error
+	var payloads int
+	for chunk := range streamResult.Chunks {
+		if chunk.Err != nil {
+			streamErr = chunk.Err
+			continue
+		}
+		if len(chunk.Payload) > 0 {
+			payloads++
+		}
+	}
+	if streamErr == nil {
+		t.Fatal("stream chunk error = nil, want upstream error propagated")
+	}
+	status, ok := streamErr.(interface{ StatusCode() int })
+	if !ok || status.StatusCode() != http.StatusTooManyRequests {
+		t.Fatalf("stream error status = %v, want 429", streamErr)
+	}
+	if payloads != 0 {
+		t.Fatalf("payload chunks = %d, want error to be the first and only chunk", payloads)
+	}
+
+	_, errExecute := executor.Execute(context.Background(), auth, req, cliproxyexecutor.Options{})
+	if errExecute == nil {
+		t.Fatal("Execute() error = nil, want upstream error propagated")
+	}
+	statusExec, okExec := errExecute.(interface{ StatusCode() int })
+	if !okExec || statusExec.StatusCode() != http.StatusTooManyRequests {
+		t.Fatalf("Execute() error status = %v, want 429", errExecute)
 	}
 }

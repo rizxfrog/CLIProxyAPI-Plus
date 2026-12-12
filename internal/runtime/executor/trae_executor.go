@@ -213,6 +213,12 @@ func (e *TraeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 				return false
 			}
 		}
+		emitErr := func(err error) {
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: err}:
+			case <-ctx.Done():
+			}
+		}
 
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, 1_048_576)
@@ -224,12 +230,17 @@ func (e *TraeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 					return
 				}
 			}
+			if state.err != nil {
+				emitErr(state.err)
+				return
+			}
 		}
 		if errScan := scanner.Err(); errScan != nil {
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: fmt.Errorf("trae executor: read stream: %w", errScan)}:
-			case <-ctx.Done():
-			}
+			emitErr(fmt.Errorf("trae executor: read stream: %w", errScan))
+			return
+		}
+		if state.err != nil {
+			emitErr(state.err)
 			return
 		}
 		for _, frame := range state.finishFrames() {
@@ -615,6 +626,48 @@ type traeStatusError struct {
 func (e traeStatusError) Error() string   { return e.msg }
 func (e traeStatusError) StatusCode() int { return e.code }
 
+// traeUpstreamError builds a terminal error from a SOLO SSE "error" event. The
+// upstream returns HTTP 200 and reports failures (e.g. quota exhaustion) only in
+// the stream, so callers must translate the event into a real error status.
+func traeUpstreamError(raw map[string]any) error {
+	var code int64
+	switch v := raw["code"].(type) {
+	case float64:
+		code = int64(v)
+	case string:
+		if parsed, errParse := strconv.ParseInt(strings.TrimSpace(v), 10, 64); errParse == nil {
+			code = parsed
+		}
+	}
+	msg, _ := raw["message"].(string)
+	if strings.TrimSpace(msg) == "" {
+		if v, ok := raw["msg"].(string); ok {
+			msg = v
+		}
+	}
+	return traeStatusError{
+		code: traeUpstreamStatusCode(code, msg),
+		msg:  fmt.Sprintf("trae error code=%d msg=%s", code, msg),
+	}
+}
+
+// traeUpstreamStatusCode maps a SOLO error code to an HTTP status. 4011 is the
+// quota/rate-limit signal; 4001 is an invalid-parameter rejection. Anything
+// unrecognised is treated as an upstream gateway failure.
+func traeUpstreamStatusCode(code int64, msg string) int {
+	switch code {
+	case 4011:
+		return http.StatusTooManyRequests
+	case 4001:
+		return http.StatusBadRequest
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "rate limit") || strings.Contains(lower, "exceeded") {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadGateway
+}
+
 // traeSSEState parses SOLO SSE lines and emits OpenAI chat.completion chunks.
 type traeSSEState struct {
 	id       string
@@ -628,8 +681,11 @@ type traeSSEState struct {
 
 	roleEmitted bool
 	finished    bool
-	toolCalls   map[int]map[string]any
-	toolOrder   []int
+	// err holds a terminal upstream error event (e.g. rate limit). It must be
+	// surfaced as a StreamChunk error, never rendered as assistant content.
+	err       error
+	toolCalls map[int]map[string]any
+	toolOrder []int
 }
 
 func newTraeSSEState(model string) *traeSSEState {
@@ -713,11 +769,9 @@ func (s *traeSSEState) dispatchEvent(event, dataLine string) [][]byte {
 		s.finished = true
 		return [][]byte{s.streamFrame(map[string]any{}, finish)}
 	case "error":
-		code, _ := raw["code"].(float64)
-		msg, _ := raw["message"].(string)
-		return [][]byte{s.streamFrame(map[string]any{
-			"content": fmt.Sprintf("trae error code=%d msg=%s", int64(code), msg),
-		}, "stop")}
+		s.finished = true
+		s.err = traeUpstreamError(raw)
+		return nil
 	}
 	return nil
 }
