@@ -14,12 +14,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -151,7 +153,7 @@ func (c *Client) BuildLoginURLWithIdentity(machineID, deviceID string) (*LoginUR
 		machineID = generated
 	}
 	if deviceID == "" {
-		generated, errDevice := randomHex(16)
+		generated, errDevice := randomAhaDeviceID()
 		if errDevice != nil {
 			return nil, fmt.Errorf("trae: generate device id: %w", errDevice)
 		}
@@ -409,6 +411,21 @@ func mustRandomHex(bytesCount int) string {
 		panic(err)
 	}
 	return value
+}
+
+// randomAhaDeviceID generates a device id with the shape the desktop client
+// registers: a decimal value inside the range the SOLO agent gateway accepts.
+// The gateway answers code=4011 to anything else, including the hex id this
+// login used to mint, so the range has to stay below maxAhaDeviceID.
+func randomAhaDeviceID() (string, error) {
+	var buf [8]byte
+	if _, errRead := rand.Read(buf[:]); errRead != nil {
+		return "", errRead
+	}
+	// Spread across [10^15, maxAhaDeviceID) so the id is always 16 digits and
+	// always accepted.
+	span := uint64(maxAhaDeviceID - 1_000_000_000_000_000)
+	return strconv.FormatUint(1_000_000_000_000_000+binary.BigEndian.Uint64(buf[:])%span, 10), nil
 }
 
 func parseJSONObject(raw string) (map[string]any, error) {

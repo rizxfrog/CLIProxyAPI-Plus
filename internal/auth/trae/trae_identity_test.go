@@ -58,14 +58,23 @@ func TestBuildLoginURLWithIdentityUsesProvidedValues(t *testing.T) {
 	}
 }
 
-func TestBuildLoginURLGeneratesHexIdentity(t *testing.T) {
+func TestBuildLoginURLGeneratesUsableIdentity(t *testing.T) {
 	client := NewClient(nil)
 	login, errBuild := client.BuildLoginURL()
 	if errBuild != nil {
 		t.Fatalf("BuildLoginURL error: %v", errBuild)
 	}
-	if len(login.MachineID) != 32 || len(login.DeviceID) != 32 {
-		t.Fatalf("generated identity should be hex32, got machine=%q device=%q", login.MachineID, login.DeviceID)
+	// The machine id stays hex32, but the device id must have the AHA shape the
+	// SOLO agent gateway accepts: 16 decimal digits. A hex device id makes the
+	// gateway answer code=4011 to every chat request.
+	if len(login.MachineID) != 32 {
+		t.Fatalf("machine id should be hex32, got %q", login.MachineID)
+	}
+	if len(login.DeviceID) != 16 {
+		t.Fatalf("device id should be 16 digits, got %q", login.DeviceID)
+	}
+	if got := DeviceHeaderID(login.DeviceID); got != login.DeviceID {
+		t.Fatalf("generated device id %q is not accepted as X-Device-Id", login.DeviceID)
 	}
 	if strings.TrimSpace(login.State) == "" {
 		t.Fatal("state should not be empty")

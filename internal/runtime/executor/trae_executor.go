@@ -553,7 +553,10 @@ func traeCredentialsFromAuth(auth *cliproxyauth.Auth) traeAuthCredentials {
 		creds.apiHost = strings.TrimSpace(auth.Attributes["base_url"])
 		creds.uid = strings.TrimSpace(auth.Attributes["uid"])
 		creds.machineID = strings.TrimSpace(auth.Attributes["machine_id"])
-		creds.deviceID = strings.TrimSpace(auth.Attributes["device_id"])
+		creds.deviceID = traeauth.DeviceHeaderID(auth.Attributes["x-device-id"])
+		if creds.deviceID == "" {
+			creds.deviceID = traeauth.DeviceHeaderID(auth.Attributes["device_id"])
+		}
 	}
 	if auth.Metadata != nil {
 		if v, ok := auth.Metadata["access_token"].(string); ok && strings.TrimSpace(v) != "" {
@@ -571,8 +574,10 @@ func traeCredentialsFromAuth(auth *cliproxyauth.Auth) traeAuthCredentials {
 		if v, ok := auth.Metadata["machine_id"].(string); ok && strings.TrimSpace(v) != "" {
 			creds.machineID = strings.TrimSpace(v)
 		}
-		if v, ok := auth.Metadata["device_id"].(string); ok && strings.TrimSpace(v) != "" {
-			creds.deviceID = strings.TrimSpace(v)
+		if v, ok := auth.Metadata["x-device-id"].(string); ok && traeauth.DeviceHeaderID(v) != "" {
+			creds.deviceID = traeauth.DeviceHeaderID(v)
+		} else if v, ok := auth.Metadata["device_id"].(string); ok && traeauth.DeviceHeaderID(v) != "" {
+			creds.deviceID = traeauth.DeviceHeaderID(v)
 		}
 	}
 	if creds.apiHost == "" {

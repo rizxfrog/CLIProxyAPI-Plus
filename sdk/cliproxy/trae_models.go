@@ -208,8 +208,23 @@ func traeAgentHeaders(auth *coreauth.Auth) traeauth.AgentHeaders {
 		AccessToken: traeCredentialValue(auth, "access_token", "api_key"),
 		UID:         traeCredentialValue(auth, "uid"),
 		MachineID:   traeCredentialValue(auth, "machine_id"),
-		DeviceID:    traeCredentialValue(auth, "device_id"),
+		DeviceID:    traeDeviceID(auth),
 	}
+}
+
+// traeDeviceID resolves the device id the SOLO gateway accepts.
+//
+// The credential written by this provider's OAuth login carries two: device_id
+// is the 32-character hex id the login generated, x-device-id is the AHA
+// device id the desktop client registered. Only the latter is accepted as
+// X-Device-Id, so it wins when present and well-formed.
+func traeDeviceID(auth *coreauth.Auth) string {
+	for _, key := range []string{"x-device-id", "device_id"} {
+		if id := traeauth.DeviceHeaderID(traeCredentialValue(auth, key)); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 // traeCredentialValue reads a credential field from metadata first, then from

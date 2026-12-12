@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,9 +87,54 @@ func ApplyDesktopHeaders(req *http.Request, id AgentHeaders) {
 	if machineID := strings.TrimSpace(id.MachineID); machineID != "" {
 		req.Header.Set("X-Machine-Id", machineID)
 	}
-	if deviceID := strings.TrimSpace(id.DeviceID); deviceID != "" {
+	if deviceID := DeviceHeaderID(id.DeviceID); deviceID != "" {
 		req.Header.Set("X-Device-Id", deviceID)
 	}
+}
+
+// DeviceHeaderID returns the device id to send as X-Device-Id, or "" when the
+// credential has none the gateway will accept.
+//
+// The SOLO agent gateway only accepts the AHA device id: an all-digit value
+// below maxAhaDeviceID. Anything else - including the 32-character hex id this
+// provider's OAuth login used to generate - is treated as an unregistered
+// device and answered with code=4011, "your requests have exceeded the rate
+// limit", even on an idle account.
+//
+// Verified against the live gateway with one credential and one body, varying
+// only this header (the accepted and rejected probes were repeated in both
+// orders, so the split is the value, not the request sequence): 4155037439418569
+// and 4503599627370494 -> event:done, 4503599627370495 (2^52-1),
+// 4505000000000001, 5555555555555555 and 9007199254740990 -> 4011, and the
+// 32-char hex id and its decimal form -> 4011.
+func DeviceHeaderID(deviceID string) string {
+	trimmed := strings.TrimSpace(deviceID)
+	if !isAhaDeviceID(trimmed) {
+		return ""
+	}
+	return trimmed
+}
+
+// maxAhaDeviceID is the first value the gateway rejects. The boundary is
+// 2^52-1: 4503599627370494 is accepted and 4503599627370495 is not.
+const maxAhaDeviceID = 1<<52 - 1
+
+// isAhaDeviceID reports whether value has the shape the desktop client sends:
+// at most 16 ASCII digits holding a number below maxAhaDeviceID.
+func isAhaDeviceID(value string) bool {
+	if value == "" || len(value) > 16 {
+		return false
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	parsed, errParse := strconv.ParseUint(value, 10, 64)
+	if errParse != nil {
+		return false
+	}
+	return parsed < maxAhaDeviceID
 }
 
 // Model is one routable model from the gateway catalogue. ID is the upstream
