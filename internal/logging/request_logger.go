@@ -5,6 +5,7 @@ package logging
 
 import (
 	"fmt"
+	"io"
 	"path/filepath"
 	"time"
 
@@ -15,13 +16,58 @@ const (
 	WebsocketTimelineSourceContextKey    = "WEBSOCKET_TIMELINE_SOURCE"
 	APIRequestSourceContextKey           = "API_REQUEST_SOURCE"
 	DeferredAPIRequestContextKey         = "DEFERRED_API_REQUEST"
+	DeferredAPIResponseContextKey        = "DEFERRED_API_RESPONSE"
 	APIResponseSourceContextKey          = "API_RESPONSE_SOURCE"
+	APIResponseSnapshotterContextKey     = "API_RESPONSE_SNAPSHOTTER"
 	APIResponseCapturedContextKey        = "API_RESPONSE_CAPTURED"
 	APIWebsocketTimelineSourceContextKey = "API_WEBSOCKET_TIMELINE_SOURCE"
 )
 
+// APIResponseSnapshotter renders and closes a request-scoped in-memory upstream
+// response buffer safely across asynchronous stream workers and response finalization.
+type APIResponseSnapshotter interface {
+	// SnapshotAPIResponse returns a copy of the aggregated upstream response log bytes.
+	SnapshotAPIResponse() []byte
+	// Close marks the buffer closed so late asynchronous stream writes become no-ops.
+	Close()
+}
+
 // DeferredAPIRequest builds an upstream request log only when an error log needs it.
 type DeferredAPIRequest func() []byte
+
+// DeferredAPIRequestRenderer formats an upstream request log on demand,
+// supporting both streaming WriteTo output and contiguous byte rendering.
+type DeferredAPIRequestRenderer interface {
+	Render() []byte
+	io.WriterTo
+}
+
+// NonStreamingLogInput holds all fields for a non-streaming request log entry,
+// including optional streaming writers to avoid materializing large bodies in memory.
+type NonStreamingLogInput struct {
+	URL                        string
+	Method                     string
+	RequestHeaders             map[string][]string
+	RequestBody                []byte
+	RequestBodyWriter          io.WriterTo
+	StatusCode                 int
+	ResponseHeaders            map[string][]string
+	Response                   []byte
+	WebsocketTimeline          []byte
+	WebsocketTimelineSource    *FileBodySource
+	APIRequest                 []byte
+	APIRequestSource           *FileBodySource
+	APIRequestWriter           io.WriterTo
+	APIResponse                []byte
+	APIResponseSource          *FileBodySource
+	APIWebsocketTimeline       []byte
+	APIWebsocketTimelineSource *FileBodySource
+	APIResponseErrors          []*interfaces.ErrorMessage
+	Force                      bool
+	RequestID                  string
+	RequestTimestamp           time.Time
+	APIResponseTimestamp       time.Time
+}
 
 // RequestLogger defines the interface for logging HTTP requests and responses.
 // It provides methods for logging both regular and streaming HTTP request/response cycles.

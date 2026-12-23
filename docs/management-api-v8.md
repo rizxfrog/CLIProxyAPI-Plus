@@ -12,6 +12,21 @@ Send `Authorization: Bearer <management-key>` or `X-Management-Key: <management-
 OAuth callbacks validate a pending login state and do not require a management-key
 header. Home mode disables local management endpoints for both versions.
 
+Authenticated management responses include `X-CPA-SERVER-ID` when an identity
+is available, including on v0 routes that use the management key. Cross-origin
+clients can read the header. Authentication failures, CORS preflights, OAuth
+callbacks without key authentication, and non-management routes do not expose it.
+
+`GET /v8/management/server/server-id` returns the active server identity:
+
+```json
+{"server-id":"20fb88e4-73ab-44db-b5b5-4e7120ba3368"}
+```
+
+The endpoint and its header use the same authenticated request snapshot. The
+identity is distinct from the Home node identifier: Home config updates do not
+replace the local runtime identity.
+
 ## Configuration endpoints
 
 All paths below are relative to `/v8/management`.
@@ -19,13 +34,38 @@ All paths below are relative to `/v8/management`.
 | Path | Methods | Description |
 | --- | --- | --- |
 | `/config` | GET, PUT, PATCH | Read, replace, or merge the complete configuration as JSON. |
-| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. |
+| `/config.yaml` | GET, PUT | Read or replace the complete configuration as YAML. Pass `?raw=true` on GET to read the exact stored file bytes untouched. |
 | `/config/<section>/<field>` | GET, PUT, PATCH, DELETE | Read or modify a section or field using its path in the v8 tree. |
 
 GET renders the persisted configuration in the v8 layout without migrating the
-file or adding omitted runtime defaults. Successful v8 configuration writes save
-the latest layout; reads and rejected writes leave the file unchanged.
-Historical v8 paths and request bodies remain accepted as aliases.
+file or adding omitted runtime defaults. Pass `raw=true` (or `raw=1`) to
+`GET /config.yaml` to return the exact stored configuration file bytes without
+v8 projection, migration, comment rewriting, or YAML re-encoding. Successful v8
+configuration writes save the latest layout; reads and rejected writes leave the
+file unchanged. Historical v8 paths and request bodies remain accepted as
+aliases.
+
+`server.server-id` is a nonzero, hyphenated UUID. Successful v8 writes trim and
+lowercase an explicit UUID. If the resulting identity is missing, null, blank,
+or invalid, the write saves a fresh UUIDv4. For example, deleting
+`/config/server/server-id` rotates the identity, while an unrelated PATCH keeps
+an existing valid ID. Include the current ID when using a full replacement if
+clients should continue to see the same deployment. Successful writes return
+`status`, `config-version`, and the saved `server-id`; the response header matches
+the saved value. A read-only configuration without an explicit ID can show its
+process-local ID in the read view without persisting it. Set an explicit UUID
+if a read-only deployment needs the same ID across restarts.
+
+Only the first YAML document supplies runtime settings. JSON and path writes
+preserve the remaining documents byte-for-byte; YAML PUT replaces the complete
+stream and preserves the trailing documents supplied in that request. Invalid
+YAML in any document rejects the write without modifying the file.
+
+Configuration GET responses and successful writes return a strong `ETag` for
+the exact stored bytes. Use it as `If-Match` to guard against lost updates. A
+stale conditional write returns `412 Precondition Failed`; an unconditional
+write whose file snapshot changes during processing returns `409 Conflict`.
+Re-read the configuration before retrying either response.
 
 JSON writes accept the value directly, without a `{ "value": ... }` envelope.
 PUT replaces its target. PATCH merges objects and replaces lists and scalars.
@@ -64,6 +104,48 @@ The Home-owned revision fields
 `credentials.concurrency.observation-barrier-revision`, and `plugins.auth-revision`
 cannot be changed through these endpoints.
 
+### Weighted routing with session affinity
+
+Set `routing.strategy` to `weighted-round-robin` to use per-credential integer
+`weight` values (default `1`, maximum `1000000`; non-positive values are excluded).
+With `routing.session-affinity` enabled, sticky requests, parent inheritance,
+Guardian selections, and LCP matches also consume weighted credits without moving
+existing bindings. New or reselected sessions favor under-served credentials
+within the same eligible credential set. For example, with weights `3:1`, four
+sticky requests to the second credential can be compensated by twelve new
+requests to the first when both remain eligible.
+
+Different priority tiers, transport preferences, and retry/cooldown candidate
+sets keep separate credits; returning to a set resumes its retained credits.
+Pinned requests account against the eligible pool before pinning, within the
+pinned credential's priority tier and transport class, even when session affinity
+is disabled. Pinned and ordinary requests share the same weighted credits. A
+lower-priority binding never shifts the request ratio among higher-priority credentials.
+
+Settled credits are capped at ±32 times the eligible pool total, so request
+ratios are approximate rather than guaranteed. While reservations are in flight,
+committed balances can temporarily exceed the cap; their pending offsets remain
+intact until the pool settles, including when the last reservation rolls back. Sticky requests still use their binding at
+the cap, but stop adding compensation when their full credit delta cannot fit.
+New sessions continue repaying debt and earning credit, so excessive sticky
+traffic does not starve smaller-weight peers.
+
+Credits are local to the CPA process and reset on restart, selector replacement,
+or bounded pool-cache eviction. Concurrent selections see pending credit; local
+selection/binding success confirms it, while failure releases it. In Home mode,
+scheduling and credit accounting remain owned by Home. With matching CPA and Home
+versions, retained WebSocket responses (including Codex duplex successors) report
+`home_selection.reused` through usage so Home can charge later turns without
+redispatching or acquiring another concurrency slot. The scheduling model is
+carried separately from the upstream model. First-turn primary usage does not
+charge again. Split additional-model billing records (such as image usage) carry
+`home_selection.additional` and never add scheduling charges, even when they have
+independent execution IDs. Each reused execution is charged once through primary
+usage; redelivery of that execution ID is deduplicated.
+Compensation arrives after completion and uses Home's current eligible
+pool and API-key permissions, so it remains approximate. Old peers ignore the
+optional metadata; missing usage cannot compensate a reused turn.
+
 ### Codex multi-agent configuration migration
 
 `client.codex.optimize-multi-agent-v2` is the sole runtime setting. Loading older
@@ -88,9 +170,11 @@ retain the corresponding business operation's fields.
 | Path | Methods | Description |
 | --- | --- | --- |
 | `/config/upstream/<provider>` | GET, PUT, PATCH, DELETE | Manage shared provider settings. |
+| `/server/server-id` | GET | Get the active deployment UUID. |
 | `/server/latest-version` | GET | Get latest release information. |
 | `/requests/api-call` | POST | Make an authenticated upstream call. |
 | `/routing/cooldown/reset` | POST | Clear credential cooldown. |
+| `/routing/session-affinity` | DELETE | Release session-affinity bindings for one `session_id` or one credential (`auth_index` / `name`). |
 | `/routing/model-definitions/<channel>` | GET | Get model definitions. |
 | `/automation/checkin/providers` | GET | List supported check-in protocols, defaults, and protected request headers. |
 | `/automation/checkin/status?provider=<id>` | GET | Read in-memory daily plans and results, optionally filtered by provider. |
@@ -120,9 +204,10 @@ retain the corresponding business operation's fields.
 | `/codearts-auth-callback` | POST | Submit a pasted CodeArts callback URL or code. |
 | `/floatboat-auth-callback` | POST | Submit a pasted FloatBoat callback URL. |
 | `/web-login/qwen-web` | POST | Acquire and store a Qwen Web browser session. |
-| `/plugins` | GET | List installed plugins. |
+| `/plugins` | GET | List installed plugins (registered entries include runtime `priority`, `fused`, `artifact_sha256`, `runtime_generation`, and active `management_routes`; disabled or fused plugins advertise empty `management_routes`). |
 | `/plugins/<id>` | DELETE | Delete a plugin. |
-| `/plugins/store` | GET | List the plugin store. |
+| `/plugin-routes/<id>/<subpath>` | GET, POST, PUT, PATCH, DELETE, HEAD | Atomically invoke a plugin-owned management route (`/v0/management/<subpath>`) using a dedicated prefix isolated from core `/v8/management/*`, `/v0/management/*`, and `<provider>-auth-url`; requires `X-CPA-Plugin-Generation` (per-process monotonic positive integer with random startup offset) and accepts optional `X-CPA-Plugin-SHA256` (64-char hex digest, recommended to verify binary identity across restarts). (`OPTIONS` is handled by global CORS preflight.) |
+| `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
 
@@ -181,6 +266,15 @@ Outcomes distinguish `success`, `already_done`, `unavailable`, `failed`, and
 `blocked`; only the first two set `completed=true`. A business-unavailable result
 uses the failed phase without claiming success. Cross-midnight results do not
 complete another business date without matching upstream date evidence.
+## Credential model aliases
+
+`POST /credentials` and `PATCH /credentials/fields` accept `model_aliases` as an
+array of objects or `null`. The canonical field takes precedence over the legacy
+`model-aliases` spelling. For example, `[{"name":"upstream","alias":"public","force-mapping":true}]`
+routes `public` to `upstream`. Use JSON booleans for `fork`, `force-mapping` and
+`openapi`. Invalid types and nested alias patches are rejected before saving
+the credential. Patching the field with `[]` or `null` clears the override.
+Aliases in `models`, plugin defaults and global rules can still apply.
 
 ## OAuth
 
@@ -188,7 +282,7 @@ The login URL is shared by all providers. Set the required `provider` query
 parameter to `claude`, `codex`, `antigravity`, `kimi`, `kimi-ai`,
 `codebuddy-cn`, `codebuddy-ai`, `minimax`, `minimax-cn`, `qoder-cn`,
 `qoder-ai`, `xai`, `trae`, `cline`, `xiaohuanxiong`, `codearts`, `devin`,
-`meta`, `floatboat`, or a registered plugin provider ID. For example:
+`google-ultra`, `copilot`, `meta`, `floatboat`, or a registered plugin provider ID. For example:
 
 ```http
 GET /v8/management/oauth/auth-url?provider=codex
@@ -270,19 +364,24 @@ Content-Type: application/json
 ```
 
 The v8 callback also accepts `state`, `code`, and `client_id` directly as POST JSON
-fields or GET query parameters. SIWC requires the **issued** `client_id` from the
-callback; the authorization URL's `dynamic_agent_client` is not a substitute.
-Error callbacks can supply `error` instead of `code` and `client_id`. Conflicting
-parameters are rejected. The target, PKCE verifier, device ID, and redirect URI
-are retained on the server and cannot be changed by a callback. Callback values
-are handed directly to the SIWC session rather than written to legacy callback
-files. Neither callbacks nor status responses return tokens.
+fields or GET query parameters. Initial SIWC binding requires the **issued**
+`client_id` from the callback; the authorization URL's `dynamic_agent_client` is
+not a substitute. When rebinding a credential that already stores an issued
+`siwc.client_id`, the server reuses that registration on the authorization URL
+(without `agent_name_hint`), accepts callbacks that omit `client_id` or return the
+same `client_id`, and rejects callbacks with a different `client_id` without
+exchanging tokens. Error callbacks can supply `error` instead of `code` and
+`client_id`. Conflicting parameters are rejected. The target, PKCE verifier, device
+ID, saved client ID, and redirect URI are retained on the server and cannot be
+changed by a callback. Callback values are handed directly to the SIWC session
+rather than written to legacy callback files. Neither callbacks nor status responses
+return tokens.
 
 Poll `GET /oauth/status?state=<state>` until `ok` or `error`. `wait` means binding
 has not completed, including while tokens are being exchanged. Success means the
 new `siwc` partition and `use_siwc=true` have been saved and published to the auth
 manager. Other credential fields are retained. Rebinding explicitly replaces the
-SIWC partition and reuses a valid existing device ID.
+SIWC partition while reusing a valid existing device ID and issued client ID.
 
 `DELETE /oauth/session?state=<state>` cancels a pending binding. Cancellation that
 wins the commit gate prevents saving a late token response; cancellation after
@@ -322,9 +421,45 @@ The v0 callback and credential-list contracts are unchanged. SIWC activation,
 unbinding, and standalone SIWC credential creation are not separate management
 operations in this release.
 
+## Session affinity release
+
+Release session-affinity bindings without restarting the server or interrupting
+in-flight requests:
+
+- Release one session:
+  ```http
+  DELETE /v8/management/routing/session-affinity?session_id=<session_id>
+  Authorization: Bearer <management-key>
+  ```
+- Release every binding held by one credential (by `auth_index` or `name`):
+  ```http
+  DELETE /v8/management/routing/session-affinity?auth_index=<auth_index>
+  Authorization: Bearer <management-key>
+  ```
+  ```http
+  DELETE /v8/management/routing/session-affinity?name=<credential_name>
+  Authorization: Bearer <management-key>
+  ```
+
+Parameter rules and response semantics:
+
+- `session_id` and credential selectors (`auth_index` / `name`) are mutually
+  exclusive. Passing neither or both returns `400 Bad Request`.
+- In credential mode, an unknown credential returns `404 Not Found`.
+- Releasing a session (or credential) with no active bindings is idempotent and
+  returns `200 OK` with `"removed": 0`.
+- When `routing.session-affinity` is disabled, the endpoint returns `200 OK`
+  with `"active": false` and `"removed": 0` (credential lookup still validates
+  that the target exists).
+- Requests already in flight are unaffected and cannot restore a released
+  binding; subsequent requests for released sessions re-select under current
+  priorities.
+
 ## v0 compatibility
 
-The `/v0/management` endpoints keep their original paths and payloads, including
+The `/v0/management` endpoints keep their original paths and payloads. In
+particular, `GET /v0/management/config` does not add `server-id` to its JSON.
+Existing contracts include
 provider-specific OAuth login URLs, callbacks, status queries, and cancellation.
 For example, `GET /v0/management/codex-auth-url` and
 `GET /v8/management/oauth/auth-url?provider=codex` start the same login flow.

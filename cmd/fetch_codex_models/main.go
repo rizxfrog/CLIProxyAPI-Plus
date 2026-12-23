@@ -18,7 +18,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -29,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -41,14 +41,16 @@ import (
 )
 
 const (
-	codexModelsBaseURL       = "https://chatgpt.com/backend-api/codex"
-	codexModelsPath          = "/models"
-	defaultClientVersion     = "0.159.0"
-	defaultCodexUserAgent    = "codex_cli_rs/0.159.0 (Mac OS 26.3.1; arm64) iTerm.app/3.6.9"
-	defaultCodexOriginator   = "codex_cli_rs"
-	accessTokenRefreshLeeway = 30 * time.Second
-	baselineModelSlug        = "gpt-5.5"
-	baselineModelVisibility  = "list"
+	codexModelsBaseURL           = "https://chatgpt.com/backend-api/codex"
+	codexModelsPath              = "/models"
+	defaultClientVersion         = "0.177.1"
+	defaultCodexUserAgent        = "codex_cli_rs/0.177.1 (Mac OS 26.3.1; arm64) iTerm.app/3.6.9"
+	defaultCodexOriginator       = "codex_cli_rs"
+	accessTokenRefreshLeeway     = 30 * time.Second
+	baselineModelSlug            = "gpt-5.5"
+	baselineModelVisibility      = "list"
+	baselineMinimalClientVersion = "0.124.0"
+	baselinePriorityServiceTier  = "priority"
 )
 
 func init() {
@@ -197,7 +199,12 @@ func ensureAccessToken(ctx context.Context, store *sdkauth.FileTokenStore, auth 
 		return "", false, fmt.Errorf("missing access_token and refresh_token")
 	}
 
+	journal, errJournal := store.RefreshJournalFor(auth)
+	if errJournal != nil {
+		return "", false, errJournal
+	}
 	svc := codexauth.NewCodexAuthWithProxyURL(nil, auth.ProxyURL)
+	svc.SetRefreshJournal(journal)
 	tokenData, errRefresh := svc.RefreshTokensWithRetry(ctx, refreshToken, 3)
 	if errRefresh != nil {
 		return "", false, errRefresh
@@ -332,15 +339,21 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 			}
 			rawModified = true
 		}
+		if modChanged, errMod := sanitizeBaselineInputModalities(rawDoc, modelRaw, fmt.Sprintf("models.%d.", i)); errMod != nil {
+			return nil, 0, fmt.Errorf("failed to sanitize %s input_modalities: %w", baselineModelSlug, errMod)
+		} else if modChanged {
+			rawModified = true
+		}
 	}
 
 	count := len(payload.Models)
 	if !foundBaseline {
-		cloneDoc := ojson.NewDoc(payload.Models[0])
+		templateRaw := selectBaselineTemplateModel(payload.Models)
+		cloneDoc := ojson.NewDoc(templateRaw)
 		if errSet := cloneDoc.Set("slug", baselineModelSlug); errSet != nil {
 			return nil, 0, fmt.Errorf("failed to set %s slug on cloned model: %w", baselineModelSlug, errSet)
 		}
-		visResult := ojson.GetBytesNoCopy(payload.Models[0], "visibility")
+		visResult := ojson.GetBytesNoCopy(templateRaw, "visibility")
 		if visResult.Type != ojson.String || visResult.Str != baselineModelVisibility {
 			if errSet := cloneDoc.Set("visibility", baselineModelVisibility); errSet != nil {
 				return nil, 0, fmt.Errorf("failed to set %s visibility on cloned model: %w", baselineModelSlug, errSet)
@@ -350,6 +363,7 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 			path  string
 			value any
 		}{
+			{path: "minimal_client_version", value: baselineMinimalClientVersion},
 			{path: "tool_mode", value: "direct"},
 			{path: "use_responses_lite", value: false},
 			{path: "supports_reasoning_effort_updates", value: false},
@@ -357,6 +371,9 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 			if errSet := cloneDoc.Set(reset.path, reset.value); errSet != nil {
 				return nil, 0, fmt.Errorf("failed to set %s %s on cloned model: %w", baselineModelSlug, reset.path, errSet)
 			}
+		}
+		if _, errMod := sanitizeBaselineInputModalities(cloneDoc, templateRaw, ""); errMod != nil {
+			return nil, 0, fmt.Errorf("failed to sanitize %s input_modalities on cloned model: %w", baselineModelSlug, errMod)
 		}
 		if errSet := rawDoc.SetRawBytes("models.-1", cloneDoc.Bytes()); errSet != nil {
 			return nil, 0, fmt.Errorf("failed to append %s model: %w", baselineModelSlug, errSet)
@@ -369,6 +386,110 @@ func ensureBaselineModel(raw []byte) ([]byte, int, error) {
 	}
 
 	return raw, count, nil
+}
+
+// selectBaselineTemplateModel chooses the best source model to clone when
+// synthesizing the gpt-5.5 baseline entry, prioritizing visibility ("list"),
+// API support (supported_in_api), and the "priority" service tier in that
+// order. If no candidate advertises "priority", it falls back to the highest
+// scoring visible/API-supported model (and finally models[0]).
+func selectBaselineTemplateModel(models []json.RawMessage) json.RawMessage {
+	best := models[0]
+	bestScore := -1
+	for _, modelRaw := range models {
+		score := 0
+		visResult := ojson.GetBytesNoCopy(modelRaw, "visibility")
+		if visResult.Type == ojson.String && strings.TrimSpace(visResult.Str) == baselineModelVisibility {
+			score += 4
+		}
+		apiResult := ojson.GetBytesNoCopy(modelRaw, "supported_in_api")
+		if apiResult.Type == ojson.True {
+			score += 2
+		}
+		if hasPriorityServiceTier(modelRaw) {
+			score++
+		}
+		if score > bestScore {
+			best = modelRaw
+			bestScore = score
+			if bestScore == 7 {
+				return best
+			}
+		}
+	}
+	return best
+}
+
+// sanitizeBaselineInputModalities restricts a baseline model entry's
+// input_modalities to Codex-supported modalities ("text" and "image") and
+// removes supports_image_detail_original when "image" is absent.
+func sanitizeBaselineInputModalities(doc *ojson.Doc, modelRaw json.RawMessage, prefix string) (bool, error) {
+	modsResult := ojson.GetBytesNoCopy(modelRaw, "input_modalities")
+	if !modsResult.IsArray() {
+		return false, nil
+	}
+
+	filtered := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	needsModalitiesUpdate := false
+	hasImage := false
+	modsResult.ForEach(func(_, item ojson.Result) bool {
+		if item.Type != ojson.String {
+			needsModalitiesUpdate = true
+			return true
+		}
+		modality := strings.ToLower(strings.TrimSpace(item.Str))
+		if modality != item.Str {
+			needsModalitiesUpdate = true
+		}
+		switch modality {
+		case "text", "image":
+			if _, dup := seen[modality]; dup {
+				needsModalitiesUpdate = true
+				return true
+			}
+			seen[modality] = struct{}{}
+			filtered = append(filtered, modality)
+			if modality == "image" {
+				hasImage = true
+			}
+		default:
+			needsModalitiesUpdate = true
+		}
+		return true
+	})
+
+	modified := false
+	if needsModalitiesUpdate {
+		if errSet := doc.Set(prefix+"input_modalities", filtered); errSet != nil {
+			return false, errSet
+		}
+		modified = true
+	}
+	if !hasImage && ojson.GetBytesNoCopy(modelRaw, "supports_image_detail_original").Exists() {
+		if errDel := doc.Delete(prefix + "supports_image_detail_original"); errDel != nil {
+			return false, errDel
+		}
+		modified = true
+	}
+	return modified, nil
+}
+
+func hasPriorityServiceTier(modelRaw json.RawMessage) bool {
+	tiers := ojson.GetBytesNoCopy(modelRaw, "service_tiers")
+	if !tiers.IsArray() {
+		return false
+	}
+	found := false
+	tiers.ForEach(func(_, tier ojson.Result) bool {
+		id := tier.Get("id")
+		if id.Type == ojson.String && strings.TrimSpace(id.Str) == baselinePriorityServiceTier {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func codexModelsURL(clientVersion string) (string, error) {

@@ -3,30 +3,32 @@ package interactions
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
 type StreamState struct {
-	Started         bool
-	Finished        bool
-	Completed       bool
-	Done            bool
-	ActiveStepOpen  bool
-	PendingUsage    ojson.Result
-	HasPendingUsage bool
-	UsageAfterSeen  bool
-	ID              string
-	StepID          string
-	ActiveStepType  string
-	ActiveStepIndex int
-	StepIndex       int
+	Started          bool
+	Finished         bool
+	Completed        bool
+	Done             bool
+	ActiveStepOpen   bool
+	PendingUsage     ojson.Result
+	HasPendingUsage  bool
+	UsageAfterSeen   bool
+	ID               string
+	StepID           string
+	ActiveStepType   string
+	ActiveStepIndex  int
+	StepIndex        int
+	HasFunctionCall  bool
+	LastFinishReason string
 }
 
 func ConvertInteractionsRequestToGemini(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
@@ -50,6 +52,7 @@ func convertInteractionsRequestToGemini(modelName string, inputRawJSON []byte, s
 	copyInteractionsServiceTierDoc(outDoc, root)
 	contentItems := translatorcommon.NewRawArrayItems(root.Get("input.#").Int())
 	errInput := appendInteractionsInput(&contentItems, root.Get("input"))
+	contentItems = translatorcommon.MergeAdjacentGeminiUserContents(contentItems)
 	translatorcommon.SetRawArrayItemsDoc(outDoc, "contents", contentItems)
 	return outDoc.Bytes(), errInput
 }
@@ -67,12 +70,9 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 	outDoc := ojson.NewDocString(`{"model":"","input":[]}`)
 	_ = outDoc.Set("model", modelName)
 	copyGeminiSystemInstructionToInteractionsDoc(outDoc, root)
-	if root.Get("generationConfig").Exists() {
-		converted := convertCamelCaseKeysToSnakeCase([]byte(root.Get("generationConfig").Raw))
-		_ = outDoc.SetRawBytes("generation_config", converted)
-		normalizeGeminiThinkingConfigForInteractionsDoc(outDoc, util.ParseGJSONBytesNoCopy(converted))
-	}
+	copyGeminiGenerationConfigToInteractionsDoc(outDoc, root)
 	copyGeminiToolsToInteractionsDoc(outDoc, root)
+	copyGeminiToolConfigToInteractionsDoc(outDoc, root)
 	inputItems := translatorcommon.NewRawArrayItems(root.Get("contents.#").Int())
 	root.Get("contents").ForEach(func(_, content ojson.Result) bool {
 		role := content.Get("role").String()
@@ -82,17 +82,46 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 		}
 		// Counts what this turn sends; empty text is not sendable.
 		sendable := 0
+		var pendingThoughtSummary [][]byte
+		flushPendingThought := func(sig string) {
+			if len(pendingThoughtSummary) == 0 && sig == "" {
+				return
+			}
+			stepDoc := ojson.NewDocString(`{"type":"thought"}`)
+			if sig != "" {
+				_ = stepDoc.Set("signature", sig)
+			}
+			if len(pendingThoughtSummary) > 0 {
+				translatorcommon.SetRawArrayItemsDoc(stepDoc, "summary", pendingThoughtSummary)
+			}
+			inputItems = append(inputItems, stepDoc.Bytes())
+			pendingThoughtSummary = nil
+		}
 		content.Get("parts").ForEach(func(_, part ojson.Result) bool {
 			if fc := part.Get("functionCall"); fc.Exists() {
-				for _, step := range geminiPartToInteractionsSteps(part) {
-					if len(step) > 0 {
-						inputItems = append(inputItems, step)
-						sendable++
+				mergedPendingSig := false
+				if len(pendingThoughtSummary) > 0 {
+					if fcSig := interactionsThoughtSignature(part); fcSig != "" {
+						flushPendingThought(fcSig)
+						mergedPendingSig = true
+					} else {
+						flushPendingThought("")
 					}
+				}
+				for _, step := range geminiPartToInteractionsSteps(part) {
+					if len(step) == 0 {
+						continue
+					}
+					if mergedPendingSig && ojson.GetBytesNoCopy(step, "type").String() == "thought" {
+						continue
+					}
+					inputItems = append(inputItems, step)
+					sendable++
 				}
 				return true
 			}
-			if fr := part.Get("functionResponse"); fr.Exists() {
+			if fr := translatorcommon.GeminiPartFunctionResponse(part); fr.Exists() {
+				flushPendingThought("")
 				for _, step := range geminiPartToInteractionsSteps(part) {
 					if len(step) > 0 {
 						inputItems = append(inputItems, step)
@@ -102,6 +131,15 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 				return true
 			}
 			if text := part.Get("text"); text.Exists() && text.String() == "" {
+				if role == "model" {
+					if sig := interactionsThoughtSignature(part); sig != "" {
+						flushPendingThought(sig)
+						return true
+					}
+					if part.Get("thought").Bool() && len(pendingThoughtSummary) > 0 {
+						return true
+					}
+				}
 				for _, step := range geminiPartToInteractionsSteps(part) {
 					if len(step) > 0 {
 						inputItems = append(inputItems, step)
@@ -111,22 +149,37 @@ func convertGeminiRequestToInteractions(modelName string, inputRawJSON []byte, s
 			}
 			item := geminiPartToInteractionsContent(part)
 			if len(item) == 0 {
-				if role != "model" && geminiPartFileData(part).Exists() {
+				if role == "model" {
+					if sig := interactionsThoughtSignature(part); sig != "" {
+						flushPendingThought(sig)
+					}
+				} else if geminiPartFileData(part).Exists() {
 					drops.Drop("fileData")
 				}
 				return true
 			}
-			currentStepType := stepType
 			if part.Get("thought").Bool() && role == "model" {
-				currentStepType = "thought"
+				pendingThoughtSummary = append(pendingThoughtSummary, item)
+				if sig := interactionsThoughtSignature(part); sig != "" {
+					flushPendingThought(sig)
+				}
+				sendable++
+				return true
 			}
+			flushPendingThought("")
 			stepDoc := ojson.NewDocString(`{"type":"","content":[]}`)
-			_ = stepDoc.Set("type", currentStepType)
+			_ = stepDoc.Set("type", stepType)
 			translatorcommon.SetRawArrayItemsDoc(stepDoc, "content", [][]byte{item})
 			inputItems = append(inputItems, stepDoc.Bytes())
+			if role == "model" {
+				if sig := interactionsThoughtSignature(part); sig != "" {
+					inputItems = append(inputItems, geminiThoughtStepJSON(sig, ""))
+				}
+			}
 			sendable++
 			return true
 		})
+		flushPendingThought("")
 		if role != "model" {
 			drops.EndTurn(sendable)
 		}
@@ -209,6 +262,118 @@ func normalizeGeminiThinkingConfigForInteractionsDoc(outDoc *ojson.Doc, genCfg o
 	}
 }
 
+func copyGeminiGenerationConfigToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
+	genCfg := root.Get("generationConfig")
+	if !genCfg.Exists() {
+		genCfg = root.Get("generation_config")
+	}
+	if !genCfg.Exists() {
+		return
+	}
+	converted := convertCamelCaseKeysToSnakeCase([]byte(genCfg.Raw))
+	_ = outDoc.SetRawBytes("generation_config", converted)
+	normalizeGeminiThinkingConfigForInteractionsDoc(outDoc, util.ParseGJSONBytesNoCopy(converted))
+	normalizeGeminiResponseFormatForInteractionsDoc(outDoc, genCfg)
+}
+
+func normalizeGeminiResponseFormatForInteractionsDoc(outDoc *ojson.Doc, genCfg ojson.Result) {
+	if outDoc == nil || !genCfg.Exists() {
+		return
+	}
+
+	var modalities []string
+	seenModalities := make(map[string]bool)
+	mods := firstExistingPath(genCfg, []string{"responseModalities", "response_modalities"})
+	if mods.Exists() && mods.IsArray() {
+		mods.ForEach(func(_, mod ojson.Result) bool {
+			normalized := strings.ToLower(strings.TrimSpace(mod.String()))
+			if normalized == "" || seenModalities[normalized] {
+				return true
+			}
+			seenModalities[normalized] = true
+			modalities = append(modalities, normalized)
+			return true
+		})
+	}
+
+	imageCfg := firstExistingPath(genCfg, []string{"imageConfig", "image_config"})
+	hasImageCfg := imageCfg.Exists() && imageCfg.IsObject()
+	mimeType := strings.TrimSpace(firstExistingPath(genCfg, []string{"responseMimeType", "response_mime_type"}).String())
+	schema := firstExistingPath(genCfg, []string{"responseJsonSchema", "response_json_schema", "responseSchema", "response_schema"})
+	hasTextFormat := mimeType != "" || schema.Exists()
+
+	if len(modalities) > 0 || hasImageCfg || hasTextFormat {
+		buildImageEntry := func() []byte {
+			entryDoc := ojson.NewDocString(`{"type":"image"}`)
+			if hasImageCfg && len(imageCfg.Map()) > 0 {
+				converted := convertCamelCaseKeysToSnakeCase([]byte(imageCfg.Raw))
+				util.ParseGJSONBytesNoCopy(converted).ForEach(func(key, value ojson.Result) bool {
+					k := strings.TrimSpace(key.String())
+					if k == "" || k == "type" {
+						return true
+					}
+					_ = entryDoc.SetRaw(k, value.Raw)
+					return true
+				})
+			}
+			return entryDoc.Bytes()
+		}
+
+		buildTextEntry := func() []byte {
+			entryDoc := ojson.NewDocString(`{"type":"text"}`)
+			if mimeType != "" {
+				_ = entryDoc.Set("mime_type", mimeType)
+			}
+			if schema.Exists() {
+				_ = entryDoc.SetRaw("schema", util.NormalizeJSONSchemaNumericConstraints(schema.Raw))
+			}
+			return entryDoc.Bytes()
+		}
+
+		var entries [][]byte
+		addedImage := false
+		addedText := false
+		for _, mod := range modalities {
+			switch mod {
+			case "image":
+				entries = append(entries, buildImageEntry())
+				addedImage = true
+			case "text":
+				entries = append(entries, buildTextEntry())
+				addedText = true
+			default:
+				entryDoc := ojson.NewDocString(`{"type":""}`)
+				_ = entryDoc.Set("type", mod)
+				entries = append(entries, entryDoc.Bytes())
+			}
+		}
+		if hasTextFormat && !addedText {
+			entries = append(entries, buildTextEntry())
+		}
+		if hasImageCfg && !addedImage {
+			entries = append(entries, buildImageEntry())
+		}
+		if len(entries) == 1 {
+			_ = outDoc.SetRawBytes("response_format", entries[0])
+		} else if len(entries) > 1 {
+			translatorcommon.SetRawArrayItemsDoc(outDoc, "response_format", entries)
+		}
+	}
+
+	for _, path := range []string{
+		"generation_config.response_modalities",
+		"generation_config.image_config",
+		"generation_config.response_mime_type",
+		"generation_config.response_schema",
+		"generation_config.response_json_schema",
+	} {
+		_ = util.DeleteJSONDocIfExists(outDoc, path)
+	}
+	if genNode := outDoc.Get("generation_config"); genNode.Exists() && genNode.IsObject() && len(genNode.Map()) == 0 {
+		_ = outDoc.Delete("generation_config")
+	}
+}
+
 func firstExistingPath(root ojson.Result, paths []string) ojson.Result {
 	for _, path := range paths {
 		if value := root.Get(path); value.Exists() {
@@ -216,6 +381,37 @@ func firstExistingPath(root ojson.Result, paths []string) ojson.Result {
 		}
 	}
 	return ojson.Result{}
+}
+
+func firstNonNullPath(root ojson.Result, paths []string) ojson.Result {
+	for _, path := range paths {
+		if value := root.Get(path); value.Exists() && value.Type != ojson.Null {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
+func firstObjectPath(root ojson.Result, paths []string) ojson.Result {
+	for _, path := range paths {
+		if value := root.Get(path); value.Exists() && value.IsObject() {
+			return value
+		}
+	}
+	return ojson.Result{}
+}
+
+func buildInteractionsFunctionToolFromGemini(node ojson.Result) []byte {
+	entryDoc := ojson.NewDocString(`{"type":"function","name":""}`)
+	_ = entryDoc.Set("name", node.Get("name").String())
+	if desc := node.Get("description"); desc.Exists() {
+		_ = entryDoc.Set("description", desc.String())
+	}
+	if params := firstNonNullPath(node, []string{"parametersJsonSchema", "parameters_json_schema", "parameters"}); params.Exists() {
+		_ = entryDoc.SetRaw("parameters", params.Raw)
+		normalizeGeminiFunctionParametersJSONSchemaDoc(entryDoc, "parameters")
+	}
+	return entryDoc.Bytes()
 }
 
 func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
@@ -227,61 +423,24 @@ func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	normalized := make([]map[string]any, 0)
+	var normalizedItems [][]byte
+	appendBuiltin := func(toolType string, cfg ojson.Result) {
+		if raw, errMarshal := json.Marshal(geminiBuiltinToolToInteractionsEntry(toolType, cfg)); errMarshal == nil {
+			normalizedItems = append(normalizedItems, raw)
+		}
+	}
 	tools.ForEach(func(_, tool ojson.Result) bool {
-		if uc := tool.Get("urlContext"); uc.Exists() {
-			entry := map[string]any{"type": "url_context"}
-			if uc.IsObject() && len(uc.Map()) > 0 {
-				entry["url_context"] = json.RawMessage(uc.Raw)
-			}
-			normalized = append(normalized, entry)
-		} else if uc := tool.Get("url_context"); uc.Exists() {
-			entry := map[string]any{"type": "url_context"}
-			if uc.IsObject() && len(uc.Map()) > 0 {
-				entry["url_context"] = json.RawMessage(uc.Raw)
-			}
-			normalized = append(normalized, entry)
+		if uc := firstExistingPath(tool, []string{"urlContext", "url_context"}); uc.Exists() {
+			appendBuiltin("url_context", uc)
 		}
-		if ce := tool.Get("codeExecution"); ce.Exists() {
-			entry := map[string]any{"type": "code_execution"}
-			if ce.IsObject() && len(ce.Map()) > 0 {
-				entry["code_execution"] = json.RawMessage(ce.Raw)
-			}
-			normalized = append(normalized, entry)
-		} else if ce := tool.Get("code_execution"); ce.Exists() {
-			entry := map[string]any{"type": "code_execution"}
-			if ce.IsObject() && len(ce.Map()) > 0 {
-				entry["code_execution"] = json.RawMessage(ce.Raw)
-			}
-			normalized = append(normalized, entry)
+		if ce := firstExistingPath(tool, []string{"codeExecution", "code_execution"}); ce.Exists() {
+			appendBuiltin("code_execution", ce)
 		}
-		if gs := tool.Get("googleSearch"); gs.Exists() {
-			entry := map[string]any{"type": "google_search"}
-			if gs.IsObject() && len(gs.Map()) > 0 {
-				entry["google_search"] = json.RawMessage(gs.Raw)
-			}
-			normalized = append(normalized, entry)
-		} else if gs := tool.Get("google_search"); gs.Exists() {
-			entry := map[string]any{"type": "google_search"}
-			if gs.IsObject() && len(gs.Map()) > 0 {
-				entry["google_search"] = json.RawMessage(gs.Raw)
-			}
-			normalized = append(normalized, entry)
+		if gs := firstExistingPath(tool, []string{"googleSearch", "google_search"}); gs.Exists() {
+			appendBuiltin("google_search", gs)
 		}
 		if name := tool.Get("name"); name.Exists() {
-			entry := map[string]any{
-				"type": "function",
-				"name": name.String(),
-			}
-			if desc := tool.Get("description"); desc.Exists() {
-				entry["description"] = desc.String()
-			}
-			if params := tool.Get("parameters"); params.Exists() {
-				entry["parameters"] = json.RawMessage(util.NormalizeJSONSchemaNumericConstraints(params.Raw))
-			} else if params := tool.Get("parametersJsonSchema"); params.Exists() {
-				entry["parameters"] = json.RawMessage(util.NormalizeJSONSchemaNumericConstraints(params.Raw))
-			}
-			normalized = append(normalized, entry)
+			normalizedItems = append(normalizedItems, buildInteractionsFunctionToolFromGemini(tool))
 			return true
 		}
 		decls := tool.Get("functionDeclarations")
@@ -289,35 +448,70 @@ func copyGeminiToolsToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
 			decls = tool.Get("function_declarations")
 		}
 		decls.ForEach(func(_, decl ojson.Result) bool {
-			if name := decl.Get("name"); name.Exists() {
-				entry := map[string]any{
-					"type": "function",
-					"name": name.String(),
-				}
-				if desc := decl.Get("description"); desc.Exists() {
-					entry["description"] = desc.String()
-				}
-				if params := decl.Get("parameters"); params.Exists() {
-					entry["parameters"] = json.RawMessage(util.NormalizeJSONSchemaNumericConstraints(params.Raw))
-				} else if params := decl.Get("parametersJsonSchema"); params.Exists() {
-					entry["parameters"] = json.RawMessage(util.NormalizeJSONSchemaNumericConstraints(params.Raw))
-				}
-				normalized = append(normalized, entry)
+			if decl.Get("name").Exists() {
+				normalizedItems = append(normalizedItems, buildInteractionsFunctionToolFromGemini(decl))
 			}
 			return true
 		})
 		return true
 	})
-	if len(normalized) == 0 {
+	if len(normalizedItems) == 0 {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	raw, errMarshal := json.Marshal(normalized)
-	if errMarshal != nil {
-		_ = outDoc.SetRaw("tools", tools.Raw)
-		return
+	translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", normalizedItems)
+}
+
+func geminiBuiltinToolToInteractionsEntry(toolType string, cfg ojson.Result) map[string]any {
+	entry := map[string]any{"type": toolType}
+	if !cfg.IsObject() || len(cfg.Map()) == 0 {
+		return entry
 	}
-	_ = outDoc.SetRawBytes("tools", raw)
+	cfg.ForEach(func(key, value ojson.Result) bool {
+		snakeKey := toSnakeCase(strings.TrimSpace(key.String()))
+		if snakeKey == "" || snakeKey == "type" {
+			return true
+		}
+		if toolType == "google_search" && snakeKey == "search_types" {
+			searchTypes := geminiSearchTypesToInteractions(value)
+			if len(searchTypes) > 0 {
+				entry["search_types"] = searchTypes
+			}
+			return true
+		}
+		if value.IsObject() || value.IsArray() {
+			entry[snakeKey] = json.RawMessage(convertCamelCaseKeysToSnakeCase([]byte(value.Raw)))
+		} else {
+			entry[snakeKey] = json.RawMessage(value.Raw)
+		}
+		return true
+	})
+	return entry
+}
+
+func geminiSearchTypesToInteractions(value ojson.Result) []string {
+	var searchTypes []string
+	if value.IsObject() {
+		value.ForEach(func(key, item ojson.Result) bool {
+			if item.Type == ojson.Null {
+				return true
+			}
+			if normalized := toSnakeCase(strings.TrimSpace(key.String())); normalized != "" {
+				searchTypes = append(searchTypes, normalized)
+			}
+			return true
+		})
+		return searchTypes
+	}
+	if value.IsArray() {
+		value.ForEach(func(_, item ojson.Result) bool {
+			if normalized := toSnakeCase(strings.TrimSpace(item.String())); normalized != "" {
+				searchTypes = append(searchTypes, normalized)
+			}
+			return true
+		})
+	}
+	return searchTypes
 }
 
 func geminiPartToInteractionsContent(part ojson.Result) []byte {
@@ -376,9 +570,12 @@ func ConvertGeminiResponseToInteractionsStream(ctx context.Context, modelName st
 		}
 		return appendInteractionsDone(out, st)
 	}
-	root := util.ParseGJSONBytesNoCopy(rawJSON)
+	root := unwrapGeminiInteractionsResponse(util.ParseGJSONBytesNoCopy(rawJSON))
 	var out [][]byte
 	if !st.Started {
+		if rid := geminiInteractionsResponseID(root); rid != "" {
+			st.ID = strings.Clone(rid)
+		}
 		out = appendInteractionsCreated(out, st, modelName)
 		out = appendInteractionsStatusUpdate(out, st)
 		st.Started = true
@@ -387,8 +584,11 @@ func ConvertGeminiResponseToInteractionsStream(ctx context.Context, modelName st
 		out = appendGeminiPartToInteractionsStream(out, st, part)
 		return true
 	})
-	finishReason := root.Get("candidates.0.finishReason")
-	hasFinish := finishReason.Exists() && strings.TrimSpace(finishReason.String()) != ""
+	finishReason := geminiInteractionsFinishReason(root)
+	hasFinish := finishReason != ""
+	if hasFinish {
+		st.LastFinishReason = strings.Clone(finishReason)
+	}
 	root = restoreInteractionsGeminiUsageMetadata(root)
 	frameHasUsage := hasInteractionsGeminiStreamUsage(root)
 	if frameHasUsage {
@@ -474,10 +674,50 @@ func appendInteractionsStatusUpdate(out [][]byte, st *StreamState) [][]byte {
 	return append(out, translatorcommon.SSEEventData("interaction.status_update", statusUpdate))
 }
 
+func unwrapGeminiInteractionsResponse(root ojson.Result) ojson.Result {
+	if resp := root.Get("response"); resp.Exists() && resp.IsObject() {
+		if resp.Get("candidates").Exists() || resp.Get("responseId").Exists() || resp.Get("response_id").Exists() || resp.Get("usageMetadata").Exists() || resp.Get("usage_metadata").Exists() || resp.Get("cpaUsageMetadata").Exists() {
+			return resp
+		}
+	}
+	return root
+}
+
+func geminiInteractionsResponseID(root ojson.Result) string {
+	if id := strings.TrimSpace(root.Get("responseId").String()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(root.Get("response_id").String())
+}
+
+func geminiInteractionsFinishReason(root ojson.Result) string {
+	if fr := strings.TrimSpace(root.Get("candidates.0.finishReason").String()); fr != "" {
+		return fr
+	}
+	return strings.TrimSpace(root.Get("candidates.0.finish_reason").String())
+}
+
+func geminiInteractionsTerminalStatus(finishReason string, hasFunctionCall bool) string {
+	switch strings.ToUpper(strings.TrimSpace(finishReason)) {
+	case "", "STOP":
+		if hasFunctionCall {
+			return "requires_action"
+		}
+		return "completed"
+	case "MAX_TOKENS":
+		return "incomplete"
+	case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL":
+		return "failed"
+	default:
+		return "completed"
+	}
+}
+
 func appendInteractionsCompleted(out [][]byte, st *StreamState, modelName string, root ojson.Result) [][]byte {
 	now := time.Now().UTC().Format(time.RFC3339)
 	completedDoc := ojson.NewDocString(`{"interaction":{"id":"","status":"completed","usage":{},"created":"","updated":"","service_tier":"standard","object":"interaction","model":""},"event_type":"interaction.completed"}`)
 	_ = completedDoc.Set("interaction.id", st.ID)
+	_ = completedDoc.Set("interaction.status", geminiInteractionsTerminalStatus(st.LastFinishReason, st.HasFunctionCall))
 	_ = completedDoc.Set("interaction.created", now)
 	_ = completedDoc.Set("interaction.updated", now)
 	_ = completedDoc.Set("interaction.model", modelName)
@@ -501,23 +741,28 @@ func appendInteractionsDone(out [][]byte, st *StreamState) [][]byte {
 func convertGeminiResponseToInteractionsNonStreamDirect(modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte) []byte {
 	_ = originalRequestRawJSON
 	_ = requestRawJSON
-	root := util.ParseGJSONBytesNoCopy(rawJSON)
+	root := unwrapGeminiInteractionsResponse(util.ParseGJSONBytesNoCopy(rawJSON))
 	outDoc := ojson.NewDocString(`{"id":"","object":"interaction","status":"completed","model":"","steps":[]}`)
-	id := root.Get("responseId").String()
+	id := geminiInteractionsResponseID(root)
 	if id == "" {
 		id = fmt.Sprintf("interaction_%d", time.Now().UnixNano())
 	}
 	_ = outDoc.Set("id", id)
 	_ = outDoc.Set("model", modelName)
 	var steps [][]byte
+	hasFunctionCall := false
 	root.Get("candidates.0.content.parts").ForEach(func(_, part ojson.Result) bool {
 		for _, step := range geminiPartToInteractionsSteps(part) {
 			if len(step) > 0 {
+				if ojson.GetBytesNoCopy(step, "type").String() == "function_call" {
+					hasFunctionCall = true
+				}
 				steps = append(steps, step)
 			}
 		}
 		return true
 	})
+	_ = outDoc.Set("status", geminiInteractionsTerminalStatus(geminiInteractionsFinishReason(root), hasFunctionCall))
 	if len(steps) > 0 {
 		translatorcommon.SetRawArrayItemsDoc(outDoc, "steps", steps)
 	}
@@ -565,6 +810,9 @@ func normalizeInteractionsGenerationConfigDoc(outDoc *ojson.Doc, genCfg ojson.Re
 	if toolChoice := genCfg.Get("toolChoice"); toolChoice.Exists() {
 		_ = outDoc.Delete("generationConfig.toolChoice")
 	}
+	if toolChoice := genCfg.Get("tool_choice"); toolChoice.Exists() {
+		_ = outDoc.Delete("generationConfig.tool_choice")
+	}
 	if thinkingLevel := genCfg.Get("thinkingLevel"); thinkingLevel.Exists() {
 		_ = outDoc.SetRaw("generationConfig.thinkingConfig.thinkingLevel", thinkingLevel.Raw)
 		_ = outDoc.Delete("generationConfig.thinkingLevel")
@@ -582,6 +830,9 @@ func normalizeInteractionsGenerationConfigDoc(outDoc *ojson.Doc, genCfg ojson.Re
 			_ = outDoc.Set("generationConfig.thinkingConfig.includeThoughts", includeThoughts)
 		}
 		_ = outDoc.Delete("generationConfig.thinkingSummaries")
+	}
+	if genNode := outDoc.Get("generationConfig"); genNode.Exists() && genNode.IsObject() && len(genNode.Map()) == 0 {
+		_ = outDoc.Delete("generationConfig")
 	}
 }
 
@@ -624,47 +875,379 @@ func copyInteractionsResponseModalitiesDoc(outDoc *ojson.Doc, root ojson.Result)
 	}
 }
 
+// normalizeGeminiFunctionCallingMode maps a Gemini FunctionCallingConfig.mode
+// (string enum or ProtoJSON integer enum 0..4) to its canonical lowercase
+// Interactions tool_choice mode ("auto", "any", "none", "validated").
+// Unspecified values return ("", true) to distinguish from unknown values ("", false).
+func normalizeGeminiFunctionCallingMode(mode ojson.Result) (string, bool) {
+	if !mode.Exists() || mode.Type == ojson.Null {
+		return "", true
+	}
+	switch mode.Type {
+	case ojson.String:
+		switch strings.ToUpper(strings.TrimSpace(mode.String())) {
+		case "", "MODE_UNSPECIFIED", "0":
+			return "", true
+		case "AUTO", "1":
+			return "auto", true
+		case "ANY", "2":
+			return "any", true
+		case "NONE", "3":
+			return "none", true
+		case "VALIDATED", "4":
+			return "validated", true
+		default:
+			return "", false
+		}
+	case ojson.Number:
+		switch strings.TrimSpace(mode.Raw) {
+		case "0":
+			return "", true
+		case "1":
+			return "auto", true
+		case "2":
+			return "any", true
+		case "3":
+			return "none", true
+		case "4":
+			return "validated", true
+		default:
+			return "", false
+		}
+	default:
+		return "", false
+	}
+}
+
+func normalizeInteractionsToolChoiceMode(mode ojson.Result) (string, bool) {
+	if !mode.Exists() || mode.Type == ojson.Null {
+		return "", true
+	}
+	if mode.Type != ojson.String {
+		return "", false
+	}
+	switch strings.ToLower(strings.TrimSpace(mode.String())) {
+	case "":
+		return "", true
+	case "none":
+		return "NONE", true
+	case "auto":
+		return "AUTO", true
+	case "required", "any":
+		return "ANY", true
+	case "validated":
+		return "VALIDATED", true
+	default:
+		return "", false
+	}
+}
+
+func extractToolNameList(node ojson.Result) []string {
+	if !node.Exists() || !node.IsArray() {
+		return nil
+	}
+	var names []string
+	node.ForEach(func(_, item ojson.Result) bool {
+		if item.Type != ojson.String {
+			return true
+		}
+		if name := strings.TrimSpace(item.String()); name != "" {
+			names = append(names, name)
+		}
+		return true
+	})
+	return names
+}
+
+func geminiBuiltinToolKey(name string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "google_search", "web_search", "googlesearch":
+		return "googleSearch", true
+	case "url_context", "urlcontext":
+		return "urlContext", true
+	case "code_execution", "codeexecution":
+		return "codeExecution", true
+	case "google_maps", "googlemaps":
+		return "googleMaps", true
+	case "file_search", "filesearch":
+		return "fileSearch", true
+	case "computer_use", "computeruse":
+		return "computerUse", true
+	case "mcp_server", "mcpserver":
+		return "mcpServer", true
+	default:
+		return "", false
+	}
+}
+
+func geminiDocDeclaredFunctionNames(outDoc *ojson.Doc) map[string]struct{} {
+	tools := outDoc.Get("tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return nil
+	}
+	var declared map[string]struct{}
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		decls := entry.Get("functionDeclarations")
+		if !decls.Exists() || !decls.IsArray() {
+			return true
+		}
+		decls.ForEach(func(_, decl ojson.Result) bool {
+			if name := strings.TrimSpace(decl.Get("name").String()); name != "" {
+				if declared == nil {
+					declared = make(map[string]struct{})
+				}
+				declared[name] = struct{}{}
+			}
+			return true
+		})
+		return true
+	})
+	return declared
+}
+
+// partitionInteractionsAllowedTools separates function names eligible for Gemini's
+// functionDeclarations / allowedFunctionNames from built-in Interactions tool names
+// mapped to their Gemini GenerateContent tool keys (googleSearch, urlContext, etc.).
+func partitionInteractionsAllowedTools(outDoc *ojson.Doc, allowedNames []string) (functionNames []string, allowedBuiltinKeys map[string]struct{}) {
+	declaredFuncs := geminiDocDeclaredFunctionNames(outDoc)
+	for _, name := range allowedNames {
+		if _, isDeclaredFunc := declaredFuncs[name]; !isDeclaredFunc {
+			if builtinKey, ok := geminiBuiltinToolKey(name); ok {
+				if allowedBuiltinKeys == nil {
+					allowedBuiltinKeys = make(map[string]struct{})
+				}
+				allowedBuiltinKeys[builtinKey] = struct{}{}
+				continue
+			}
+		}
+		functionNames = append(functionNames, name)
+	}
+	return functionNames, allowedBuiltinKeys
+}
+
+func copyGeminiToolConfigToInteractionsDoc(outDoc *ojson.Doc, root ojson.Result) {
+	cfg := firstExistingPath(root, []string{
+		"toolConfig.functionCallingConfig",
+		"toolConfig.function_calling_config",
+		"tool_config.functionCallingConfig",
+		"tool_config.function_calling_config",
+	})
+	if !cfg.Exists() || !cfg.IsObject() {
+		return
+	}
+	mode, known := normalizeGeminiFunctionCallingMode(cfg.Get("mode"))
+	if !known {
+		return
+	}
+	allowedNames := extractToolNameList(firstExistingPath(cfg, []string{
+		"allowedFunctionNames",
+		"allowed_function_names",
+	}))
+	if mode == "none" {
+		_ = outDoc.Set("generation_config.tool_choice", "none")
+		return
+	}
+	if len(allowedNames) > 0 {
+		effectiveMode := mode
+		if effectiveMode == "" {
+			effectiveMode = "auto"
+		}
+		choiceDoc := ojson.NewDocString(`{"allowed_tools":{"mode":"","tools":[]}}`)
+		_ = choiceDoc.Set("allowed_tools.mode", effectiveMode)
+		_ = choiceDoc.Set("allowed_tools.tools", allowedNames)
+		_ = outDoc.SetRawBytes("generation_config.tool_choice", choiceDoc.Bytes())
+		return
+	}
+	if mode != "" {
+		_ = outDoc.Set("generation_config.tool_choice", mode)
+	}
+}
+
+func filterGeminiDocTools(outDoc *ojson.Doc, allowedFunctions []string, allowedBuiltinKeys map[string]struct{}, filterFunctions bool) (matchedFuncs int, matchedBuiltins int) {
+	tools := outDoc.Get("tools")
+	if !tools.Exists() || !tools.IsArray() {
+		return 0, 0
+	}
+	allowedFuncSet := make(map[string]struct{}, len(allowedFunctions))
+	for _, name := range allowedFunctions {
+		allowedFuncSet[name] = struct{}{}
+	}
+	var filteredTools [][]byte
+	tools.ForEach(func(_, entry ojson.Result) bool {
+		if !entry.IsObject() {
+			return true
+		}
+		if rawType := strings.TrimSpace(entry.Get("type").String()); rawType != "" && !entry.Get("functionDeclarations").Exists() {
+			canonicalKey, ok := geminiBuiltinToolKey(rawType)
+			if !ok {
+				canonicalKey = rawType
+			}
+			if _, allowed := allowedBuiltinKeys[canonicalKey]; allowed {
+				filteredTools = append(filteredTools, []byte(entry.Raw))
+				matchedBuiltins++
+			} else if _, allowedFn := allowedFuncSet[rawType]; allowedFn {
+				filteredTools = append(filteredTools, []byte(entry.Raw))
+				matchedBuiltins++
+			}
+			return true
+		}
+		entryDoc := ojson.NewDocString("{}")
+		keptKeys := 0
+		entry.ForEach(func(key, val ojson.Result) bool {
+			k := key.String()
+			if k == "functionDeclarations" && val.IsArray() {
+				if !filterFunctions {
+					val.ForEach(func(_, decl ojson.Result) bool {
+						if _, ok := allowedFuncSet[strings.TrimSpace(decl.Get("name").String())]; ok {
+							matchedFuncs++
+						}
+						return true
+					})
+					_ = entryDoc.SetRaw(k, val.Raw)
+					keptKeys++
+					return true
+				}
+				var keptDecls [][]byte
+				val.ForEach(func(_, decl ojson.Result) bool {
+					if _, ok := allowedFuncSet[strings.TrimSpace(decl.Get("name").String())]; ok {
+						keptDecls = append(keptDecls, []byte(decl.Raw))
+						matchedFuncs++
+					}
+					return true
+				})
+				if len(keptDecls) > 0 {
+					translatorcommon.SetRawArrayItemsDoc(entryDoc, k, keptDecls)
+					keptKeys++
+				}
+				return true
+			}
+			canonicalKey, ok := geminiBuiltinToolKey(k)
+			if !ok {
+				canonicalKey = k
+			}
+			if _, allowed := allowedBuiltinKeys[canonicalKey]; allowed {
+				_ = entryDoc.SetRaw(k, val.Raw)
+				keptKeys++
+				matchedBuiltins++
+			}
+			return true
+		})
+		if keptKeys > 0 {
+			filteredTools = append(filteredTools, entryDoc.Bytes())
+		}
+		return true
+	})
+	if len(filteredTools) > 0 {
+		translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", filteredTools)
+	} else {
+		_ = outDoc.Delete("tools")
+	}
+	return matchedFuncs, matchedBuiltins
+}
+
 func copyInteractionsToolChoiceDoc(outDoc *ojson.Doc, root ojson.Result) {
-	toolChoice := root.Get("tool_choice")
+	toolChoice := translatorcommon.FindInteractionsToolChoice(root)
 	if !toolChoice.Exists() {
-		toolChoice = root.Get("generation_config.tool_choice")
+		return
 	}
-	if !toolChoice.Exists() {
-		toolChoice = root.Get("generationConfig.toolChoice")
+	if toolChoice.Type == ojson.String {
+		if mode, _ := normalizeInteractionsToolChoiceMode(toolChoice); mode != "" {
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", mode)
+		}
+		return
 	}
-	if !toolChoice.Exists() {
+	if !toolChoice.IsObject() {
+		return
+	}
+	if allowedTools := firstExistingPath(toolChoice, []string{"allowed_tools", "allowedTools"}); allowedTools.Exists() && allowedTools.IsObject() {
+		mode, known := normalizeInteractionsToolChoiceMode(allowedTools.Get("mode"))
+		if !known {
+			return
+		}
+		toolsField := allowedTools.Get("tools")
+		hasToolsArray := toolsField.Exists() && toolsField.IsArray()
+		allowedNames := extractToolNameList(toolsField)
+		if mode == "" {
+			if len(allowedNames) == 0 {
+				if hasToolsArray {
+					_ = outDoc.Delete("tools")
+					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				}
+				return
+			}
+			mode = "AUTO"
+		}
+		functionNames, allowedBuiltinKeys := partitionInteractionsAllowedTools(outDoc, allowedNames)
+		switch mode {
+		case "NONE":
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+		case "ANY", "VALIDATED":
+			if hasToolsArray && len(allowedNames) == 0 {
+				_ = outDoc.Delete("tools")
+				_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				return
+			}
+			if len(allowedNames) > 0 {
+				if len(functionNames) == 0 && len(allowedBuiltinKeys) > 0 {
+					_, matchedBuiltins := filterGeminiDocTools(outDoc, nil, allowedBuiltinKeys, true)
+					if matchedBuiltins == 0 {
+						_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+					}
+					return
+				}
+				if outDoc.Get("tools").IsArray() {
+					matchedFuncs, matchedBuiltins := filterGeminiDocTools(outDoc, functionNames, allowedBuiltinKeys, false)
+					if matchedFuncs == 0 && matchedBuiltins == 0 {
+						_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+						return
+					}
+				}
+			}
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", mode)
+			if len(functionNames) > 0 {
+				_ = outDoc.Set("toolConfig.functionCallingConfig.allowedFunctionNames", functionNames)
+			}
+		case "AUTO":
+			if hasToolsArray && len(allowedNames) == 0 {
+				_ = outDoc.Delete("tools")
+				_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+				return
+			}
+			if len(allowedNames) > 0 {
+				matchedFuncs, matchedBuiltins := filterGeminiDocTools(outDoc, functionNames, allowedBuiltinKeys, true)
+				if matchedFuncs == 0 && matchedBuiltins == 0 {
+					_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "NONE")
+					return
+				}
+				if matchedFuncs == 0 && matchedBuiltins > 0 {
+					return
+				}
+			}
+			_ = outDoc.Set("toolConfig.functionCallingConfig.mode", "AUTO")
+		}
 		return
 	}
 	mode := ""
 	var allowedNames []string
-	if toolChoice.Type == ojson.String {
-		switch strings.ToLower(strings.TrimSpace(toolChoice.String())) {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
+	toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
+	switch toolType {
+	case "none":
+		mode = "NONE"
+	case "auto":
+		mode = "AUTO"
+	case "required", "any":
+		mode = "ANY"
+	case "validated":
+		mode = "VALIDATED"
+	case "function":
+		mode = "ANY"
+		if name := strings.TrimSpace(toolChoice.Get("function.name").String()); name != "" {
+			allowedNames = append(allowedNames, name)
 		}
-	} else if toolChoice.IsObject() {
-		toolType := strings.ToLower(strings.TrimSpace(toolChoice.Get("type").String()))
-		switch toolType {
-		case "none":
-			mode = "NONE"
-		case "auto":
-			mode = "AUTO"
-		case "required", "any":
-			mode = "ANY"
-		case "function":
-			mode = "ANY"
-			if name := strings.TrimSpace(toolChoice.Get("function.name").String()); name != "" {
-				allowedNames = append(allowedNames, name)
-			}
-		case "tool":
-			mode = "ANY"
-			if name := strings.TrimSpace(toolChoice.Get("name").String()); name != "" {
-				allowedNames = append(allowedNames, name)
-			}
+	case "tool":
+		mode = "ANY"
+		if name := strings.TrimSpace(toolChoice.Get("name").String()); name != "" {
+			allowedNames = append(allowedNames, name)
 		}
 	}
 	if mode == "" {
@@ -689,36 +1272,7 @@ func convertSnakeCaseKeysToCamelCase(raw []byte) []byte {
 	if !root.Exists() {
 		return raw
 	}
-	outDoc := ojson.NewDocString(`{}`)
-	copySnakeCaseValueToCamelCaseDoc(outDoc, "", root)
-	return outDoc.Bytes()
-}
-
-func copySnakeCaseValueToCamelCaseDoc(outDoc *ojson.Doc, path string, node ojson.Result) {
-	if node.IsObject() {
-		node.ForEach(func(key, value ojson.Result) bool {
-			childPath := joinJSONPath(path, toCamelCase(key.String()))
-			copySnakeCaseValueToCamelCaseDoc(outDoc, childPath, value)
-			return true
-		})
-		return
-	}
-	if node.IsArray() {
-		node.ForEach(func(_, value ojson.Result) bool {
-			childPath := path + ".-1"
-			copySnakeCaseValueToCamelCaseDoc(outDoc, childPath, value)
-			return true
-		})
-		return
-	}
-	_ = outDoc.SetRaw(path, node.Raw)
-}
-
-func joinJSONPath(path, key string) string {
-	if path == "" {
-		return key
-	}
-	return path + "." + key
+	return translatorcommon.ConvertJSONNodeKeys(root, toCamelCase)
 }
 
 func toCamelCase(s string) string {
@@ -741,29 +1295,7 @@ func convertCamelCaseKeysToSnakeCase(raw []byte) []byte {
 	if !root.Exists() {
 		return raw
 	}
-	outDoc := ojson.NewDocString(`{}`)
-	copyCamelCaseValueToSnakeCaseDoc(outDoc, "", root)
-	return outDoc.Bytes()
-}
-
-func copyCamelCaseValueToSnakeCaseDoc(outDoc *ojson.Doc, path string, node ojson.Result) {
-	if node.IsObject() {
-		node.ForEach(func(key, value ojson.Result) bool {
-			childPath := joinJSONPath(path, toSnakeCase(key.String()))
-			copyCamelCaseValueToSnakeCaseDoc(outDoc, childPath, value)
-			return true
-		})
-		return
-	}
-	if node.IsArray() {
-		node.ForEach(func(_, value ojson.Result) bool {
-			childPath := path + ".-1"
-			copyCamelCaseValueToSnakeCaseDoc(outDoc, childPath, value)
-			return true
-		})
-		return
-	}
-	_ = outDoc.SetRaw(path, node.Raw)
+	return translatorcommon.ConvertJSONNodeKeys(root, toSnakeCase)
 }
 
 func toSnakeCase(s string) string {
@@ -777,6 +1309,99 @@ func toSnakeCase(s string) string {
 	return strings.ToLower(out.String())
 }
 
+func normalizeGeminiFunctionParametersJSONSchemaDoc(doc *ojson.Doc, path string) bool {
+	changed := util.NormalizeJSONSchemaNumericConstraintsDoc(doc, path)
+	if util.NormalizeJSONSchemaProtobufTypesDoc(doc, path) {
+		changed = true
+	}
+	if util.StripDanglingJSONSchemaRefsDoc(doc, path) {
+		changed = true
+	}
+	return changed
+}
+
+func normalizeGeminiFunctionDeclarationDoc(decl ojson.Result) []byte {
+	if !decl.IsObject() {
+		return []byte(decl.Raw)
+	}
+	pjs := decl.Get("parametersJsonSchema")
+	pjsSnake := decl.Get("parameters_json_schema")
+	protoParams := decl.Get("parameters")
+
+	hasNonNullPJS := pjs.Exists() && pjs.Type != ojson.Null
+	hasNonNullPJSSnake := pjsSnake.Exists() && pjsSnake.Type != ojson.Null
+
+	// Preserve valid Gemini Protobuf Schema passthroughs (e.g. uppercase OBJECT/STRING
+	// types or nullable:true without JSON-Schema-only keywords) on their native
+	// parameters carrier instead of re-homing them onto parametersJsonSchema.
+	if !hasNonNullPJS && !hasNonNullPJSSnake && protoParams.Exists() && protoParams.Type != ojson.Null && util.IsGeminiProtobufSchema(protoParams) {
+		if !pjs.Exists() && !pjsSnake.Exists() {
+			return []byte(decl.Raw)
+		}
+		declDoc := ojson.NewDocString(decl.Raw)
+		_ = util.DeleteJSONDocIfExists(declDoc, "parametersJsonSchema")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters_json_schema")
+		return declDoc.Bytes()
+	}
+
+	params := firstNonNullPath(decl, []string{"parametersJsonSchema", "parameters_json_schema", "parameters"})
+	if !params.Exists() {
+		if !pjs.Exists() && !pjsSnake.Exists() && !protoParams.Exists() {
+			return []byte(decl.Raw)
+		}
+		declDoc := ojson.NewDocString(decl.Raw)
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parametersJsonSchema")
+		_ = util.DeleteJSONDocIfExists(declDoc, "parameters_json_schema")
+		return declDoc.Bytes()
+	}
+
+	declDoc := ojson.NewDocString(decl.Raw)
+	mutated := false
+	if protoParams.Exists() {
+		_ = declDoc.Delete("parameters")
+		mutated = true
+	}
+	if pjsSnake.Exists() {
+		_ = declDoc.Delete("parameters_json_schema")
+		mutated = true
+	}
+	if !hasNonNullPJS {
+		_ = declDoc.SetRaw("parametersJsonSchema", params.Raw)
+		mutated = true
+	}
+	if normalizeGeminiFunctionParametersJSONSchemaDoc(declDoc, "parametersJsonSchema") {
+		mutated = true
+	}
+	if !mutated {
+		return []byte(decl.Raw)
+	}
+	return declDoc.Bytes()
+}
+
+func normalizeGeminiFunctionDeclarationsArray(decls ojson.Result) []byte {
+	items := translatorcommon.NewRawArrayItems(decls.Get("#").Int())
+	decls.ForEach(func(_, decl ojson.Result) bool {
+		items = append(items, normalizeGeminiFunctionDeclarationDoc(decl))
+		return true
+	})
+	return translatorcommon.JoinRawArray(items)
+}
+
+func normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc *ojson.Doc, tool ojson.Result) {
+	for _, pair := range [][2]string{
+		{"url_context", "urlContext"},
+		{"code_execution", "codeExecution"},
+		{"google_search", "googleSearch"},
+		{"web_search", "googleSearch"},
+	} {
+		if v := tool.Get(pair[0]); v.Exists() {
+			_ = itemDoc.SetRaw(pair[1], v.Raw)
+			_ = itemDoc.Delete(pair[0])
+		}
+	}
+}
+
 func copyInteractionsToolsDoc(outDoc *ojson.Doc, root ojson.Result) {
 	tools := root.Get("tools")
 	if !tools.Exists() {
@@ -786,97 +1411,81 @@ func copyInteractionsToolsDoc(outDoc *ojson.Doc, root ojson.Result) {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	normalized := make([]map[string]any, 0)
+	normalizedItems := make([][]byte, 0)
 	tools.ForEach(func(_, tool ojson.Result) bool {
-		if tool.Get("functionDeclarations").Exists() {
-			_ = outDoc.SetRaw("tools", tools.Raw)
-			normalized = nil
-			return false
+		if !tool.IsObject() {
+			return true
 		}
-		entry := map[string]any{}
 		toolType := tool.Get("type").String()
+		if decls := tool.Get("functionDeclarations"); decls.Exists() {
+			itemDoc := ojson.NewDocString(tool.Raw)
+			if tool.Get("type").Exists() {
+				_ = itemDoc.Delete("type")
+			}
+			if decls.IsArray() {
+				_ = itemDoc.SetRawBytes("functionDeclarations", normalizeGeminiFunctionDeclarationsArray(decls))
+			}
+			normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
+			normalizedItems = append(normalizedItems, itemDoc.Bytes())
+			return true
+		}
 		switch toolType {
 		case "url_context":
-			raw := json.RawMessage(`{}`)
-			if uc := tool.Get("url_context"); uc.Exists() && uc.IsObject() {
-				raw = json.RawMessage(uc.Raw)
-			} else if uc := tool.Get("urlContext"); uc.Exists() && uc.IsObject() {
-				raw = json.RawMessage(uc.Raw)
+			itemDoc := ojson.NewDocString(`{"urlContext":{}}`)
+			if uc := firstObjectPath(tool, []string{"url_context", "urlContext"}); uc.Exists() {
+				_ = itemDoc.SetRaw("urlContext", uc.Raw)
 			}
-			entry["urlContext"] = raw
+			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 		case "code_execution":
-			raw := json.RawMessage(`{}`)
-			if ce := tool.Get("code_execution"); ce.Exists() && ce.IsObject() {
-				raw = json.RawMessage(ce.Raw)
-			} else if ce := tool.Get("codeExecution"); ce.Exists() && ce.IsObject() {
-				raw = json.RawMessage(ce.Raw)
+			itemDoc := ojson.NewDocString(`{"codeExecution":{}}`)
+			if ce := firstObjectPath(tool, []string{"code_execution", "codeExecution"}); ce.Exists() {
+				_ = itemDoc.SetRaw("codeExecution", ce.Raw)
 			}
-			entry["codeExecution"] = raw
+			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 		case "google_search", "web_search":
-			raw := json.RawMessage(`{}`)
-			if gs := tool.Get("google_search"); gs.Exists() && gs.IsObject() {
-				raw = json.RawMessage(gs.Raw)
-			} else if gs := tool.Get("googleSearch"); gs.Exists() && gs.IsObject() {
-				raw = json.RawMessage(gs.Raw)
+			itemDoc := ojson.NewDocString(`{"googleSearch":{}}`)
+			if gs := firstObjectPath(tool, []string{"google_search", "googleSearch"}); gs.Exists() {
+				_ = itemDoc.SetRaw("googleSearch", gs.Raw)
 			}
-			entry["googleSearch"] = raw
+			normalizedItems = append(normalizedItems, itemDoc.Bytes())
 		default:
 			if decls := tool.Get("function_declarations"); decls.Exists() && decls.IsArray() {
-				entry["functionDeclarations"] = json.RawMessage(decls.Raw)
+				itemDoc := ojson.NewDocString(tool.Raw)
+				_ = itemDoc.Delete("function_declarations")
+				if tool.Get("type").Exists() {
+					_ = itemDoc.Delete("type")
+				}
+				_ = itemDoc.SetRawBytes("functionDeclarations", normalizeGeminiFunctionDeclarationsArray(decls))
+				normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
+				normalizedItems = append(normalizedItems, itemDoc.Bytes())
 			} else if name := tool.Get("name"); name.Exists() {
-				decl := map[string]any{"name": name.String()}
+				declDoc := ojson.NewDocString(`{}`)
+				_ = declDoc.Set("name", name.String())
 				if desc := tool.Get("description"); desc.Exists() {
-					decl["description"] = desc.String()
+					_ = declDoc.Set("description", desc.String())
 				}
-				if params := tool.Get("parameters"); params.Exists() {
-					decl["parameters"] = json.RawMessage(params.Raw)
+				if params := firstNonNullPath(tool, []string{"parameters", "parametersJsonSchema", "parameters_json_schema"}); params.Exists() {
+					_ = declDoc.SetRaw("parametersJsonSchema", params.Raw)
+					normalizeGeminiFunctionParametersJSONSchemaDoc(declDoc, "parametersJsonSchema")
 				}
-				entry["functionDeclarations"] = []map[string]any{decl}
+				entryDoc := ojson.NewDocString(`{"functionDeclarations":[]}`)
+				translatorcommon.SetRawArrayItemsDoc(entryDoc, "functionDeclarations", [][]byte{declDoc.Bytes()})
+				normalizedItems = append(normalizedItems, entryDoc.Bytes())
 			} else {
-				var rawMap map[string]any
-				if errUnmarshal := json.Unmarshal([]byte(tool.Raw), &rawMap); errUnmarshal == nil {
-					if toolType == "" {
-						if uc, ok := rawMap["url_context"]; ok {
-							rawMap["urlContext"] = uc
-							delete(rawMap, "url_context")
-						}
-						if ce, ok := rawMap["code_execution"]; ok {
-							rawMap["codeExecution"] = ce
-							delete(rawMap, "code_execution")
-						}
-						if gs, ok := rawMap["google_search"]; ok {
-							rawMap["googleSearch"] = gs
-							delete(rawMap, "google_search")
-						}
-						if ws, ok := rawMap["web_search"]; ok {
-							rawMap["googleSearch"] = ws
-							delete(rawMap, "web_search")
-						}
-					}
-					entry = rawMap
-				} else {
-					entry = nil
+				itemDoc := ojson.NewDocString(tool.Raw)
+				if toolType == "" {
+					normalizeSnakeCaseGeminiBuiltinKeysDoc(itemDoc, tool)
 				}
+				normalizedItems = append(normalizedItems, itemDoc.Bytes())
 			}
-		}
-		if entry != nil {
-			normalized = append(normalized, entry)
 		}
 		return true
 	})
-	if normalized == nil {
-		return
-	}
-	if len(normalized) == 0 {
+	if len(normalizedItems) == 0 {
 		_ = outDoc.SetRaw("tools", tools.Raw)
 		return
 	}
-	raw, errMarshal := json.Marshal(normalized)
-	if errMarshal != nil {
-		_ = outDoc.SetRaw("tools", tools.Raw)
-		return
-	}
-	_ = outDoc.SetRawBytes("tools", raw)
+	translatorcommon.SetRawArrayItemsDoc(outDoc, "tools", normalizedItems)
 }
 
 type geminiInteractionsInputContext struct {
@@ -1161,31 +1770,27 @@ func firstNonEmptyString(values ...string) string {
 	return ""
 }
 
+func extractInteractionsThoughtPartDocsToGemini(step ojson.Result) []*ojson.Doc {
+	for _, field := range []string{"content", "summary", "text"} {
+		content := step.Get(field)
+		if !content.Exists() {
+			continue
+		}
+		if partDocs := interactionsContentToGeminiPartDocs(content, true); len(partDocs) > 0 {
+			return partDocs
+		}
+	}
+	return nil
+}
+
 func extractInteractionsThoughtPartsToGemini(step ojson.Result) [][]byte {
-	content := step.Get("content")
-	if !content.Exists() {
-		content = step.Get("summary")
-	}
-	if !content.Exists() {
-		content = step.Get("text")
-	}
-	if !content.Exists() {
+	partDocs := extractInteractionsThoughtPartDocsToGemini(step)
+	if len(partDocs) == 0 {
 		return nil
 	}
-	var partItems [][]byte
-	if content.IsArray() {
-		content.ForEach(func(_, part ojson.Result) bool {
-			if partJSON := interactionsContentPartToGeminiPart(part, true); len(partJSON) > 0 {
-				partItems = append(partItems, partJSON)
-			}
-			return true
-		})
-	} else if content.IsObject() {
-		if partJSON := interactionsContentPartToGeminiPart(content, true); len(partJSON) > 0 {
-			partItems = append(partItems, partJSON)
-		}
-	} else if content.Type == ojson.String {
-		partItems = append(partItems, geminiTextPartJSON(content.String(), true))
+	partItems := make([][]byte, 0, len(partDocs))
+	for _, partDoc := range partDocs {
+		partItems = append(partItems, partDoc.Bytes())
 	}
 	return partItems
 }
@@ -1228,9 +1833,7 @@ func buildGeminiFunctionCallPartWithSig(item ojson.Result, sig string) []byte {
 	} else if id := item.Get("id"); id.Exists() {
 		_ = partDoc.Set("functionCall.id", id.String())
 	}
-	if args := item.Get("arguments"); args.Exists() {
-		_ = partDoc.SetRaw("functionCall.args", args.Raw)
-	}
+	translatorcommon.SetGeminiFunctionCallArgsDoc(partDoc, "functionCall.args", item.Get("arguments"))
 	if sig != "" {
 		_ = partDoc.Set("thoughtSignature", sig)
 	}
@@ -1245,10 +1848,234 @@ func buildGeminiFunctionResultPart(item ojson.Result) []byte {
 	} else if id := item.Get("id"); id.Exists() {
 		_ = partDoc.Set("functionResponse.id", id.String())
 	}
-	if result := item.Get("result"); result.Exists() {
-		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
-	}
+	setGeminiFunctionResultContentDoc(partDoc, item.Get("result"))
 	return partDoc.Bytes()
+}
+
+func geminiInteractionsStringField(obj ojson.Result, path string) string {
+	if value := obj.Get(path); value.Type == ojson.String {
+		return value.String()
+	}
+	return ""
+}
+
+func geminiInteractionsHasOnlyKey(obj ojson.Result, target string) bool {
+	if !obj.IsObject() {
+		return false
+	}
+	found := false
+	only := true
+	obj.ForEach(func(key, _ ojson.Result) bool {
+		if key.String() != target {
+			only = false
+			return false
+		}
+		found = true
+		return true
+	})
+	return found && only
+}
+
+func isGeminiInteractionsMediaObject(item ojson.Result) bool {
+	if !item.IsObject() {
+		return false
+	}
+	if geminiInteractionsHasOnlyKey(item, "inline_data") || geminiInteractionsHasOnlyKey(item, "inlineData") {
+		return true
+	}
+	itemType := strings.ToLower(strings.TrimSpace(geminiInteractionsStringField(item, "type")))
+	valid := true
+	switch itemType {
+	case "image":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "resolution", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "audio":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "sample_rate", "sampleRate", "channels", "rate", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "video":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "resolution", "fps", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "document":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", "data", "mime_type", "mimeType", "url", "uri", "display_name", "displayName":
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	case "image_url", "input_audio", "file":
+		item.ForEach(func(key, _ ojson.Result) bool {
+			switch key.String() {
+			case "type", itemType:
+				return true
+			default:
+				valid = false
+				return false
+			}
+		})
+		return valid
+	default:
+		return false
+	}
+}
+
+func geminiInlineDataPartFromFields(mimeType, data string) []byte {
+	if mimeType == "" || data == "" {
+		return nil
+	}
+	partDoc := ojson.NewDocString(`{"inlineData":{"mimeType":"","data":""}}`)
+	_ = partDoc.Set("inlineData.mimeType", mimeType)
+	_ = partDoc.Set("inlineData.data", data)
+	return partDoc.Bytes()
+}
+
+func geminiInlineDataPartFromDataURLFields(dataURL string) []byte {
+	if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData("", "", dataURL); ok {
+		return geminiInlineDataPartFromFields(mimeType, data)
+	}
+	return nil
+}
+
+func geminiInteractionsFunctionResultInlineMedia(item ojson.Result) []byte {
+	if !isGeminiInteractionsMediaObject(item) {
+		return nil
+	}
+	for _, key := range [2]string{"inline_data", "inlineData"} {
+		if geminiInteractionsHasOnlyKey(item, key) {
+			if inline := item.Get(key); inline.IsObject() {
+				if data := geminiInteractionsStringField(inline, "data"); data != "" {
+					mimeType := firstNonEmptyString(
+						geminiInteractionsStringField(inline, "mimeType"),
+						geminiInteractionsStringField(inline, "mime_type"),
+					)
+					return geminiInlineDataPartFromFields(mimeType, data)
+				}
+			}
+			return nil
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(geminiInteractionsStringField(item, "type"))) {
+	case "image", "audio", "video", "document":
+		mimeType := firstNonEmptyString(
+			geminiInteractionsStringField(item, "mime_type"),
+			geminiInteractionsStringField(item, "mimeType"),
+		)
+		if data := geminiInteractionsStringField(item, "data"); data != "" {
+			if trimmed := strings.TrimSpace(data); len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:") {
+				parsedMime, parsedData, ok := translatorcommon.NormalizeOpenAIFileData("", "", trimmed)
+				if !ok {
+					return nil
+				}
+				if mimeType == "" {
+					mimeType = parsedMime
+				}
+				return geminiInlineDataPartFromFields(mimeType, parsedData)
+			}
+			return geminiInlineDataPartFromFields(mimeType, data)
+		}
+		if dataURL := firstNonEmptyString(
+			geminiInteractionsStringField(item, "url"),
+			geminiInteractionsStringField(item, "uri"),
+		); dataURL != "" {
+			return geminiInlineDataPartFromDataURLFields(dataURL)
+		}
+	case "image_url":
+		return geminiInlineDataPartFromDataURLFields(geminiInteractionsStringField(item, "image_url.url"))
+	case "input_audio":
+		if data := geminiInteractionsStringField(item, "input_audio.data"); data != "" {
+			mimeType := interactionsInputAudioMimeType(geminiInteractionsStringField(item, "input_audio.format"))
+			return geminiInlineDataPartFromFields(mimeType, data)
+		}
+	case "file":
+		filename := geminiInteractionsStringField(item, "file.filename")
+		fileData := geminiInteractionsStringField(item, "file.file_data")
+		if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
+			return geminiInlineDataPartFromFields(mimeType, data)
+		}
+	}
+	return nil
+}
+
+func setGeminiFunctionResultContentDoc(partDoc *ojson.Doc, result ojson.Result) {
+	if result.IsObject() {
+		if mediaPart := geminiInteractionsFunctionResultInlineMedia(result); len(mediaPart) > 0 {
+			_ = partDoc.Set("functionResponse.response.result", "")
+			_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray([][]byte{mediaPart}))
+			return
+		}
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+	if !result.IsArray() {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+
+	var mediaParts [][]byte
+	var textParts []string
+	var rawParts [][]byte
+	allText := true
+	result.ForEach(func(_, item ojson.Result) bool {
+		if mediaPart := geminiInteractionsFunctionResultInlineMedia(item); len(mediaPart) > 0 {
+			mediaParts = append(mediaParts, mediaPart)
+			return true
+		}
+		if item.IsObject() && strings.EqualFold(strings.TrimSpace(geminiInteractionsStringField(item, "type")), "text") {
+			if textRes := item.Get("text"); textRes.Type == ojson.String {
+				textParts = append(textParts, textRes.String())
+			} else {
+				allText = false
+			}
+		} else {
+			allText = false
+		}
+		rawParts = append(rawParts, []byte(item.Raw))
+		return true
+	})
+
+	if len(mediaParts) == 0 {
+		translatorcommon.SetGeminiFunctionResponseResultDoc(partDoc, "functionResponse.response", result)
+		return
+	}
+
+	switch {
+	case len(rawParts) == 0:
+		_ = partDoc.Set("functionResponse.response.result", "")
+	case allText:
+		_ = partDoc.Set("functionResponse.response.result", strings.Join(textParts, "\n"))
+	case len(rawParts) == 1:
+		translatorcommon.SetGeminiFunctionResponseRawDoc(partDoc, "functionResponse.response", string(rawParts[0]))
+	default:
+		translatorcommon.SetGeminiFunctionResponseRawDoc(partDoc, "functionResponse.response", string(translatorcommon.JoinRawArray(rawParts)))
+	}
+	_ = partDoc.SetRawBytes("functionResponse.parts", translatorcommon.JoinRawArray(mediaParts))
 }
 
 func appendInteractionsNativeContent(ctx *geminiInteractionsInputContext, item ojson.Result, defaultRole string) {
@@ -1294,6 +2121,10 @@ func interactionsGeminiContentRole(role, defaultRole string) string {
 
 func interactionsNativeGeminiPart(part ojson.Result) []byte {
 	switch {
+	case part.Get("functionCall").IsObject():
+		return translatorcommon.NormalizeGeminiFunctionCallPart(part)
+	case part.Get("functionResponse").IsObject():
+		return translatorcommon.NormalizeGeminiFunctionResponsePart(part)
 	case part.Get("text").Exists(), part.Get("functionCall").Exists(), part.Get("functionResponse").Exists():
 		return []byte(part.Raw)
 	case part.Get("inlineData").Exists():
@@ -1325,71 +2156,91 @@ func appendInteractionsContentPart(items *[][]byte, role string, part ojson.Resu
 }
 
 func interactionsContentPartToGeminiPart(part ojson.Result, thought bool) []byte {
-	if text := part.Get("text"); text.Exists() {
-		return geminiTextPartJSON(text.String(), thought)
+	partDoc := interactionsContentPartToGeminiPartDoc(part, thought)
+	if partDoc == nil {
+		return nil
 	}
-	if inline := part.Get("inline_data"); inline.Exists() {
-		return geminiInlineDataPartJSON(inline)
-	}
-	if inline := part.Get("inlineData"); inline.Exists() {
-		return geminiInlineDataPartJSON(inline)
-	}
-	partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
-	switch partType {
-	case "text":
-		if text := part.Get("text"); text.Exists() {
-			return geminiTextPartJSON(text.String(), thought)
-		}
-	case "image", "audio", "video", "document":
-		if mime := part.Get("mime_type"); mime.Exists() || part.Get("mimeType").Exists() {
-			mimeType := mime.String()
-			if mimeType == "" {
-				mimeType = part.Get("mimeType").String()
-			}
-			data := part.Get("data").String()
-			if data != "" {
-				return geminiInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
-			}
-		}
-		// uri is the Interactions spelling of file_uri.
-		if fileURI := firstNonEmptyString(part.Get("file_uri").String(), part.Get("fileUri").String(), part.Get("uri").String()); fileURI != "" {
-			mimeType := part.Get("mime_type").String()
-			if mimeType == "" {
-				mimeType = part.Get("mimeType").String()
-			}
-			return geminiFileDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mimeType":%q,"fileUri":%q}`, mimeType, fileURI)))
-		}
-		if url := part.Get("url"); url.Exists() {
-			return geminiInlineDataPartFromDataURL(url.String())
-		}
-	case "image_url":
-		return geminiInlineDataPartFromDataURL(part.Get("image_url.url").String())
-	case "input_audio":
-		mimeType := interactionsInputAudioMimeType(part.Get("input_audio.format").String())
-		return geminiInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, part.Get("input_audio.data").String())))
-	case "file":
-		filename := part.Get("file.filename").String()
-		fileData := part.Get("file.file_data").String()
-		if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
-			return geminiInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
-		}
-	}
-	return nil
-}
-
-func geminiTextPartJSON(text string, thought bool) []byte {
-	if !thought {
-		partJSON := []byte(`{"text":""}`)
-		partJSON, _ = ojson.SetBytes(partJSON, "text", text)
-		return partJSON
-	}
-	partDoc := ojson.NewDocString(`{"text":""}`)
-	_ = partDoc.Set("text", text)
-	_ = partDoc.Set("thought", true)
 	return partDoc.Bytes()
 }
 
-func geminiInlineDataPartJSON(inline ojson.Result) []byte {
+func interactionsContentPartToGeminiPartDoc(part ojson.Result, thought bool) *ojson.Doc {
+	if text := part.Get("text"); text.Exists() {
+		return geminiTextPartDoc(text.String(), thought)
+	}
+	var partDoc *ojson.Doc
+	if inline := part.Get("inline_data"); inline.Exists() {
+		partDoc = geminiInlineDataPartDoc(inline)
+	} else if inline := part.Get("inlineData"); inline.Exists() {
+		partDoc = geminiInlineDataPartDoc(inline)
+	} else {
+		partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
+		switch partType {
+		case "text":
+			if text := part.Get("text"); text.Exists() {
+				return geminiTextPartDoc(text.String(), thought)
+			}
+		case "image", "audio", "video", "document":
+			if mime := part.Get("mime_type"); mime.Exists() || part.Get("mimeType").Exists() {
+				mimeType := mime.String()
+				if mimeType == "" {
+					mimeType = part.Get("mimeType").String()
+				}
+				data := part.Get("data").String()
+				if data != "" {
+					partDoc = geminiInlineDataPartDoc(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
+				}
+			}
+			// uri is the Interactions spelling of file_uri.
+			if partDoc == nil {
+				if fileURI := firstNonEmptyString(part.Get("file_uri").String(), part.Get("fileUri").String(), part.Get("uri").String()); fileURI != "" {
+					mimeType := part.Get("mime_type").String()
+					if mimeType == "" {
+						mimeType = part.Get("mimeType").String()
+					}
+					partDoc = geminiFileDataPartDoc(ojson.Parse(fmt.Sprintf(`{"mimeType":%q,"fileUri":%q}`, mimeType, fileURI)))
+				}
+			}
+			if partDoc == nil {
+				if url := part.Get("url"); url.Exists() {
+					partDoc = geminiInlineDataPartFromDataURLDoc(url.String())
+				}
+			}
+		case "image_url":
+			partDoc = geminiInlineDataPartFromDataURLDoc(part.Get("image_url.url").String())
+		case "input_audio":
+			mimeType := interactionsInputAudioMimeType(part.Get("input_audio.format").String())
+			partDoc = geminiInlineDataPartDoc(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, part.Get("input_audio.data").String())))
+		case "file":
+			filename := part.Get("file.filename").String()
+			fileData := part.Get("file.file_data").String()
+			if mimeType, data, ok := translatorcommon.NormalizeOpenAIFileData(filename, "", fileData); ok {
+				partDoc = geminiInlineDataPartDoc(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
+			}
+		}
+	}
+	if partDoc == nil {
+		return nil
+	}
+	if thought {
+		_ = partDoc.Set("thought", true)
+	}
+	return partDoc
+}
+
+func geminiTextPartDoc(text string, thought bool) *ojson.Doc {
+	partDoc := ojson.NewDocString(`{"text":""}`)
+	_ = partDoc.Set("text", text)
+	if thought {
+		_ = partDoc.Set("thought", true)
+	}
+	return partDoc
+}
+
+func geminiTextPartJSON(text string, thought bool) []byte {
+	return geminiTextPartDoc(text, thought).Bytes()
+}
+
+func geminiInlineDataPartDoc(inline ojson.Result) *ojson.Doc {
 	mimeType := inline.Get("mimeType").String()
 	if mimeType == "" {
 		mimeType = inline.Get("mime_type").String()
@@ -1401,10 +2252,18 @@ func geminiInlineDataPartJSON(inline ojson.Result) []byte {
 	partDoc := ojson.NewDocString(`{"inlineData":{"mimeType":"","data":""}}`)
 	_ = partDoc.Set("inlineData.mimeType", mimeType)
 	_ = partDoc.Set("inlineData.data", data)
+	return partDoc
+}
+
+func geminiInlineDataPartJSON(inline ojson.Result) []byte {
+	partDoc := geminiInlineDataPartDoc(inline)
+	if partDoc == nil {
+		return nil
+	}
 	return partDoc.Bytes()
 }
 
-func geminiFileDataPartJSON(fileData ojson.Result) []byte {
+func geminiFileDataPartDoc(fileData ojson.Result) *ojson.Doc {
 	mimeType := fileData.Get("mimeType").String()
 	if mimeType == "" {
 		mimeType = fileData.Get("mime_type").String()
@@ -1419,10 +2278,18 @@ func geminiFileDataPartJSON(fileData ojson.Result) []byte {
 	partDoc := ojson.NewDocString(`{"fileData":{"mimeType":"","fileUri":""}}`)
 	_ = partDoc.Set("fileData.mimeType", mimeType)
 	_ = partDoc.Set("fileData.fileUri", fileURI)
+	return partDoc
+}
+
+func geminiFileDataPartJSON(fileData ojson.Result) []byte {
+	partDoc := geminiFileDataPartDoc(fileData)
+	if partDoc == nil {
+		return nil
+	}
 	return partDoc.Bytes()
 }
 
-func geminiInlineDataPartFromDataURL(dataURL string) []byte {
+func geminiInlineDataPartFromDataURLDoc(dataURL string) *ojson.Doc {
 	if !strings.HasPrefix(dataURL, "data:") {
 		return nil
 	}
@@ -1433,7 +2300,15 @@ func geminiInlineDataPartFromDataURL(dataURL string) []byte {
 	}
 	mimeType := pieces[0]
 	data := pieces[1][7:]
-	return geminiInlineDataPartJSON(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
+	return geminiInlineDataPartDoc(ojson.Parse(fmt.Sprintf(`{"mime_type":%q,"data":%q}`, mimeType, data)))
+}
+
+func geminiInlineDataPartFromDataURL(dataURL string) []byte {
+	partDoc := geminiInlineDataPartFromDataURLDoc(dataURL)
+	if partDoc == nil {
+		return nil
+	}
+	return partDoc.Bytes()
 }
 
 func interactionsInputAudioMimeType(format string) string {
@@ -1635,6 +2510,7 @@ func appendInteractionsStepStart(out [][]byte, st *StreamState, stepType string,
 	_ = stepStartDoc.Set("index", st.ActiveStepIndex)
 	_ = stepStartDoc.Set("step.type", stepType)
 	if stepType == "function_call" {
+		st.HasFunctionCall = true
 		id := interactionsFunctionPartID(part)
 		if id == "" {
 			id = st.StepID
@@ -1696,14 +2572,12 @@ func appendGeminiPartToInteractionsStream(out [][]byte, st *StreamState, part oj
 		out = append(out, translatorcommon.SSEEventData("step.delta", deltaDoc.Bytes()))
 		return appendInteractionsStepStop(out, st)
 	}
-	if fr := part.Get("functionResponse"); fr.Exists() {
+	if fr := translatorcommon.GeminiPartFunctionResponse(part); fr.Exists() {
 		out = ensureInteractionsStep(out, st, "function_result", fr)
 		deltaDoc := ojson.NewDocString(`{"index":0,"delta":{"type":"function_result","name":"","result":{}},"event_type":"step.delta"}`)
 		_ = deltaDoc.Set("index", st.ActiveStepIndex)
 		_ = deltaDoc.Set("delta.name", fr.Get("name").String())
-		if response := fr.Get("response"); response.Exists() {
-			_ = deltaDoc.SetRaw("delta.result", response.Raw)
-		}
+		setInteractionsResultFromGeminiFunctionResponse(deltaDoc, "delta.result", fr)
 		out = append(out, translatorcommon.SSEEventData("step.delta", deltaDoc.Bytes()))
 		return appendInteractionsStepStop(out, st)
 	}
@@ -1763,7 +2637,7 @@ func geminiPartToInteractionsSteps(part ojson.Result) [][]byte {
 		steps = append(steps, stepDoc.Bytes())
 		return steps
 	}
-	if fr := part.Get("functionResponse"); fr.Exists() {
+	if fr := translatorcommon.GeminiPartFunctionResponse(part); fr.Exists() {
 		stepDoc := ojson.NewDocString(`{"type":"function_result","name":"","result":{}}`)
 		_ = stepDoc.Set("name", fr.Get("name").String())
 		if id := fr.Get("id"); id.Exists() {
@@ -1771,9 +2645,7 @@ func geminiPartToInteractionsSteps(part ojson.Result) [][]byte {
 		} else if callID := fr.Get("call_id"); callID.Exists() {
 			_ = stepDoc.Set("call_id", callID.String())
 		}
-		if response := fr.Get("response"); response.Exists() {
-			_ = stepDoc.SetRaw("result", response.Raw)
-		}
+		setInteractionsResultFromGeminiFunctionResponse(stepDoc, "result", fr)
 		return [][]byte{stepDoc.Bytes()}
 	}
 	if text := part.Get("text"); text.Exists() {
@@ -1840,6 +2712,84 @@ func geminiThoughtStepJSON(sig, text string) []byte {
 		translatorcommon.SetRawArrayItemsDoc(stepDoc, "content", [][]byte{item})
 	}
 	return stepDoc.Bytes()
+}
+
+func isEmptyGeminiInteractionsResponseObject(v ojson.Result) bool {
+	if !v.Exists() {
+		return true
+	}
+	if v.IsObject() {
+		empty := true
+		v.ForEach(func(_, _ ojson.Result) bool {
+			empty = false
+			return false
+		})
+		return empty
+	}
+	return strings.TrimSpace(v.Raw) == ""
+}
+
+func geminiInteractionsResponseHasOnlyResultKey(response ojson.Result) bool {
+	if !response.IsObject() {
+		return false
+	}
+	hasResult := false
+	onlyResult := true
+	response.ForEach(func(key, _ ojson.Result) bool {
+		if key.String() == "result" {
+			hasResult = true
+			return true
+		}
+		onlyResult = false
+		return false
+	})
+	return hasResult && onlyResult
+}
+
+func interactionsTextContentItem(text string) []byte {
+	textDoc := ojson.NewDocString(`{"type":"text","text":""}`)
+	_ = textDoc.Set("text", text)
+	return textDoc.Bytes()
+}
+
+func setInteractionsResultFromGeminiFunctionResponse(doc *ojson.Doc, path string, fr ojson.Result) {
+	var nestedItems [][]byte
+	if frParts := fr.Get("parts"); frParts.Exists() && frParts.IsArray() {
+		frParts.ForEach(func(_, nested ojson.Result) bool {
+			if text := nested.Get("text"); text.Exists() && text.String() == "" {
+				return true
+			}
+			if item := geminiPartToInteractionsContent(nested); len(item) > 0 {
+				nestedItems = append(nestedItems, item)
+			}
+			return true
+		})
+	}
+
+	response := fr.Get("response")
+	if len(nestedItems) > 0 {
+		items := make([][]byte, 0, len(nestedItems)+1)
+		if !isEmptyGeminiInteractionsResponseObject(response) {
+			if res := response.Get("result"); res.Exists() && geminiInteractionsResponseHasOnlyResultKey(response) {
+				if res.Type == ojson.String {
+					if strings.TrimSpace(res.String()) != "" {
+						items = append(items, interactionsTextContentItem(res.String()))
+					}
+				} else if raw := strings.TrimSpace(res.Raw); raw != "" {
+					items = append(items, interactionsTextContentItem(raw))
+				}
+			} else {
+				items = append(items, interactionsTextContentItem(response.Raw))
+			}
+		}
+		items = append(items, nestedItems...)
+		_ = doc.SetRawBytes(path, translatorcommon.JoinRawArray(items))
+		return
+	}
+
+	if response.Exists() {
+		_ = doc.SetRaw(path, response.Raw)
+	}
 }
 
 func geminiPartToInteractionsStep(part ojson.Result) []byte {

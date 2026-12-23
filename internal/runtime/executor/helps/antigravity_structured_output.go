@@ -1,19 +1,19 @@
 package helps
 
 import (
-	"regexp"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
-var claude55Model = regexp.MustCompile(`^claude-(opus|sonnet)-5-5(?:-(high|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?$`)
+var antigravityClaude55Model = regexp.MustCompile(`^(?:(?:claude-)?(?:opus|sonnet)-5-(5|6)(?:-(?:low|medium|high|xhigh|max|reasoning))?(?:-[0-9]{8})?(?:\[[^\[\]]+\])?|(?:claude-)?fable-[a-z0-9][a-z0-9._-]*(?:\[[^\[\]]+\])?)$`)
 
 // PrepareAntigravityClaudeStructuredOutput replaces native output schemas with
-// best-effort prompt instructions for Claude 5.5, which rejects forced tool use.
+// best-effort prompt instructions for Claude 5.5 and 5.6, which reject forced tool use.
 // Call after sensitive-word obfuscation and before schema cleaning or payload rules.
 // The boolean tells the request builder not to restore VALIDATED tool mode.
 func PrepareAntigravityClaudeStructuredOutput(model string, payload []byte) ([]byte, bool) {
@@ -28,13 +28,13 @@ func PrepareAntigravityClaudeStructuredOutput(model string, payload []byte) ([]b
 }
 
 // PrepareAntigravityClaudeStructuredOutputDoc replaces native output schemas with
-// best-effort prompt instructions in place on doc for Claude 5.5.
+// best-effort prompt instructions in place on doc for Claude 5.5 and 5.6.
 func PrepareAntigravityClaudeStructuredOutputDoc(model string, doc *ojson.Doc) bool {
 	if doc == nil || doc.Len() == 0 {
 		return false
 	}
 	model = strings.ToLower(thinking.ParseSuffix(strings.TrimSpace(model)).ModelName)
-	if !claude55Model.MatchString(model) {
+	if !antigravityClaude55Model.MatchString(model) {
 		return false
 	}
 
@@ -56,8 +56,10 @@ func PrepareAntigravityClaudeStructuredOutputDoc(model string, doc *ojson.Doc) b
 		return false
 	}
 
-	// Wrap the untouched schema as a format, not as format settings themselves.
-	format := ojson.Parse(`{"type":"json_schema","schema":` + schema.Raw + `}`)
+	// Normalize protobuf-encoded numeric constraints/types before embedding as JSON Schema.
+	formatDoc := ojson.NewDocString(`{"type":"json_schema"}`)
+	_ = formatDoc.SetRaw("schema", util.NormalizeJSONSchemaNumericConstraints(schema.Raw))
+	format := ojson.Parse(formatDoc.String())
 	instruction := common.BuildClaudeStructuredOutputInstruction(format)
 	systemPath := "request.systemInstruction"
 	if !doc.Get(systemPath).Exists() && doc.Get("request.system_instruction").Exists() {
@@ -76,8 +78,7 @@ func PrepareAntigravityClaudeStructuredOutputDoc(model string, doc *ojson.Doc) b
 	for _, container := range []string{"request.toolConfig", "request.tool_config"} {
 		for _, key := range []string{"functionCallingConfig", "function_calling_config"} {
 			path := container + "." + key
-			switch strings.ToUpper(doc.Get(path + ".mode").String()) {
-			case "ANY", "VALIDATED":
+			if isAntigravityForcedToolCallingMode(doc.Get(path + ".mode")) {
 				_ = doc.Set(path+".mode", "AUTO")
 				_ = util.DeleteJSONDocIfExists(doc, path+".allowedFunctionNames")
 				_ = util.DeleteJSONDocIfExists(doc, path+".allowed_function_names")
@@ -85,4 +86,20 @@ func PrepareAntigravityClaudeStructuredOutputDoc(model string, doc *ojson.Doc) b
 		}
 	}
 	return true
+}
+
+func isAntigravityForcedToolCallingMode(mode ojson.Result) bool {
+	switch mode.Type {
+	case ojson.String:
+		trimmed := strings.TrimSpace(mode.Str)
+		return strings.EqualFold(trimmed, "ANY") ||
+			strings.EqualFold(trimmed, "VALIDATED") ||
+			trimmed == "2" ||
+			trimmed == "4"
+	case ojson.Number:
+		code, ok := util.ParseExactJSONInt64(mode)
+		return ok && (code == 2 || code == 4)
+	default:
+		return false
+	}
 }

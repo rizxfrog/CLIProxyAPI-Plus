@@ -802,6 +802,31 @@ func TestConfigSynthesizer_OpenAICompat_UsesNamespacedProviderKey(t *testing.T) 
 	}
 }
 
+func TestVertexStreamFunctionCallArgumentsConfig(t *testing.T) {
+	cfg, err := config.ParseConfigBytes([]byte(`api-keys:
+  vertex:
+    - name: test
+      stream-function-call-arguments: true
+      keys:
+        - api-key: enabled
+        - api-key: disabled
+          stream-function-call-arguments: false
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{Config: cfg, Now: time.Now(), IDGenerator: NewStableIDGenerator()})
+	if err != nil || len(auths) != 2 {
+		t.Fatalf("synthesized %d keys, err=%v", len(auths), err)
+	}
+	for _, auth := range auths {
+		want := auth.Attributes["api_key"] == "enabled"
+		if got := auth.Attributes["stream_function_call_arguments"] == "true"; got != want {
+			t.Fatalf("stream_function_call_arguments = %t, want %t", got, want)
+		}
+	}
+}
+
 func TestConfigSynthesizer_VertexCompat(t *testing.T) {
 	synth := NewConfigSynthesizer()
 	ctx := &SynthesisContext{
@@ -1306,6 +1331,9 @@ func TestConfigSynthesizer_RequestScopedErrors(t *testing.T) {
 			XAIKey: []config.CodexKey{
 				{APIKey: "xai-key", BaseURL: "https://xai.api", RequestScopedErrors: rules},
 			},
+			VertexCompatAPIKey: []config.VertexCompatKey{
+				{APIKey: "vertex-key", BaseURL: "https://vertex.api", RequestScopedErrors: rules},
+			},
 			OpenAICompatibility: []config.OpenAICompatibility{
 				{
 					Name:                "compat",
@@ -1493,5 +1521,20 @@ func TestConfigSynthesizer_EmptyConnectionPoolBlockOptsIn(t *testing.T) {
 	}
 	if len(keylessAuths) != 1 || keylessAuths[0].ProxyConnectionPool == nil {
 		t.Fatalf("keyless OpenAI-compatible entry lost its group connection-pool block: %+v", keylessAuths)
+	}
+}
+
+func TestPlusConfigCredentialPreservesSourceIndex(t *testing.T) {
+	cfg := &config.Config{CodeBuddyCNKey: []config.CodeBuddyCNKey{{}, {APIKey: "example"}}}
+	rows, err := NewConfigSynthesizer().ConfigCredentials(&SynthesisContext{Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("got %d credentials, want one", len(rows))
+	}
+	row := rows[0]
+	if row.Family != "codebuddy-cn" || row.Index != 1 || row.KeyIndex != -1 || row.Auth.Attributes[coreauth.AttributeConfigIndex] != "1" {
+		t.Fatalf("unexpected origin %s[%d][%d]", row.Family, row.Index, row.KeyIndex)
 	}
 }

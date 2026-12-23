@@ -1,10 +1,9 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
-	"github.com/MoeForge/moego/base64"
 	"io"
 	"net"
 	"net/http"
@@ -12,8 +11,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 
 	"github.com/gorilla/websocket"
 	codexauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
@@ -58,27 +61,34 @@ func startCodexMockOAuthServers(t *testing.T, idToken string) (proxyURL string, 
 
 	mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
-			destConn, errDial := net.Dial("tcp", mockAuthServer.Listener.Addr().String())
-			if errDial != nil {
-				http.Error(w, errDial.Error(), http.StatusServiceUnavailable)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
 			hijacker, ok := w.(http.Hijacker)
 			if !ok {
-				_ = destConn.Close()
 				http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
 				return
 			}
-			clientConn, _, errHijack := hijacker.Hijack()
+			clientConn, clientBuf, errHijack := hijacker.Hijack()
 			if errHijack != nil {
-				_ = destConn.Close()
 				return
+			}
+			destConn, errDial := net.Dial("tcp", mockAuthServer.Listener.Addr().String())
+			if errDial != nil {
+				_, _ = clientConn.Write([]byte("HTTP/1.1 503 Service Unavailable\r\n\r\n"))
+				_ = clientConn.Close()
+				return
+			}
+			if _, errWrite := clientConn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); errWrite != nil {
+				_ = destConn.Close()
+				_ = clientConn.Close()
+				return
+			}
+			var clientReader io.Reader = clientConn
+			if clientBuf != nil && clientBuf.Reader != nil {
+				clientReader = clientBuf.Reader
 			}
 			go func() {
 				defer func() { _ = destConn.Close() }()
 				defer func() { _ = clientConn.Close() }()
-				_, _ = io.Copy(destConn, clientConn)
+				_, _ = io.Copy(destConn, clientReader)
 			}()
 			go func() {
 				defer func() { _ = destConn.Close() }()
@@ -110,7 +120,7 @@ func TestCodexExecutorRefresh_MissingPlanTypeDefaultsToFree(t *testing.T) {
 	proxyURL, teardown := startCodexMockOAuthServers(t, idTokenWithoutPlan)
 	defer teardown()
 
-	cfg := &config.Config{}
+	cfg := &config.Config{AuthDir: t.TempDir()}
 	executor := NewCodexExecutor(cfg)
 
 	storage := &codexauth.CodexTokenStorage{
@@ -186,7 +196,7 @@ func TestCodexExecutorRefresh_ExtractsPlanTypeWhenPresent(t *testing.T) {
 	proxyURL, teardown := startCodexMockOAuthServers(t, idTokenWithPlan)
 	defer teardown()
 
-	cfg := &config.Config{}
+	cfg := &config.Config{AuthDir: t.TempDir()}
 	executor := NewCodexExecutor(cfg)
 
 	storage := &codexauth.CodexTokenStorage{
@@ -262,7 +272,7 @@ func TestCodexExecutorRefresh_EmptyAttributesSnapshotIsolation(t *testing.T) {
 	proxyURL, teardown := startCodexMockOAuthServers(t, idTokenWithoutPlan)
 	defer teardown()
 
-	cfg := &config.Config{}
+	cfg := &config.Config{AuthDir: t.TempDir()}
 	executor := NewCodexExecutor(cfg)
 
 	emptyAttrs := map[string]string{}
@@ -279,7 +289,7 @@ func TestCodexExecutorRefresh_EmptyAttributesSnapshotIsolation(t *testing.T) {
 		ProxyURL:   proxyURL,
 		Attributes: emptyAttrs,
 		Metadata: map[string]any{
-			"refresh_token": "valid-refresh-token",
+			"refresh_token": "valid-refresh-token-empty-attrs",
 		},
 	}
 
@@ -293,6 +303,9 @@ func TestCodexExecutorRefresh_EmptyAttributesSnapshotIsolation(t *testing.T) {
 
 	if got := refreshed.Attributes["plan_type"]; got != "free" {
 		t.Errorf("refreshed.Attributes[plan_type] = %q, want free", got)
+	}
+	if got := refreshed.Metadata["account_id"]; got != "acc-codex-empty-attrs" {
+		t.Errorf("refreshed.Metadata[account_id] = %v, want acc-codex-empty-attrs", got)
 	}
 	// Verify original empty map was not modified
 	if _, exists := emptyAttrs["plan_type"]; exists {
@@ -340,26 +353,34 @@ func startDualCodexAndSIWCMockOAuthServer(t *testing.T, idToken string, failSIWC
 
 	mockProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodConnect {
-			destConn, errDial := net.Dial("tcp", mockAuthServer.Listener.Addr().String())
-			if errDial != nil {
-				http.Error(w, errDial.Error(), http.StatusServiceUnavailable)
-				return
-			}
-			w.WriteHeader(http.StatusOK)
 			hijacker, ok := w.(http.Hijacker)
 			if !ok {
-				_ = destConn.Close()
+				http.Error(w, "Hijacking not supported", http.StatusInternalServerError)
 				return
 			}
-			clientConn, _, errHijack := hijacker.Hijack()
+			clientConn, clientBuf, errHijack := hijacker.Hijack()
 			if errHijack != nil {
-				_ = destConn.Close()
 				return
+			}
+			destConn, errDial := net.Dial("tcp", mockAuthServer.Listener.Addr().String())
+			if errDial != nil {
+				_, _ = clientConn.Write([]byte("HTTP/1.1 503 Service Unavailable\r\n\r\n"))
+				_ = clientConn.Close()
+				return
+			}
+			if _, errWrite := clientConn.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); errWrite != nil {
+				_ = destConn.Close()
+				_ = clientConn.Close()
+				return
+			}
+			var clientReader io.Reader = clientConn
+			if clientBuf != nil && clientBuf.Reader != nil {
+				clientReader = clientBuf.Reader
 			}
 			go func() {
 				defer func() { _ = destConn.Close() }()
 				defer func() { _ = clientConn.Close() }()
-				_, _ = io.Copy(destConn, clientConn)
+				_, _ = io.Copy(destConn, clientReader)
 			}()
 			go func() {
 				defer func() { _ = destConn.Close() }()
@@ -389,7 +410,7 @@ func TestCodexExecutorRefreshSelectiveAndDual(t *testing.T) {
 	proxyURL, outerCount, siwcCount, teardown := startDualCodexAndSIWCMockOAuthServer(t, idToken, &failSIWC)
 	defer teardown()
 
-	executor := NewCodexExecutor(&config.Config{})
+	executor := NewCodexExecutor(&config.Config{AuthDir: t.TempDir()})
 	now := time.Now()
 
 	// 1. Only SIWC needs refresh (outer expires in 5 days, SIWC expires in 2 minutes)
@@ -1108,6 +1129,106 @@ func TestCodexExecutorUseSIWCImageRequestsBypassSIWCAndUseDirectImagesEndpoint(t
 	}
 }
 
+func TestReviewOverlayNoGrantPreservesRejectedAccessToken(t *testing.T) {
+	cfg := &config.Config{}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(NewCodexExecutor(cfg))
+	auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+		ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusError,
+		Unavailable: true, RejectedAccessToken: "revoked",
+		LastError: &cliproxyauth.Error{Code: "unauthorized", HTTPStatus: 401},
+		Metadata:  map[string]any{"access_token": "revoked", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339), "refreshToken": "legacy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID)
+	current, _ := manager.GetByID(auth.ID)
+	if current.RejectedAccessToken != "revoked" || !current.Unavailable || current.RenewalVerified || !current.LastRenewalVerifiedAt.IsZero() {
+		t.Fatalf("no-op admitted rejected token: rejected=%q unavailable=%t renewed=%t err=%v", current.RejectedAccessToken, current.Unavailable, current.RenewalVerified, errRefresh)
+	}
+	if current.Status != cliproxyauth.StatusError || current.LastError == nil || current.LastError.Code != "unauthorized" || current.LastError.HTTPStatus != http.StatusUnauthorized {
+		t.Fatal("no-op refresh cleared the original unauthorized failure")
+	}
+}
+
+func TestReviewNoOpRefreshPreservesExistingInferenceVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		legacy  bool
+		renewed bool
+	}{
+		{name: "no grant"},
+		{name: "legacy grant", legacy: true},
+		{name: "previous renewal", renewed: true},
+		{name: "legacy grant with previous renewal", legacy: true, renewed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.Config{}
+			manager := cliproxyauth.NewManager(nil, nil, nil)
+			manager.SetConfig(cfg)
+			manager.RegisterExecutor(NewCodexExecutor(cfg))
+			verifiedAt := time.Now().UTC().Add(-time.Hour)
+			renewedAt := time.Time{}
+			if tc.renewed {
+				renewedAt = verifiedAt.Add(-time.Minute)
+			}
+			metadata := map[string]any{"access_token": "still-valid", "expired": time.Now().Add(24 * time.Hour).Format(time.RFC3339)}
+			if tc.legacy {
+				metadata["refreshToken"] = "legacy"
+			}
+			auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+				ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusActive,
+				InferenceVerified: true, LastInferenceVerifiedAt: verifiedAt, AdoptedAt: verifiedAt,
+				RenewalVerified: tc.renewed, LastRenewalVerifiedAt: renewedAt, Metadata: metadata,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if _, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID); errRefresh != nil {
+					t.Fatal(errRefresh)
+				}
+				got, _ := manager.GetByID(auth.ID)
+				if !got.InferenceVerified || !got.LastInferenceVerifiedAt.Equal(verifiedAt) || !got.AdoptedAt.Equal(verifiedAt) || got.AdoptedGrantHash != auth.AdoptedGrantHash {
+					t.Fatalf("no-op erased inference verification: verified=%t verifiedAt=%s adoptedAt=%s", got.InferenceVerified, got.LastInferenceVerifiedAt, got.AdoptedAt)
+				}
+				if got.RenewalVerified != tc.renewed || !got.LastRenewalVerifiedAt.Equal(renewedAt) {
+					t.Fatal("no-op changed existing renewal verification")
+				}
+				if got.Unavailable || got.Metadata["access_token"] != "still-valid" {
+					t.Fatal("no-op changed the valid access token or its availability")
+				}
+			}
+		})
+	}
+}
+
+func TestCodexForceRefreshWithoutLocalOuterGrant(t *testing.T) {
+	cfg := &config.Config{}
+	manager := cliproxyauth.NewManager(nil, nil, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(NewCodexExecutor(cfg))
+	auth, err := manager.Register(t.Context(), &cliproxyauth.Auth{
+		ID: t.Name(), Provider: "codex", Status: cliproxyauth.StatusActive,
+		Metadata: map[string]any{"access_token": "unchanged", "expired": time.Now().Add(30 * 24 * time.Hour).Format(time.RFC3339), "refreshToken": "legacy"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, errRefresh := manager.ForceRefreshAuth(t.Context(), auth.ID); errRefresh != nil {
+		t.Fatal(errRefresh)
+	}
+	current, _ := manager.GetByID(auth.ID)
+	if current.Metadata["access_token"] != "unchanged" || current.RefreshError != nil || current.RefreshFailures != 0 || current.Unavailable {
+		t.Fatal("an explicit refresh without a usable outer grant must be a no-op")
+	}
+	if current.RenewalVerified || !current.LastRenewalVerifiedAt.IsZero() {
+		t.Fatal("a skipped refresh must not verify renewal")
+	}
+}
+
 func TestCodexExecutorRefreshHomeModeRefreshesSIWCWhenOnlySIWCDue(t *testing.T) {
 	idToken := makeTestCodexRefreshJWT("plus", "acc-home-1")
 	failSIWC := false
@@ -1115,7 +1236,7 @@ func TestCodexExecutorRefreshHomeModeRefreshesSIWCWhenOnlySIWCDue(t *testing.T) 
 	defer teardown()
 
 	now := time.Now().UTC()
-	cfg := &config.Config{}
+	cfg := &config.Config{AuthDir: t.TempDir()}
 	cfg.Home.Enabled = true
 	executor := NewCodexExecutor(cfg)
 
@@ -1362,6 +1483,7 @@ func TestCodexExecutorCodexClientIgnoresUseSIWC(t *testing.T) {
 		"codex_cli_rs/0.154.0 (Mac OS 26.5.2; arm64)",
 		"codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)",
 		"codex_exec/0.153.2 (Mac OS 26.6.2; arm64)",
+		"@agentclientprotocol/codex-acp/0.166.0 (Mac OS 27.2.0; arm64) unknown (@agentclientprotocol/codex-acp; 2.6.0)",
 	}
 
 	for _, ua := range codexUserAgents {
@@ -1696,5 +1818,202 @@ func TestCodexExecutorForceRefreshRejectedRefreshTokenWithoutDiskRotation_Issue7
 	_, errRefresh := executor.Refresh(cliproxyauth.WithForceRefresh(context.Background()), auth.Clone())
 	if errRefresh == nil {
 		t.Fatal("expected forced Refresh on unchanged rejected refresh_token without disk rotation to return an error, got nil")
+	}
+}
+
+type bufferedConnectClientHelloConn struct {
+	net.Conn
+	mu           sync.Mutex
+	connectBuf   []byte
+	realRespRead bool
+	synthResp    bytes.Reader
+}
+
+func (c *bufferedConnectClientHelloConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if !c.realRespRead && (len(c.connectBuf) == 0 && strings.HasPrefix(string(p), "CONNECT ") || len(c.connectBuf) > 0 && !bytes.HasSuffix(c.connectBuf, []byte("\r\n\r\n"))) {
+		c.connectBuf = append(c.connectBuf, p...)
+		if bytes.HasSuffix(c.connectBuf, []byte("\r\n\r\n")) {
+			c.synthResp.Reset([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
+		}
+		c.mu.Unlock()
+		return len(p), nil
+	}
+	if len(c.connectBuf) > 0 && !c.realRespRead && len(p) > 0 {
+		c.realRespRead = true
+		combined := append(append([]byte(nil), c.connectBuf...), p[0])
+		c.mu.Unlock()
+		if _, errWriteFirst := c.Conn.Write(combined); errWriteFirst != nil {
+			return 0, errWriteFirst
+		}
+		var window [4]byte
+		for {
+			copy(window[:3], window[1:4])
+			if _, errRead := io.ReadFull(c.Conn, window[3:4]); errRead != nil {
+				return 1, errRead
+			}
+			if string(window[:]) == "\r\n\r\n" {
+				break
+			}
+		}
+		if len(p) == 1 {
+			return 1, nil
+		}
+		n, errWriteRest := c.Conn.Write(p[1:])
+		return n + 1, errWriteRest
+	}
+	c.mu.Unlock()
+	return c.Conn.Write(p)
+}
+
+func (c *bufferedConnectClientHelloConn) Read(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.synthResp.Len() > 0 {
+		n, errRead := c.synthResp.Read(p)
+		c.mu.Unlock()
+		return n, errRead
+	}
+	c.mu.Unlock()
+	return c.Conn.Read(p)
+}
+
+func TestCodexMockOAuthProxyPreservesBufferedClientHello(t *testing.T) {
+	idToken := makeTestCodexRefreshJWT("plus", "acc-buffered-hello")
+	installBufferedDial := func(t *testing.T) {
+		t.Helper()
+		baseTransport, ok := http.DefaultTransport.(*http.Transport)
+		if !ok || baseTransport == nil {
+			t.Fatal("expected *http.Transport as DefaultTransport")
+		}
+		baseTransport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			rawConn, errDial := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if errDial != nil {
+				return nil, errDial
+			}
+			return &bufferedConnectClientHelloConn{Conn: rawConn}, nil
+		}
+	}
+
+	t.Run("single", func(t *testing.T) {
+		proxyURL, teardown := startCodexMockOAuthServers(t, idToken)
+		defer teardown()
+		installBufferedDial(t)
+
+		executor := NewCodexExecutor(&config.Config{AuthDir: t.TempDir()})
+		auth := &cliproxyauth.Auth{
+			ID:       "codex-buffered-hello-single",
+			Provider: "codex",
+			ProxyURL: proxyURL,
+			Metadata: map[string]any{
+				"type":          "codex",
+				"access_token":  "old-access",
+				"refresh_token": "valid-refresh-buffered-hello-single",
+			},
+		}
+		if _, errRefresh := executor.Refresh(context.Background(), auth); errRefresh != nil {
+			t.Fatalf("executor.Refresh error = %v", errRefresh)
+		}
+	})
+
+	t.Run("dual", func(t *testing.T) {
+		failSIWC := false
+		proxyURL, _, _, teardown := startDualCodexAndSIWCMockOAuthServer(t, idToken, &failSIWC)
+		defer teardown()
+		installBufferedDial(t)
+
+		executor := NewCodexExecutor(&config.Config{AuthDir: t.TempDir()})
+		auth := &cliproxyauth.Auth{
+			ID:       "codex-buffered-hello-dual",
+			Provider: "codex",
+			ProxyURL: proxyURL,
+			Metadata: map[string]any{
+				"type":          "codex",
+				"access_token":  "old-access",
+				"refresh_token": "valid-refresh-buffered-hello-dual",
+			},
+		}
+		if _, errRefresh := executor.Refresh(context.Background(), auth); errRefresh != nil {
+			t.Fatalf("executor.Refresh error = %v", errRefresh)
+		}
+	})
+}
+
+func TestCodexExecutorConfiguredExtraUserAgentsBypassSIWC(t *testing.T) {
+	var gotAuthHeader string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeader = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"model\":\"gpt-5.4\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n"))
+	}))
+	defer upstream.Close()
+
+	auth := &cliproxyauth.Auth{
+		ID:       "codex-siwc-extra-ua-direct",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"base_url": upstream.URL,
+			"use_siwc": "true",
+		},
+		Metadata: map[string]any{
+			"type":         "codex",
+			"access_token": "outer-non-siwc-token",
+			"account_id":   "acct-non-siwc",
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token":  "siwc-token-must-not-be-used",
+				"refresh_token": "siwc-refresh-token",
+				"client_id":     "oaiapp_direct",
+			},
+		},
+	}
+
+	cfg := &config.Config{
+		SDKConfig: config.SDKConfig{
+			Client: config.ClientConfig{
+				Codex: config.CodexClientConfig{
+					ExtraUserAgents: []string{"orca_desktop"},
+				},
+			},
+		},
+	}
+	executor := NewCodexExecutor(cfg)
+	reqPayload := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`)
+
+	cases := []struct {
+		name     string
+		ua       string
+		wantAuth string
+	}{
+		{name: "configured orca_desktop uses outer token", ua: "orca_desktop/0.177.3 (Mac OS 27.2.0; arm64) unknown (orca_desktop; 0.0.0)", wantAuth: "Bearer outer-non-siwc-token"},
+		{name: "built-in codex_cli_rs uses outer token", ua: "codex_cli_rs/0.177.3", wantAuth: "Bearer outer-non-siwc-token"},
+		{name: "unrelated client uses SIWC token", ua: "curl/8.7.1", wantAuth: "Bearer siwc-token-must-not-be-used"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotAuthHeader = ""
+			_, errExec := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "gpt-5.4",
+				Payload: reqPayload,
+			}, cliproxyexecutor.Options{
+				SourceFormat: sdktranslator.FormatOpenAIResponse,
+				Headers:      http.Header{"User-Agent": []string{tc.ua}},
+			})
+			if errExec != nil {
+				t.Fatalf("Execute(%q) error: %v", tc.ua, errExec)
+			}
+			if gotAuthHeader != tc.wantAuth {
+				t.Fatalf("Execute(%q) Authorization = %q, want %q", tc.ua, gotAuthHeader, tc.wantAuth)
+			}
+
+			req := httptest.NewRequest(http.MethodPost, upstream.URL+"/responses", nil)
+			req.Header.Set("User-Agent", tc.ua)
+			if errPrep := executor.PrepareRequest(req, auth); errPrep != nil {
+				t.Fatalf("PrepareRequest(%q) error: %v", tc.ua, errPrep)
+			}
+			if got := req.Header.Get("Authorization"); got != tc.wantAuth {
+				t.Fatalf("PrepareRequest(%q) Authorization = %q, want %q", tc.ua, got, tc.wantAuth)
+			}
+		})
 	}
 }

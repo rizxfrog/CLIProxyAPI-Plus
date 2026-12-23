@@ -2,13 +2,14 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/MoeForge/moego/base64"
 	"net/http"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -153,7 +154,7 @@ func TestIssue6742_RejectedUnexpiredJWTRecoversViaBackgroundRefreshAfterTransien
 		if !m.beginRefreshJob(context.Background(), job) {
 			t.Fatal("beginRefreshJob returned false")
 		}
-		if _, errRefresh := m.refreshAuthForRequestAtEpoch(context.Background(), job.id, "", job.registrationEpoch, refreshUnconditional); errRefresh != nil {
+		if _, errRefresh := m.refreshAuthForRequestAtEpoch(context.Background(), job.id, "", job.registrationEpoch); errRefresh != nil {
 			t.Fatalf("background refreshAuthForRequestAtEpoch error = %v", errRefresh)
 		}
 		m.finishRefreshJob(job, time.Time{}, false)
@@ -287,7 +288,7 @@ func TestIssue6742_InStreamUnauthorizedMarksRejectedTokenAndSchedulesRefresh(t *
 		if !m.beginRefreshJob(context.Background(), job) {
 			t.Fatal("beginRefreshJob returned false")
 		}
-		if _, errRefresh := m.refreshAuthForRequestAtEpoch(context.Background(), job.id, "", job.registrationEpoch, refreshUnconditional); errRefresh != nil {
+		if _, errRefresh := m.refreshAuthForRequestAtEpoch(context.Background(), job.id, "", job.registrationEpoch); errRefresh != nil {
 			t.Fatalf("background refresh error = %v", errRefresh)
 		}
 		m.finishRefreshJob(job, time.Time{}, false)

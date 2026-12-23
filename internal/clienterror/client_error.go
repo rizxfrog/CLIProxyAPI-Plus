@@ -16,15 +16,20 @@ import (
 const StatusClientClosedRequest = 499
 
 var requestFaultCodes = map[string]struct{}{
-	"cyber_policy":                {},
-	"context_length_exceeded":     {},
-	"message_too_big":             {},
-	"string_above_max_length":     {},
-	"invalid_prompt":              {},
-	"invalid_value":               {},
-	"unsupported_value":           {},
-	"invalid_request_error":       {},
-	"previous_response_not_found": {},
+	"cyber_policy":                   {},
+	"cyber_policy_violation":         {},
+	"bio_policy":                     {},
+	"misalignment_policy_violation":  {},
+	"content_policy_violation":       {},
+	"image_content_policy_violation": {},
+	"context_length_exceeded":        {},
+	"message_too_big":                {},
+	"string_above_max_length":        {},
+	"invalid_prompt":                 {},
+	"invalid_value":                  {},
+	"unsupported_value":              {},
+	"invalid_request_error":          {},
+	"previous_response_not_found":    {},
 }
 
 var requestFaultTypes = map[string]struct{}{
@@ -106,6 +111,11 @@ func IsRequestFault(status int, err error) bool {
 	if IsDevinRequestPermissionDenied(status, err) {
 		return true
 	}
+	// Cloudflare 403 "error code: 1010" rejects the caller's browser/client
+	// signature (such as a blocked User-Agent) rather than credential validity.
+	if IsCloudflareSignatureBlock(status, err) {
+		return true
+	}
 	// Anthropic reports an exhausted API credit balance as 400 with an
 	// invalid_request_error body. Preserve credential cooldown and rotation
 	// without weakening generic 400 request-fault handling.
@@ -120,11 +130,12 @@ func IsRequestFault(status int, err error) bool {
 	if hasRequestFaultBody(err) {
 		return true
 	}
-	if err != nil && (IsItemNotPersisted(err.Error()) || IsGeminiFilterBlockError(err) || IsClaudePolicyRefusalError(err)) {
+	if err != nil && (IsItemNotPersisted(err.Error()) || IsOpenAIPolicyBlockError(err) || IsGeminiFilterBlockError(err) || IsClaudePolicyRefusalError(err)) {
 		return true
 	}
 	switch status {
 	case http.StatusBadRequest,
+		http.StatusMethodNotAllowed,
 		http.StatusConflict,
 		http.StatusRequestEntityTooLarge,
 		http.StatusUnprocessableEntity:
@@ -254,7 +265,7 @@ func ClaudePolicyRefusalMessage(payload []byte) (string, bool) {
 		detailsType := strings.ToLower(strings.TrimSpace(details.Get("type").String()))
 		category := strings.ToLower(strings.TrimSpace(details.Get("category").String()))
 		explanation := strings.TrimSpace(details.Get("explanation").String())
-		if stopReason == "refusal" || detailsType == "refusal" || category == "cyber" {
+		if stopReason == "refusal" || detailsType == "refusal" || isClaudeRefusalCategory(category) {
 			if explanation != "" {
 				if category != "" {
 					return "claude refusal (" + category + "): " + explanation, true
@@ -297,6 +308,85 @@ func IsClaudePolicyRefusalError(err error) bool {
 		}
 	}
 	return false
+}
+
+func isClaudeRefusalCategory(category string) bool {
+	switch category {
+	case "cyber", "bio", "frontier_llm", "reasoning_extraction", "general_harms":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsOpenAIPolicyBlockError reports whether err carries an OpenAI/Codex plain-text
+// biological, cybersecurity, or safety prompt policy block message.
+func IsOpenAIPolicyBlockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	matched := false
+	hasStructuredNonFault := false
+	forEachErrorJSONBody(err, func(body string) bool {
+		for _, prefix := range []string{"error.", "response.error.", "body.error.", ""} {
+			code := strings.ToLower(strings.TrimSpace(ojson.Get(body, prefix+"code").String()))
+			errType := strings.ToLower(strings.TrimSpace(ojson.Get(body, prefix+"type").String()))
+			if prefix == "" && (errType == "error" || errType == "response.failed" || errType == "response.error") {
+				errType = ""
+			}
+			msg := strings.TrimSpace(ojson.Get(body, prefix+"message").String())
+			if code == "" && errType == "" && msg == "" {
+				continue
+			}
+			_, codeFault := requestFaultCodes[code]
+			_, typeFault := requestFaultTypes[errType]
+			if (code != "" && !codeFault) || (errType != "" && !typeFault) {
+				hasStructuredNonFault = true
+				return true
+			}
+			if hasOpenAIPolicyBlockPrefix(msg) {
+				matched = true
+				return true
+			}
+		}
+		return false
+	})
+	if hasStructuredNonFault {
+		return false
+	}
+	if matched {
+		return true
+	}
+	if isOpenAIPolicyBlockRawText(err.Error()) {
+		return true
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		if isOpenAIPolicyBlockRawText(string(responseBody.ResponseBody())) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOpenAIPolicyBlockRawText(raw string) bool {
+	trimmed := unwrapKnownErrorWrapper(strings.TrimSpace(raw))
+	if trimmed == "" || ojson.Valid(trimmed) {
+		return false
+	}
+	return hasOpenAIPolicyBlockPrefix(trimmed)
+}
+
+func hasOpenAIPolicyBlockPrefix(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return strings.HasPrefix(lower, "this content was flagged for possible biological risk.") ||
+		strings.HasPrefix(lower, "this content was flagged for possible cybersecurity risk.") ||
+		strings.HasPrefix(lower, "this request has been flagged for possible cybersecurity risk.") ||
+		strings.HasPrefix(lower, "this request was blocked due to a misalignment policy violation.") ||
+		strings.HasPrefix(lower, "invalid prompt: we've limited access to this content for safety reasons.")
 }
 
 func isClaudePolicyRefusalText(text string) bool {
@@ -360,6 +450,71 @@ func IsDevinRequestPermissionDenied(status int, err error) bool {
 	return false
 }
 
+// IsDevinContentPolicyError reports whether a 403 error from Devin is a
+// prompt content-policy rejection rather than a quota or credential failure.
+func IsDevinContentPolicyError(status int, err error) bool {
+	if status <= 0 && err != nil {
+		status = HTTPStatusFromError(err)
+	}
+	if status != http.StatusForbidden || err == nil {
+		return false
+	}
+	if IsDevinContentPolicyText(err.Error()) {
+		return true
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		return IsDevinContentPolicyText(string(responseBody.ResponseBody()))
+	}
+	return false
+}
+
+// IsDevinContentPolicyText reports whether text describes a Devin
+// permission_denied content-policy rejection.
+func IsDevinContentPolicyText(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	return lower != "" &&
+		strings.Contains(lower, "devin upstream error (permission_denied):") &&
+		strings.Contains(lower, "blocked by our content policy")
+}
+
+// IsCloudflareSignatureBlock reports whether a 403 error is Cloudflare's
+// plain-text "error code: 1010" browser-signature rejection caused by the
+// request's client headers (for example a blocked User-Agent) rather than
+// a credential, quota, or model failure.
+func IsCloudflareSignatureBlock(status int, err error) bool {
+	if status <= 0 && err != nil {
+		status = HTTPStatusFromError(err)
+	}
+	if status != http.StatusForbidden || err == nil {
+		return false
+	}
+	if IsCloudflareSignatureBlockText(err.Error()) {
+		return true
+	}
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
+		return IsCloudflareSignatureBlockText(string(responseBody.ResponseBody()))
+	}
+	return false
+}
+
+// IsCloudflareSignatureBlockText reports whether raw error text is Cloudflare's
+// plain-text "error code: 1010" browser-signature block.
+func IsCloudflareSignatureBlockText(text string) bool {
+	trimmed := unwrapKnownErrorWrapper(strings.TrimSpace(text))
+	if trimmed == "" || ojson.Valid(trimmed) {
+		return false
+	}
+	return strings.EqualFold(trimmed, "error code: 1010")
+}
+
 func isDevinRequestPermissionDeniedText(text string) bool {
 	lower := strings.ToLower(strings.TrimSpace(text))
 	if lower == "" || !strings.Contains(lower, "permission_denied") {
@@ -381,84 +536,96 @@ func IsCreditBalanceTooLow(status int, err error) bool {
 	return hasCreditBalanceTooLowBody(err)
 }
 
-func hasCreditBalanceTooLowBody(err error) bool {
+func unwrapKnownErrorWrapper(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	const streamTerminatedPrefix = "responses stream terminated after "
+	if strings.HasPrefix(strings.ToLower(trimmed), streamTerminatedPrefix) {
+		rest := trimmed[len(streamTerminatedPrefix):]
+		if colon := strings.IndexByte(rest, ':'); colon >= 0 {
+			return strings.TrimSpace(rest[colon+1:])
+		}
+	}
+	return trimmed
+}
+
+func extractTrustedErrorJSON(raw string) (string, bool) {
+	body := unwrapKnownErrorWrapper(raw)
+	if body == "" || !ojson.Valid(body) {
+		return "", false
+	}
+	return body, true
+}
+
+func forEachErrorJSONBody(err error, fn func(body string) bool) bool {
 	if err == nil {
 		return false
 	}
-	body := strings.TrimSpace(err.Error())
 	type responseBodyProvider interface {
 		ResponseBody() []byte
 	}
 	var responseBody responseBodyProvider
 	if errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0 {
-		body = strings.TrimSpace(string(responseBody.ResponseBody()))
-	}
-	if body == "" || !ojson.Valid(body) {
-		return false
-	}
-	for _, path := range []string{"error.message", "message", "response.error.message", "body.error.message"} {
-		msg := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
-		if strings.HasPrefix(msg, "your credit balance is too low") {
+		if body, ok := extractTrustedErrorJSON(string(responseBody.ResponseBody())); ok && fn(body) {
 			return true
 		}
 	}
+	if body, ok := extractTrustedErrorJSON(err.Error()); ok && fn(body) {
+		return true
+	}
 	return false
+}
+
+func hasCreditBalanceTooLowBody(err error) bool {
+	return forEachErrorJSONBody(err, func(body string) bool {
+		for _, path := range []string{"error.message", "message", "response.error.message", "body.error.message"} {
+			msg := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
+			if strings.HasPrefix(msg, "your credit balance is too low") {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func hasModelNotFoundErrorBody(err error) bool {
-	if err == nil {
-		return false
-	}
-	body := strings.TrimSpace(err.Error())
-	if body == "" || !ojson.Valid(body) {
-		return false
-	}
-	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
-		code := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
-		if code == "model_not_found" || code == "model_not_found_error" {
-			return true
+	return forEachErrorJSONBody(err, func(body string) bool {
+		for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+			code := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
+			if code == "model_not_found" || code == "model_not_found_error" {
+				return true
+			}
 		}
-	}
-	return false
+		return false
+	})
 }
 
 func hasAuthenticationErrorBody(err error) bool {
-	if err == nil {
-		return false
-	}
-	body := strings.TrimSpace(err.Error())
-	if body == "" || !ojson.Valid(body) {
-		return false
-	}
-	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
-		if errType := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String())); errType == "authentication_error" {
-			return true
+	return forEachErrorJSONBody(err, func(body string) bool {
+		for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
+			if errType := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String())); errType == "authentication_error" {
+				return true
+			}
 		}
-	}
-	return false
+		return false
+	})
 }
 
 func hasRequestFaultBody(err error) bool {
-	if err == nil {
-		return false
-	}
-	body := strings.TrimSpace(err.Error())
-	if body == "" || !ojson.Valid(body) {
-		return false
-	}
-	for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
-		code := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
-		if _, ok := requestFaultCodes[code]; ok {
-			return true
+	return forEachErrorJSONBody(err, func(body string) bool {
+		for _, path := range []string{"error.code", "code", "response.error.code", "body.error.code"} {
+			code := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
+			if _, ok := requestFaultCodes[code]; ok {
+				return true
+			}
 		}
-	}
-	for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
-		errType := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
-		if _, ok := requestFaultTypes[errType]; ok {
-			return true
+		for _, path := range []string{"error.type", "type", "response.error.type", "body.error.type"} {
+			errType := strings.ToLower(strings.TrimSpace(ojson.Get(body, path).String()))
+			if _, ok := requestFaultTypes[errType]; ok {
+				return true
+			}
 		}
-	}
-	return false
+		return false
+	})
 }
 
 // IsClientCancellation reports whether an HTTP status code or error represents

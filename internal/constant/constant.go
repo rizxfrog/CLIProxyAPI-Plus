@@ -110,4 +110,6 @@ const (
 	// uploading a credential JSON file exported from the running client, so this
 	// provider has no login flow and no token refresh.
 	Dumate = "dumate"
+	// GoogleUltra represents the Google AI Ultra OAuth provider identifier.
+	GoogleUltra = "google-ultra"
 )

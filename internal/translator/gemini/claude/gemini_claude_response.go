@@ -12,9 +12,11 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	translatorcommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/common"
+	geminicommon "github.com/router-for-me/CLIProxyAPI/v8/internal/translator/gemini/common"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
@@ -28,7 +30,10 @@ type Params struct {
 	ToolNameMap                  map[string]string
 	SanitizedNameMap             map[string]string
 	SawToolCall                  bool
+	HasVisibleOutput             bool
 	HasFinalEvents               bool
+	HasMalformedError            bool
+	HasUsageMetadata             bool
 	FinishReason                 string
 	InputTokens                  int64
 	OutputTokens                 int64
@@ -37,15 +42,38 @@ type Params struct {
 	CurrentToolIsParameterless   bool   // Whether the open tool_use block was declared parameterless
 	CurrentToolInputEmitted      bool   // Whether cleaned input JSON was already emitted for the open tool_use block
 	CurrentToolPendingEmpty      bool   // Whether an empty "{}" input_json_delta is deferred awaiting tool_use completion
+	CurrentToolInputOpen         bool   // Whether the emitted input_json_delta stream is awaiting an object closing brace
 	ActiveToolCall               *translatorcommon.VertexStreamingToolCall
 	PendingToolThoughtSignatures []string
 	HasIncompleteToolCall        bool
+	LastSignatureTarget          string
+	CurrentThinkingHasText       bool
+	UsedToolIDs                  map[string]struct{}
 }
 
 const geminiMalformedFunctionCallErrorPayload = `{"type":"error","error":{"type":"api_error","message":"Gemini response finished with MALFORMED_FUNCTION_CALL"}}`
 
-func isGeminiMalformedFunctionCall(finishReason string, sawToolCall bool) bool {
-	return finishReason == "MALFORMED_FUNCTION_CALL" && !sawToolCall
+func isGeminiMalformedFunctionCall(finishReason string, hasVisibleOutput bool) bool {
+	return strings.EqualFold(strings.TrimSpace(finishReason), "MALFORMED_FUNCTION_CALL") && !hasVisibleOutput
+}
+
+func isGeminiNonEmptyFunctionCall(fc ojson.Result) bool {
+	if !fc.IsObject() {
+		return false
+	}
+	if strings.TrimSpace(fc.Get("name").String()) != "" || strings.TrimSpace(fc.Get("id").String()) != "" {
+		return true
+	}
+	if partial := fc.Get("partialArgs"); partial.IsArray() && len(partial.Array()) > 0 {
+		return true
+	}
+	if partial := fc.Get("partial_args"); partial.IsArray() && len(partial.Array()) > 0 {
+		return true
+	}
+	if args := fc.Get("args"); args.IsObject() && len(args.Map()) > 0 {
+		return true
+	}
+	return false
 }
 
 func resolveGeminiClaudeStopReason(finishReason string, sawToolCall bool) string {
@@ -66,6 +94,67 @@ func resolveGeminiClaudeStopReason(finishReason string, sawToolCall bool) string
 
 // toolUseIDCounter provides a process-wide unique counter for tool use identifiers.
 var toolUseIDCounter uint64
+
+func nextGeminiClaudeFallbackToolUseID(toolName string) string {
+	prefix := strings.TrimSpace(toolName)
+	if prefix == "" {
+		prefix = "tool"
+	}
+	return util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d_%d", prefix, time.Now().UnixNano(), atomic.AddUint64(&toolUseIDCounter, 1)))
+}
+
+func isValidPreservedClaudeToolUseID(rawID string) (string, bool) {
+	trimmed := strings.TrimSpace(rawID)
+	if trimmed == "" {
+		return "", false
+	}
+	sanitized := util.SanitizeClaudeToolID(trimmed)
+	if sanitized != trimmed || util.IsGeminiClaudeToolUseID(sanitized) {
+		return "", false
+	}
+	return sanitized, true
+}
+
+func resolveGeminiClaudeToolUseID(rawID, fallbackToolName string, used, reserved map[string]struct{}) string {
+	trimmed := strings.TrimSpace(rawID)
+	isOccupied := func(id string, allowFirstReserved bool) bool {
+		if used != nil {
+			if _, exists := used[id]; exists {
+				return true
+			}
+		}
+		if !allowFirstReserved && reserved != nil {
+			if _, exists := reserved[id]; exists {
+				return true
+			}
+		}
+		return false
+	}
+
+	if validID, ok := isValidPreservedClaudeToolUseID(trimmed); ok && !isOccupied(validID, true) {
+		cloned := strings.Clone(validID)
+		if used != nil {
+			used[cloned] = struct{}{}
+		}
+		return cloned
+	}
+
+	fallbackPrefix := fallbackToolName
+	if trimmed != "" {
+		sanitized := util.SanitizeClaudeToolID(trimmed)
+		if !util.IsGeminiClaudeToolUseID(sanitized) {
+			fallbackPrefix = sanitized
+		}
+	}
+	candidate := nextGeminiClaudeFallbackToolUseID(fallbackPrefix)
+	for isOccupied(candidate, false) {
+		candidate = nextGeminiClaudeFallbackToolUseID(fallbackPrefix)
+	}
+	if used != nil {
+		used[candidate] = struct{}{}
+	}
+	return candidate
+}
 
 // ConvertGeminiResponseToClaude performs sophisticated streaming response format conversion.
 // This function implements a complex state machine that translates backend client responses
@@ -101,20 +190,98 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		output = translatorcommon.AppendSSEEventString(output, event, payload, 3)
 	}
 	p := (*param).(*Params)
-	flushPendingToolInput := func() {
-		if p.ResponseType == 3 && p.CurrentToolPendingEmpty && !p.CurrentToolInputEmitted {
-			data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, p.ResponseIndex)), "delta.partial_json", "{}")
-			appendEvent("content_block_delta", string(data))
+	emitToolInput := func(partialJSON string) {
+		if partialJSON == "" {
+			return
+		}
+		deltaDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, p.ResponseIndex))
+		_ = deltaDoc.Set("delta.partial_json", partialJSON)
+		appendEvent("content_block_delta", deltaDoc.String())
+	}
+	appendToolInputObject := func(partialJSON string) {
+		trimmed := strings.TrimSpace(partialJSON)
+		if trimmed == "" {
+			return
+		}
+		if ojson.Valid(trimmed) && ojson.Parse(trimmed).IsObject() {
+			objectBody := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(trimmed, "{"), "}"))
+			if objectBody == "" {
+				if !p.CurrentToolInputEmitted && !p.CurrentToolInputOpen {
+					p.CurrentToolPendingEmpty = true
+				}
+				return
+			}
+			if p.CurrentToolInputOpen {
+				emitToolInput("," + objectBody)
+			} else {
+				emitToolInput("{" + objectBody)
+				p.CurrentToolInputOpen = true
+			}
 			p.CurrentToolInputEmitted = true
 			p.CurrentToolPendingEmpty = false
+			return
+		}
+		emitToolInput(partialJSON)
+		p.CurrentToolInputEmitted = true
+		p.CurrentToolPendingEmpty = false
+	}
+	flushPendingToolInput := func() {
+		if p.ResponseType != 3 {
+			return
+		}
+		if p.CurrentToolInputOpen {
+			emitToolInput("}")
+			p.CurrentToolInputOpen = false
+		} else if p.CurrentToolPendingEmpty && !p.CurrentToolInputEmitted {
+			emitToolInput("{}")
+			p.CurrentToolInputEmitted = true
+		}
+		p.CurrentToolPendingEmpty = false
+	}
+	emitCarrierThinkingBlock := func(signature string) {
+		if signature == "" {
+			return
+		}
+		appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`, p.ResponseIndex))
+		sigDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`, p.ResponseIndex))
+		_ = sigDoc.Set("delta.signature", signature)
+		appendEvent("content_block_delta", sigDoc.String())
+		appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, p.ResponseIndex))
+		p.ResponseIndex++
+		p.ResponseType = 0
+		p.HasContent = true
+	}
+	flushPendingToolThoughtSignatures := func() {
+		if len(p.PendingToolThoughtSignatures) == 0 {
+			return
+		}
+		sigs := p.PendingToolThoughtSignatures
+		p.PendingToolThoughtSignatures = nil
+		for _, sig := range sigs {
+			emitCarrierThinkingBlock(translatorcommon.EncodeGeminiClaudeCarrierSignature(sig, translatorcommon.GeminiClaudeCarrierPrevious, translatorcommon.GeminiClaudeCarrierFunction))
+		}
+	}
+	closeCurrentBlock := func() {
+		if p.ResponseType == 0 {
+			return
+		}
+		wasToolUse := p.ResponseType == 3
+		flushPendingToolInput()
+		appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, p.ResponseIndex))
+		p.ResponseIndex++
+		p.ResponseType = 0
+		if wasToolUse {
+			flushPendingToolThoughtSignatures()
 		}
 	}
 	abortActiveToolCall := func() {
 		p.HasIncompleteToolCall = true
+		p.LastSignatureTarget = ""
 		if p.ActiveToolCall != nil {
 			p.ActiveToolCall = nil
 			p.PendingToolThoughtSignatures = nil
 			p.CurrentToolPendingEmpty = false
+			p.CurrentToolInputOpen = false
 			if p.ResponseType == 3 {
 				p.ResponseIndex++
 				p.ResponseType = 0
@@ -126,15 +293,15 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		if p.ActiveToolCall != nil || p.HasIncompleteToolCall {
 			return [][]byte{}
 		}
-		if isGeminiMalformedFunctionCall(p.FinishReason, p.SawToolCall) {
-			if p.ResponseType != 0 {
-				flushPendingToolInput()
-				appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, p.ResponseIndex))
-				p.ResponseType = 0
-			}
+		if p.HasMalformedError && p.HasFinalEvents {
+			return [][]byte{}
+		}
+		if isGeminiMalformedFunctionCall(p.FinishReason, p.HasVisibleOutput) {
+			closeCurrentBlock()
 			if !p.HasFinalEvents {
 				appendEvent("error", geminiMalformedFunctionCallErrorPayload)
 				p.HasFinalEvents = true
+				p.HasMalformedError = true
 			}
 			if len(output) > 0 {
 				return [][]byte{output}
@@ -147,11 +314,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 			p.HasContent = true
 		}
 		if p.HasContent {
-			if p.ResponseType != 0 {
-				flushPendingToolInput()
-				appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, p.ResponseIndex))
-				p.ResponseType = 0
-			}
+			closeCurrentBlock()
 			if !p.HasFinalEvents {
 				stopReason := resolveGeminiClaudeStopReason(p.FinishReason, p.SawToolCall)
 				templateDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":"%s","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`, stopReason))
@@ -169,7 +332,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		return [][]byte{}
 	}
 
-	if isGeminiMalformedFunctionCall(p.FinishReason, p.SawToolCall) && p.HasFinalEvents {
+	if p.HasMalformedError && p.HasFinalEvents {
 		return [][]byte{}
 	}
 
@@ -186,20 +349,19 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		if signature == "" {
 			return
 		}
-		p := (*param).(*Params)
-		if p.ResponseType != 0 {
-			flushPendingToolInput()
-			appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, p.ResponseIndex))
-			p.ResponseIndex++
-			p.ResponseType = 0
+		closeCurrentBlock()
+		emitCarrierThinkingBlock(signature)
+	}
+
+	appendTrailingCarrierThinkingBlock := func(signature string) {
+		target := p.LastSignatureTarget
+		if target == geminiClaudeUnsupportedSignatureTarget {
+			return
 		}
-		appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`, p.ResponseIndex))
-		data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"signature_delta","signature":""}}`, p.ResponseIndex)), "delta.signature", signature)
-		appendEvent("content_block_delta", string(data))
-		appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, p.ResponseIndex))
-		p.ResponseIndex++
-		p.ResponseType = 0
-		p.HasContent = true
+		if target != "" {
+			signature = translatorcommon.EncodeGeminiClaudeCarrierSignature(signature, translatorcommon.GeminiClaudeCarrierPrevious, target)
+		}
+		appendCarrierThinkingBlock(signature)
 	}
 
 	// Initialize the streaming session with a message_start event
@@ -228,6 +390,15 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		partResults := partsResult.Array()
 		for i := 0; i < len(partResults); i++ {
 			partResult := partResults[i]
+			if geminicommon.HasUnsupportedPartPayload(partResult, "text", "functionCall") {
+				if p.ActiveToolCall != nil {
+					abortActiveToolCall()
+				}
+				closeCurrentBlock()
+				p.LastSignatureTarget = geminiClaudeUnsupportedSignatureTarget
+				p.CurrentThinkingHasText = false
+				continue
+			}
 
 			// Extract the different types of content from each part
 			partTextResult := partResult.Get("text")
@@ -244,7 +415,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 			isThought := partResult.Get("thought").Bool()
 
 			if hasThoughtSignature && (!partTextResult.Exists() || partTextResult.String() == "") && !functionCallResult.Exists() {
-				if (*param).(*Params).ResponseType == 2 {
+				if p.ResponseType == 2 && p.CurrentThinkingHasText {
 					appendSignatureDelta(partSig)
 					continue
 				}
@@ -252,13 +423,13 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 					p.PendingToolThoughtSignatures = append(p.PendingToolThoughtSignatures, partSig)
 					continue
 				}
-				appendCarrierThinkingBlock(partSig)
+				appendTrailingCarrierThinkingBlock(partSig)
 				continue
 			}
 
 			if isThought {
 				if hasThoughtSignature && (!partTextResult.Exists() || partTextResult.String() == "") {
-					if (*param).(*Params).ResponseType == 2 {
+					if p.ResponseType == 2 && p.CurrentThinkingHasText {
 						appendSignatureDelta(partSig)
 					} else if p.ActiveToolCall != nil {
 						p.PendingToolThoughtSignatures = append(p.PendingToolThoughtSignatures, partSig)
@@ -280,17 +451,18 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 					appendEvent("content_block_delta", string(data))
 					(*param).(*Params).HasContent = true
 				} else {
-					if (*param).(*Params).ResponseType != 0 {
-						flushPendingToolInput()
-						appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, (*param).(*Params).ResponseIndex))
-						(*param).(*Params).ResponseIndex++
-					}
+					closeCurrentBlock()
 
+					p.CurrentThinkingHasText = false
 					appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"thinking","thinking":""}}`, (*param).(*Params).ResponseIndex))
 					data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"thinking_delta","thinking":""}}`, (*param).(*Params).ResponseIndex)), "delta.thinking", partText)
 					appendEvent("content_block_delta", string(data))
 					(*param).(*Params).ResponseType = 2
 					(*param).(*Params).HasContent = true
+				}
+				if partText != "" {
+					p.CurrentThinkingHasText = true
+					p.LastSignatureTarget = translatorcommon.GeminiClaudeCarrierText
 				}
 				if hasThoughtSignature {
 					appendSignatureDelta(partSig)
@@ -306,6 +478,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 
 				if active := p.ActiveToolCall; active != nil && active.CanContinueWith(functionCallResult) {
 					p.SawToolCall = true
+					p.HasVisibleOutput = true
 					delta, fcDone := active.Assembler.PushFunctionCall(functionCallResult)
 					if active.Assembler.Err() != nil {
 						abortActiveToolCall()
@@ -337,7 +510,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 							sigs := p.PendingToolThoughtSignatures
 							p.PendingToolThoughtSignatures = nil
 							for _, sig := range sigs {
-								appendCarrierThinkingBlock(sig)
+								appendCarrierThinkingBlock(translatorcommon.EncodeGeminiClaudeCarrierSignature(sig, translatorcommon.GeminiClaudeCarrierPrevious, translatorcommon.GeminiClaudeCarrierFunction))
 							}
 						}
 					}
@@ -352,8 +525,11 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 						abortActiveToolCall()
 						continue
 					}
+					if p.UsedToolIDs == nil {
+						p.UsedToolIDs = make(map[string]struct{})
+					}
 					upstreamID := strings.Clone(strings.TrimSpace(functionCallResult.Get("id").String()))
-					toolID := util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", upstreamToolName, atomic.AddUint64(&toolUseIDCounter, 1)))
+					toolID := resolveGeminiClaudeToolUseID(upstreamID, upstreamToolName, p.UsedToolIDs, nil)
 					active := translatorcommon.NewVertexStreamingToolCall(rawToolName, clientToolName, upstreamID, toolID, 0)
 					if len(originalRequestRawJSON) > 0 {
 						toolNameForClean := clientToolName
@@ -370,27 +546,25 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 					}
 
 					p.SawToolCall = true
+					p.HasVisibleOutput = true
 					if hasThoughtSignature {
 						appendCarrierThinkingBlock(partSig)
 					}
-					if p.ResponseType != 0 {
-						flushPendingToolInput()
-						appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, p.ResponseIndex))
-						p.ResponseIndex++
-						p.ResponseType = 0
-					}
+					closeCurrentBlock()
 
 					active.Index = p.ResponseIndex
 					p.CurrentToolName = clientToolName
 					p.CurrentToolIsParameterless = util.ClaudeToolIsParameterless(clientToolName, originalRequestRawJSON)
 					p.CurrentToolInputEmitted = false
 					p.CurrentToolPendingEmpty = false
+					p.CurrentToolInputOpen = false
 					dataDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`, p.ResponseIndex))
 					_ = dataDoc.Set("content_block.id", toolID)
 					_ = dataDoc.Set("content_block.name", clientToolName)
 					appendEvent("content_block_start", dataDoc.String())
 					p.ResponseType = 3
 					p.HasContent = true
+					p.LastSignatureTarget = translatorcommon.GeminiClaudeCarrierFunction
 
 					if p.CurrentToolIsParameterless {
 						if fcDone {
@@ -417,97 +591,84 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 				if p.ActiveToolCall != nil {
 					abortActiveToolCall()
 				}
-				if (*param).(*Params).ResponseType == 3 && upstreamToolName == "" {
+				if p.ResponseType == 3 && upstreamToolName == "" {
 					if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
-						(*param).(*Params).SawToolCall = true
-						partialJSON := util.CleanClaudeToolArgumentsWithTranslated(fcArgsResult.Raw, (*param).(*Params).CurrentToolName, originalRequestRawJSON, requestRawJSON)
-						if (*param).(*Params).CurrentToolIsParameterless {
-							if (*param).(*Params).CurrentToolInputEmitted {
-								partialJSON = ""
-							} else {
-								(*param).(*Params).CurrentToolInputEmitted = true
-								(*param).(*Params).CurrentToolPendingEmpty = false
+						p.SawToolCall = true
+						if fcArgsResult.IsObject() && len(fcArgsResult.Map()) > 0 {
+							p.HasVisibleOutput = true
+						}
+						partialJSON := util.CleanClaudeToolArgumentsWithTranslated(fcArgsResult.Raw, p.CurrentToolName, originalRequestRawJSON, requestRawJSON)
+						if p.CurrentToolIsParameterless {
+							if !p.CurrentToolInputEmitted {
+								emitToolInput("{}")
+								p.CurrentToolInputEmitted = true
+								p.CurrentToolPendingEmpty = false
 							}
 						} else if partialJSON == "{}" {
-							if !(*param).(*Params).CurrentToolInputEmitted {
-								(*param).(*Params).CurrentToolPendingEmpty = true
+							if !p.CurrentToolInputEmitted && !p.CurrentToolInputOpen {
+								p.CurrentToolPendingEmpty = true
 							}
-							partialJSON = ""
 						} else if partialJSON != "" {
-							(*param).(*Params).CurrentToolInputEmitted = true
-							(*param).(*Params).CurrentToolPendingEmpty = false
-						}
-						if partialJSON != "" || !(*param).(*Params).CurrentToolPendingEmpty {
-							data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, (*param).(*Params).ResponseIndex)), "delta.partial_json", partialJSON)
-							appendEvent("content_block_delta", string(data))
+							appendToolInputObject(partialJSON)
 						}
 					}
 					if hasThoughtSignature {
-						appendCarrierThinkingBlock(partSig)
+						p.PendingToolThoughtSignatures = append(p.PendingToolThoughtSignatures, partSig)
 					}
 					continue
 				}
-				if rawToolName == "" && !functionCallResult.Get("args").Exists() {
+				if !isGeminiNonEmptyFunctionCall(functionCallResult) {
 					if hasThoughtSignature {
-						appendCarrierThinkingBlock(partSig)
+						appendTrailingCarrierThinkingBlock(partSig)
 					}
 					continue
 				}
 				(*param).(*Params).SawToolCall = true
+				(*param).(*Params).HasVisibleOutput = true
 
 				if hasThoughtSignature {
 					appendCarrierThinkingBlock(partSig)
 				}
+				closeCurrentBlock()
 
-				if (*param).(*Params).ResponseType == 3 {
-					flushPendingToolInput()
-					appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, (*param).(*Params).ResponseIndex))
-					(*param).(*Params).ResponseIndex++
-					(*param).(*Params).ResponseType = 0
+				p.CurrentToolName = clientToolName
+				p.CurrentToolIsParameterless = util.ClaudeToolIsParameterless(clientToolName, originalRequestRawJSON)
+				p.CurrentToolInputEmitted = false
+				p.CurrentToolPendingEmpty = false
+				p.CurrentToolInputOpen = false
+				if p.UsedToolIDs == nil {
+					p.UsedToolIDs = make(map[string]struct{})
 				}
-				if (*param).(*Params).ResponseType != 0 {
-					flushPendingToolInput()
-					appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, (*param).(*Params).ResponseIndex))
-					(*param).(*Params).ResponseIndex++
-				}
-
-				(*param).(*Params).CurrentToolName = clientToolName
-				(*param).(*Params).CurrentToolIsParameterless = util.ClaudeToolIsParameterless(clientToolName, originalRequestRawJSON)
-				(*param).(*Params).CurrentToolInputEmitted = false
-				(*param).(*Params).CurrentToolPendingEmpty = false
-				dataDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`, (*param).(*Params).ResponseIndex))
-				_ = dataDoc.Set("content_block.id", util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", upstreamToolName, atomic.AddUint64(&toolUseIDCounter, 1))))
+				toolID := resolveGeminiClaudeToolUseID(functionCallResult.Get("id").String(), upstreamToolName, p.UsedToolIDs, nil)
+				dataDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"tool_use","id":"","name":"","input":{}}}`, p.ResponseIndex))
+				_ = dataDoc.Set("content_block.id", toolID)
 				_ = dataDoc.Set("content_block.name", clientToolName)
 				appendEvent("content_block_start", dataDoc.String())
 
 				if fcArgsResult := functionCallResult.Get("args"); fcArgsResult.Exists() {
 					partialJSON := util.CleanClaudeToolArgumentsWithTranslated(fcArgsResult.Raw, clientToolName, originalRequestRawJSON, requestRawJSON)
-					if (*param).(*Params).CurrentToolIsParameterless {
-						if (*param).(*Params).CurrentToolInputEmitted {
-							partialJSON = ""
-						} else {
-							(*param).(*Params).CurrentToolInputEmitted = true
+					if p.CurrentToolIsParameterless {
+						if !p.CurrentToolInputEmitted {
+							emitToolInput("{}")
+							p.CurrentToolInputEmitted = true
+							p.CurrentToolPendingEmpty = false
 						}
 					} else if partialJSON == "{}" {
-						(*param).(*Params).CurrentToolPendingEmpty = true
-						partialJSON = ""
+						p.CurrentToolPendingEmpty = true
 					} else if partialJSON != "" {
-						(*param).(*Params).CurrentToolInputEmitted = true
-					}
-					if partialJSON != "" || !(*param).(*Params).CurrentToolPendingEmpty {
-						data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"input_json_delta","partial_json":""}}`, (*param).(*Params).ResponseIndex)), "delta.partial_json", partialJSON)
-						appendEvent("content_block_delta", string(data))
+						appendToolInputObject(partialJSON)
 					}
 				}
 				(*param).(*Params).ResponseType = 3
 				(*param).(*Params).HasContent = true
+				p.LastSignatureTarget = translatorcommon.GeminiClaudeCarrierFunction
 				continue
 			}
 
 			if partTextResult.Exists() {
 				partText := partTextResult.String()
 				if hasThoughtSignature && partText == "" {
-					if (*param).(*Params).ResponseType == 2 {
+					if p.ResponseType == 2 && p.CurrentThinkingHasText {
 						appendSignatureDelta(partSig)
 						continue
 					}
@@ -532,16 +693,24 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 					appendEvent("content_block_delta", string(data))
 					(*param).(*Params).HasContent = true
 				} else {
-					if (*param).(*Params).ResponseType != 0 {
-						flushPendingToolInput()
-						appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, (*param).(*Params).ResponseIndex))
-						(*param).(*Params).ResponseIndex++
-					}
+					closeCurrentBlock()
 					appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"text","text":""}}`, (*param).(*Params).ResponseIndex))
 					data, _ := ojson.SetBytes([]byte(fmt.Sprintf(`{"type":"content_block_delta","index":%d,"delta":{"type":"text_delta","text":""}}`, (*param).(*Params).ResponseIndex)), "delta.text", partText)
 					appendEvent("content_block_delta", string(data))
 					(*param).(*Params).ResponseType = 1
 					(*param).(*Params).HasContent = true
+				}
+				if partText != "" {
+					p.LastSignatureTarget = translatorcommon.GeminiClaudeCarrierText
+					if strings.TrimSpace(partText) != "" {
+						p.HasVisibleOutput = true
+					}
+				}
+				if hasThoughtSignature && partText != "" {
+					// Keep explicitly signed text parts isolated from subsequent unsigned text.
+					appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, p.ResponseIndex))
+					p.ResponseIndex++
+					p.ResponseType = 0
 				}
 				continue
 			}
@@ -557,42 +726,48 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		}
 	}
 
-	if finish := ojson.GetBytesNoCopy(rawJSON, "candidates.0.finishReason"); finish.Exists() && finish.String() != "" {
+	finish := ojson.GetBytesNoCopy(rawJSON, "candidates.0.finishReason")
+	hasFinishReason := finish.Type == ojson.String && strings.TrimSpace(finish.String()) != ""
+	if hasFinishReason {
 		(*param).(*Params).FinishReason = strings.Clone(finish.String())
 		flushPendingToolInput()
 	}
 
-	usageResult := ojson.GetBytesNoCopy(rawJSON, "usageMetadata")
-	if usageResult.Exists() {
-		cachedTokens := usageResult.Get("cachedContentTokenCount").Int()
-		promptTokens := usageResult.Get("promptTokenCount").Int() - cachedTokens
+	usageResult, isTerminalUsage := extractGeminiChunkUsage(rawJSON)
+	if usageResult.Exists() && (isTerminalUsage || !p.HasUsageMetadata) {
+		if isTerminalUsage {
+			p.HasUsageMetadata = true
+		}
+		rawPromptTokens := firstGeminiUsageInt(usageResult, "promptTokenCount", "prompt_token_count")
+		cachedTokens := firstGeminiUsageInt(usageResult, "cachedContentTokenCount", "cached_content_token_count")
+		promptTokens := rawPromptTokens - cachedTokens
 		if promptTokens < 0 {
 			promptTokens = 0
 		}
-		outputTokens := usageResult.Get("candidatesTokenCount").Int() + usageResult.Get("thoughtsTokenCount").Int()
-		if outputTokens == 0 && usageResult.Get("totalTokenCount").Int() > 0 {
-			outputTokens = usageResult.Get("totalTokenCount").Int() - usageResult.Get("promptTokenCount").Int()
+		candidatesTokens := firstGeminiUsageInt(usageResult, "candidatesTokenCount", "candidates_token_count")
+		thoughtsTokens := firstGeminiUsageInt(usageResult, "thoughtsTokenCount", "thoughts_token_count")
+		totalTokens := firstGeminiUsageInt(usageResult, "totalTokenCount", "total_token_count")
+		outputTokens := candidatesTokens + thoughtsTokens
+		if outputTokens == 0 && totalTokens > 0 {
+			outputTokens = totalTokens - rawPromptTokens
 			if outputTokens < 0 {
 				outputTokens = 0
 			}
 		}
-		(*param).(*Params).InputTokens = promptTokens
-		(*param).(*Params).OutputTokens = outputTokens
-		(*param).(*Params).CachedTokens = cachedTokens
+		p.InputTokens = promptTokens
+		p.OutputTokens = outputTokens
+		p.CachedTokens = cachedTokens
 	}
 
-	if isGeminiMalformedFunctionCall((*param).(*Params).FinishReason, (*param).(*Params).SawToolCall) && !(*param).(*Params).HasFinalEvents {
-		if (*param).(*Params).ResponseType != 0 {
-			flushPendingToolInput()
-			appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, (*param).(*Params).ResponseIndex))
-			(*param).(*Params).ResponseType = 0
-		}
+	if isGeminiMalformedFunctionCall(p.FinishReason, p.HasVisibleOutput) && !p.HasFinalEvents {
+		closeCurrentBlock()
 		appendEvent("error", geminiMalformedFunctionCallErrorPayload)
-		(*param).(*Params).HasFinalEvents = true
+		p.HasFinalEvents = true
+		p.HasMalformedError = true
 		return [][]byte{output}
 	}
 
-	if usageResult.Exists() && bytes.Contains(rawJSON, []byte(`"finishReason"`)) && !(*param).(*Params).HasFinalEvents && p.ActiveToolCall == nil && !p.HasIncompleteToolCall {
+	if isTerminalUsage && hasFinishReason && !p.HasFinalEvents && p.ActiveToolCall == nil && !p.HasIncompleteToolCall {
 		if !(*param).(*Params).HasContent && (*param).(*Params).HasFirstResponse {
 			appendEvent("content_block_start", fmt.Sprintf(`{"type":"content_block_start","index":%d,"content_block":{"type":"text","text":""}}`, (*param).(*Params).ResponseIndex))
 			(*param).(*Params).ResponseType = 1
@@ -600,11 +775,7 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 		}
 
 		if (*param).(*Params).HasContent {
-			if (*param).(*Params).ResponseType != 0 {
-				flushPendingToolInput()
-				appendEvent("content_block_stop", fmt.Sprintf(`{"type":"content_block_stop","index":%d}`, (*param).(*Params).ResponseIndex))
-				(*param).(*Params).ResponseType = 0
-			}
+			closeCurrentBlock()
 
 			stopReason := resolveGeminiClaudeStopReason((*param).(*Params).FinishReason, (*param).(*Params).SawToolCall)
 			templateDoc := ojson.NewDocString(fmt.Sprintf(`{"type":"message_delta","delta":{"stop_reason":"%s","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`, stopReason))
@@ -620,6 +791,29 @@ func ConvertGeminiResponseToClaude(_ context.Context, _ string, originalRequestR
 	}
 
 	return [][]byte{output}
+}
+
+func extractGeminiChunkUsage(rawJSON []byte) (ojson.Result, bool) {
+	for _, key := range []string{"usageMetadata", "usage_metadata"} {
+		if usageResult := ojson.GetBytesNoCopy(rawJSON, key); usageResult.IsObject() {
+			return usageResult, true
+		}
+	}
+	for _, key := range []string{"cpaUsageMetadata", "cpa_usage_metadata"} {
+		if cpaUsageResult := ojson.GetBytesNoCopy(rawJSON, key); cpaUsageResult.IsObject() {
+			return cpaUsageResult, false
+		}
+	}
+	return ojson.Result{}, false
+}
+
+func firstGeminiUsageInt(usageResult ojson.Result, keys ...string) int64 {
+	for _, key := range keys {
+		if v := usageResult.Get(key); v.Exists() {
+			return v.Int()
+		}
+	}
+	return 0
 }
 
 // ConvertGeminiResponseToClaudeNonStream converts a non-streaming Gemini response to a non-streaming Claude response.
@@ -660,6 +854,24 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 	thinkingBuilder := strings.Builder{}
 	var thinkingSignature string
 	hasToolCall := false
+	hasVisibleOutput := false
+	lastSignatureTarget := ""
+	lastBlockSignedThinking := false
+	usedToolIDs := make(map[string]struct{})
+	var reservedToolIDs map[string]struct{}
+	if parts.IsArray() {
+		for _, part := range parts.Array() {
+			if part.Get("thought").Bool() {
+				continue
+			}
+			if validID, ok := isValidPreservedClaudeToolUseID(part.Get("functionCall.id").String()); ok {
+				if reservedToolIDs == nil {
+					reservedToolIDs = make(map[string]struct{})
+				}
+				reservedToolIDs[validID] = struct{}{}
+			}
+		}
+	}
 	var blocks [][]byte
 
 	flushText := func() {
@@ -676,6 +888,7 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 		if thinkingBuilder.Len() == 0 && thinkingSignature == "" {
 			return
 		}
+		wasSigned := thinkingSignature != ""
 		blockDoc := ojson.NewDocString(`{"type":"thinking","thinking":""}`)
 		_ = blockDoc.Set("thinking", thinkingBuilder.String())
 		if thinkingSignature != "" {
@@ -684,6 +897,7 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 		blocks = append(blocks, blockDoc.Bytes())
 		thinkingBuilder.Reset()
 		thinkingSignature = ""
+		lastBlockSignedThinking = wasSigned
 	}
 
 	appendCarrierThinkingBlock := func(signature string) {
@@ -697,6 +911,13 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 
 	if parts.IsArray() {
 		for _, part := range parts.Array() {
+			if geminicommon.HasUnsupportedPartPayload(part, "text", "functionCall") {
+				flushThinking()
+				flushText()
+				lastSignatureTarget = geminiClaudeUnsupportedSignatureTarget
+				lastBlockSignedThinking = false
+				continue
+			}
 			thoughtSignatureResult := part.Get("thoughtSignature")
 			if !thoughtSignatureResult.Exists() {
 				thoughtSignatureResult = part.Get("thought_signature")
@@ -710,13 +931,18 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 			functionCall := part.Get("functionCall")
 			isThought := part.Get("thought").Bool()
 
-			if isThought {
+			if isThought && (text.String() != "" || partSig == "") {
 				flushText()
+				if thinkingSignature != "" && (text.String() != "" || partSig != "") {
+					flushThinking()
+				}
 				if partSig != "" {
 					thinkingSignature = partSig
 				}
 				if text.Exists() && text.String() != "" {
 					thinkingBuilder.WriteString(text.String())
+					lastSignatureTarget = translatorcommon.GeminiClaudeCarrierText
+					lastBlockSignedThinking = false
 				}
 				continue
 			}
@@ -724,13 +950,21 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 			// If this is a part without visible text or function call, and thinking is in progress:
 			// this signature belongs to the thinking block!
 			if (!text.Exists() || text.String() == "") && !functionCall.Exists() {
-				if thinkingBuilder.Len() > 0 && partSig != "" {
+				if thinkingBuilder.Len() > 0 && thinkingSignature == "" && partSig != "" {
 					thinkingSignature = partSig
 					continue
 				}
 				if partSig != "" {
+					if lastSignatureTarget == geminiClaudeUnsupportedSignatureTarget {
+						continue
+					}
 					flushThinking()
 					flushText()
+					if lastBlockSignedThinking {
+						partSig = translatorcommon.EncodeGeminiClaudeCarrierSignature(partSig, translatorcommon.GeminiClaudeCarrierStandalone, translatorcommon.GeminiClaudeCarrierAny)
+					} else if lastSignatureTarget != "" {
+						partSig = translatorcommon.EncodeGeminiClaudeCarrierSignature(partSig, translatorcommon.GeminiClaudeCarrierPrevious, lastSignatureTarget)
+					}
 					appendCarrierThinkingBlock(partSig)
 					continue
 				}
@@ -741,17 +975,28 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 			flushThinking()
 
 			if functionCall.Exists() {
+				if !isGeminiNonEmptyFunctionCall(functionCall) {
+					if partSig != "" {
+						flushText()
+						appendCarrierThinkingBlock(partSig)
+					}
+					continue
+				}
 				flushText()
 				if partSig != "" {
 					appendCarrierThinkingBlock(partSig)
 				}
 				hasToolCall = true
+				hasVisibleOutput = true
+				lastSignatureTarget = translatorcommon.GeminiClaudeCarrierFunction
+				lastBlockSignedThinking = false
 
 				upstreamToolName := functionCall.Get("name").String()
 				upstreamToolName = util.RestoreSanitizedToolName(sanitizedNameMap, upstreamToolName)
 				clientToolName := util.MapToolName(toolNameMap, upstreamToolName)
+				toolID := resolveGeminiClaudeToolUseID(functionCall.Get("id").String(), upstreamToolName, usedToolIDs, reservedToolIDs)
 				toolBlockDoc := ojson.NewDocString(`{"type":"tool_use","id":"","name":"","input":{}}`)
-				_ = toolBlockDoc.Set("id", util.SanitizeClaudeToolID(fmt.Sprintf("%s-%d", upstreamToolName, atomic.AddUint64(&toolUseIDCounter, 1))))
+				_ = toolBlockDoc.Set("id", toolID)
 				_ = toolBlockDoc.Set("name", clientToolName)
 				inputRaw := "{}"
 				if args := functionCall.Get("args"); args.Exists() && ojson.Valid(args.Raw) && args.IsObject() {
@@ -768,6 +1013,14 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 					appendCarrierThinkingBlock(partSig)
 				}
 				textBuilder.WriteString(text.String())
+				if strings.TrimSpace(text.String()) != "" {
+					hasVisibleOutput = true
+				}
+				lastSignatureTarget = translatorcommon.GeminiClaudeCarrierText
+				lastBlockSignedThinking = false
+				if partSig != "" {
+					flushText()
+				}
 				continue
 			}
 
@@ -790,7 +1043,7 @@ func ConvertGeminiResponseToClaudeNonStream(_ context.Context, _ string, origina
 	if finish := root.Get("candidates.0.finishReason"); finish.Exists() {
 		finishReason = finish.String()
 	}
-	if isGeminiMalformedFunctionCall(finishReason, hasToolCall) {
+	if isGeminiMalformedFunctionCall(finishReason, hasVisibleOutput) {
 		return []byte(geminiMalformedFunctionCallErrorPayload)
 	}
 	_ = outDoc.Set("stop_reason", resolveGeminiClaudeStopReason(finishReason, hasToolCall))

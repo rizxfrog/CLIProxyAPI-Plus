@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -562,3 +562,6 @@ func CredentialFileName(email, sub string) string {
 	}
 	return "meta-oauth.json"
 }
+
+// SetHTTPClient supplies a host-owned credential acquisition client.
+func (a *MetaAuth) SetHTTPClient(client *http.Client) { a.httpClient = client }

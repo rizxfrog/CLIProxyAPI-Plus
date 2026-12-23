@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
 )
 
@@ -233,13 +233,22 @@ func decodeHomeDispatchError(raw []byte) error {
 		message = "home returned error"
 	}
 
+	if code == "scheduler_rejected" {
+		rejectCode := strings.TrimSpace(detail.Code)
+		if rejectCode == "" {
+			rejectCode = "auth_unavailable"
+		}
+		return wrapSchedulerRejectError(&Error{Code: rejectCode, Message: message})
+	}
+
 	result := &Error{Code: code, Message: message, Retryable: detail.Retryable, HTTPStatus: http.StatusBadGateway}
 	switch strings.ToLower(code) {
 	case "model_not_found":
 		result.HTTPStatus = http.StatusNotFound
 	case "model_cooldown":
 		result.HTTPStatus = http.StatusTooManyRequests
-		cooldownErr := &homeDispatchRetryAfterError{cause: result}
+		result.Message = detail.BlockingReasons.Describe(result.Message)
+		cooldownErr := &homeDispatchRetryAfterError{cause: result, CredentialBlockingSummary: detail.BlockingReasons}
 		if detail.RetryAfterMS > 0 {
 			cooldownErr.retryAfter = time.Duration(detail.RetryAfterMS) * time.Millisecond
 		}
@@ -257,7 +266,12 @@ func decodeHomeDispatchError(raw []byte) error {
 		result.HTTPStatus = http.StatusPaymentRequired
 	case "user_period_limit_exceeded":
 		result.HTTPStatus = http.StatusTooManyRequests
-	case "auth_not_found", "auth_unavailable", "refresh_temporarily_unavailable", "home_unavailable",
+	case "auth_not_found", "auth_unavailable":
+		result.HTTPStatus = http.StatusServiceUnavailable
+		if summary := detail.BlockingReasons.BlockingSummary(); summary != "" {
+			return &authUnavailableError{base: result, blockingSummary: summary}
+		}
+	case "refresh_temporarily_unavailable", "home_unavailable",
 		"concurrency_protocol_required", "concurrency_tracker_unavailable", "concurrency_node_unavailable":
 		result.HTTPStatus = http.StatusServiceUnavailable
 	}
@@ -292,6 +306,14 @@ func SafeResponseHeaders(err error) http.Header {
 		}
 		return nil
 	}
+	var poolCooldown *poolCooldownTerminalError
+	if errors.As(err, &poolCooldown) && poolCooldown != nil {
+		return poolCooldown.SafeResponseHeaders()
+	}
+	var poolRetry *poolRetryAfterError
+	if errors.As(err, &poolRetry) && poolRetry != nil {
+		return poolRetry.SafeResponseHeaders()
+	}
 	var trusted *trustedRetryAfterError
 	if errors.As(err, &trusted) && trusted != nil {
 		return trusted.SafeResponseHeaders()
@@ -310,7 +332,7 @@ func SafeResponseHeaders(err error) http.Header {
 	}
 	var modelCooldown *modelCooldownError
 	if errors.As(err, &modelCooldown) && modelCooldown != nil {
-		return modelCooldown.Headers()
+		return modelCooldown.SafeResponseHeaders()
 	}
 	var unavailable *authUnavailableError
 	if errors.As(err, &unavailable) && unavailable != nil {

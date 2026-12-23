@@ -1,0 +1,4 @@
+interface:
+  display_name: "Upstream Sync"
+  short_description: "Merge upstream releases and verify CLIProxyAPI-Plus providers"
+  default_prompt: "Use $upstream-sync to sync the specified upstream release into feature/dev and verify fork behavior."

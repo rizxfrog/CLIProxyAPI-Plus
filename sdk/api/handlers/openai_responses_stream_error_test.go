@@ -1,10 +1,11 @@
 package handlers
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestBuildOpenAIResponsesStreamErrorChunk(t *testing.T) {
@@ -340,5 +341,152 @@ func TestBuildOpenAIResponsesStreamChunksMapAnthropicPromptTooLongToContextLengt
 	}
 	if _, hasCode := otherPayload.Response.Error["code"]; hasCode {
 		t.Fatalf("unrelated invalid_request_error unexpectedly gained code: %v", otherPayload.Response.Error)
+	}
+}
+
+func TestBuildOpenAIResponsesStreamErrorChunk_BodyErrorLayoutAndBlankPolicyFallback(t *testing.T) {
+	bodyWrapped := BuildOpenAIResponsesStreamErrorChunk(
+		http.StatusBadRequest,
+		`{"type":"error","body":{"error":{"code":"bio_policy","message":"   "}},"sequence_number":9}`,
+		1,
+	)
+	var chunk openAIResponsesStreamErrorChunk
+	if err := json.Unmarshal(bodyWrapped, &chunk); err != nil {
+		t.Fatalf("unmarshal error chunk: %v (%s)", err, bodyWrapped)
+	}
+	if chunk.SequenceNumber != 9 {
+		t.Fatalf("sequence_number = %d, want 9", chunk.SequenceNumber)
+	}
+	if chunk.Error["code"] != "bio_policy" {
+		t.Fatalf("error.code = %v, want bio_policy", chunk.Error["code"])
+	}
+	if chunk.Error["message"] != "This content was flagged for possible biological risk." {
+		t.Fatalf("error.message = %v, want official bio_policy fallback", chunk.Error["message"])
+	}
+
+	genericPolicy := BuildOpenAIResponsesStreamErrorChunk(
+		http.StatusBadRequest,
+		`{"error":{"code":"content_policy_violation","message":"   "}}`,
+		2,
+	)
+	var genericChunk openAIResponsesStreamErrorChunk
+	if err := json.Unmarshal(genericPolicy, &genericChunk); err != nil {
+		t.Fatalf("unmarshal generic policy chunk: %v", err)
+	}
+	if genericChunk.Error["message"] != "content_policy_violation" {
+		t.Fatalf("error.message = %v, want content_policy_violation", genericChunk.Error["message"])
+	}
+
+	scalarBody := BuildOpenAIResponsesStreamErrorChunk(
+		http.StatusServiceUnavailable,
+		`{"type":"error","body":{"error":"model is at capacity"},"sequence_number":4}`,
+		0,
+	)
+	var scalarChunk openAIResponsesStreamErrorChunk
+	if err := json.Unmarshal(scalarBody, &scalarChunk); err != nil {
+		t.Fatalf("unmarshal scalar body chunk: %v", err)
+	}
+	if scalarChunk.SequenceNumber != 4 {
+		t.Fatalf("sequence_number = %d, want 4", scalarChunk.SequenceNumber)
+	}
+	if scalarChunk.Error["message"] != "model is at capacity" {
+		t.Fatalf("error.message = %v, want scalar message", scalarChunk.Error["message"])
+	}
+
+	scalarFailed := BuildOpenAIResponsesStreamFailedChunk(
+		http.StatusServiceUnavailable,
+		`{"error":"model is at capacity","sequence_number":6}`,
+		0,
+	)
+	var failedPayload struct {
+		SequenceNumber int `json:"sequence_number"`
+		Response       struct {
+			Error map[string]any `json:"error"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal(scalarFailed, &failedPayload); err != nil {
+		t.Fatalf("unmarshal scalar failed chunk: %v", err)
+	}
+	if failedPayload.SequenceNumber != 6 || failedPayload.Response.Error["message"] != "model is at capacity" {
+		t.Fatalf("unexpected scalar failed payload: %+v", failedPayload)
+	}
+}
+
+func TestBuildOpenAIResponsesStreamErrorChunk_DevinContentPolicyUsesUnauthorizedClient(t *testing.T) {
+	const devinPolicyMsg = "devin upstream error (permission_denied): Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again."
+
+	errChunkBytes := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, devinPolicyMsg, 1)
+	var errChunk openAIResponsesStreamErrorChunk
+	if errUnmarshal := json.Unmarshal(errChunkBytes, &errChunk); errUnmarshal != nil {
+		t.Fatalf("unmarshal error chunk: %v", errUnmarshal)
+	}
+	if errChunk.Error["code"] != "unauthorized_client" {
+		t.Fatalf("error.code = %v, want unauthorized_client (chunk=%s)", errChunk.Error["code"], string(errChunkBytes))
+	}
+
+	failedChunkBytes := BuildOpenAIResponsesStreamFailedChunk(http.StatusForbidden, devinPolicyMsg, 2)
+	var failedPayload struct {
+		Response struct {
+			Error map[string]any `json:"error"`
+		} `json:"response"`
+	}
+	if errUnmarshal := json.Unmarshal(failedChunkBytes, &failedPayload); errUnmarshal != nil {
+		t.Fatalf("unmarshal failed chunk: %v", errUnmarshal)
+	}
+	if failedPayload.Response.Error["code"] != "unauthorized_client" {
+		t.Fatalf("response.error.code = %v, want unauthorized_client (chunk=%s)", failedPayload.Response.Error["code"], string(failedChunkBytes))
+	}
+
+	genericChunkBytes := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, "forbidden", 3)
+	var genericChunk openAIResponsesStreamErrorChunk
+	if errUnmarshal := json.Unmarshal(genericChunkBytes, &genericChunk); errUnmarshal != nil {
+		t.Fatalf("unmarshal generic chunk: %v", errUnmarshal)
+	}
+	if genericChunk.Error["code"] != "insufficient_quota" {
+		t.Fatalf("generic 403 error.code = %v, want insufficient_quota (chunk=%s)", genericChunk.Error["code"], string(genericChunkBytes))
+	}
+
+	nonDevinChunkBytes := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, "permission_denied: Your request was blocked by our content policy.", 4)
+	var nonDevinChunk openAIResponsesStreamErrorChunk
+	if errUnmarshal := json.Unmarshal(nonDevinChunkBytes, &nonDevinChunk); errUnmarshal != nil {
+		t.Fatalf("unmarshal non-devin chunk: %v", errUnmarshal)
+	}
+	if nonDevinChunk.Error["code"] != "insufficient_quota" {
+		t.Fatalf("non-devin 403 error.code = %v, want insufficient_quota (chunk=%s)", nonDevinChunk.Error["code"], string(nonDevinChunkBytes))
+	}
+}
+
+func TestBuildOpenAIResponsesStreamErrorChunk_CloudflareSignatureBlockUsesUnauthorizedClient(t *testing.T) {
+	const cf1010Msg = "error code: 1010"
+
+	errChunkBytes := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, cf1010Msg, 1)
+	var errChunk openAIResponsesStreamErrorChunk
+	if errUnmarshal := json.Unmarshal(errChunkBytes, &errChunk); errUnmarshal != nil {
+		t.Fatalf("unmarshal error chunk: %v", errUnmarshal)
+	}
+	if errChunk.Error["code"] != "unauthorized_client" {
+		t.Fatalf("error.code = %v, want unauthorized_client (chunk=%s)", errChunk.Error["code"], string(errChunkBytes))
+	}
+
+	failedChunkBytes := BuildOpenAIResponsesStreamFailedChunk(http.StatusForbidden, cf1010Msg, 2)
+	var failedPayload struct {
+		Response struct {
+			Error map[string]any `json:"error"`
+		} `json:"response"`
+	}
+	if errUnmarshal := json.Unmarshal(failedChunkBytes, &failedPayload); errUnmarshal != nil {
+		t.Fatalf("unmarshal failed chunk: %v", errUnmarshal)
+	}
+	if failedPayload.Response.Error["code"] != "unauthorized_client" {
+		t.Fatalf("response.error.code = %v, want unauthorized_client (chunk=%s)", failedPayload.Response.Error["code"], string(failedChunkBytes))
+	}
+
+	collisionChunkBytes := BuildOpenAIResponsesStreamErrorChunk(http.StatusForbidden, "error code: 10100", 3)
+	var collisionChunk openAIResponsesStreamErrorChunk
+	if errUnmarshal := json.Unmarshal(collisionChunkBytes, &collisionChunk); errUnmarshal != nil {
+		t.Fatalf("unmarshal collision chunk: %v", errUnmarshal)
+	}
+	if collisionChunk.Error["code"] != "insufficient_quota" {
+		t.Fatalf("collision 403 error.code = %v, want insufficient_quota (chunk=%s)", collisionChunk.Error["code"], string(collisionChunkBytes))
 	}
 }

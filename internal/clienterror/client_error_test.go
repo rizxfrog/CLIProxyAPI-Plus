@@ -163,6 +163,11 @@ func (e statusAndUnwrapError) Unwrap() error { return e.cause }
 func TestIsRequestFaultStructuredIdentifiers(t *testing.T) {
 	for _, code := range []string{
 		"cyber_policy",
+		"cyber_policy_violation",
+		"bio_policy",
+		"misalignment_policy_violation",
+		"content_policy_violation",
+		"image_content_policy_violation",
 		"context_length_exceeded",
 		"message_too_big",
 		"string_above_max_length",
@@ -203,6 +208,7 @@ func TestIsRequestFault(t *testing.T) {
 		want   bool
 	}{
 		{name: "bad request status", status: http.StatusBadRequest, err: errors.New("bad request"), want: true},
+		{name: "method not allowed without body", status: http.StatusMethodNotAllowed, want: true},
 		{name: "conflict status", status: http.StatusConflict, err: errors.New("conflict"), want: true},
 		{name: "entity too large status", status: http.StatusRequestEntityTooLarge, err: errors.New("too large"), want: true},
 		{name: "unprocessable status", status: http.StatusUnprocessableEntity, err: errors.New("unprocessable"), want: true},
@@ -211,6 +217,54 @@ func TestIsRequestFault(t *testing.T) {
 			status: http.StatusBadGateway,
 			err:    errors.New(`{"error":{"type":"invalid_request","code":"cyber_policy","message":"blocked"}}`),
 			want:   true,
+		},
+		{
+			name:   "bio policy behind bad gateway",
+			status: http.StatusBadGateway,
+			err:    errors.New(`{"error":{"code":"bio_policy","message":"This content was flagged for possible biological risk. If this seems wrong, try rephrasing your request. We are continuously refining our work in detecting biological risk, and you can read more about our approach in our blog post: https://openai.com/index/preparing-for-future-ai-capabilities-in-biology","param":null,"type":"invalid_request_error"},"sequence_number":7}`),
+			want:   true,
+		},
+		{
+			name:   "bio policy response.failed without type",
+			status: http.StatusBadGateway,
+			err:    errors.New(`{"type":"response.failed","sequence_number":3,"response":{"id":"resp_content_policy_no_type","object":"response","created_at":1759771628,"status":"failed","error":{"code":"bio_policy","message":"This content was flagged for possible biological risk."}}}`),
+			want:   true,
+		},
+		{
+			name:   "bio policy prefixed stream termination log error",
+			status: http.StatusBadGateway,
+			err:    errors.New(`responses stream terminated after response.metadata: {"error":{"code":"bio_policy"},"sequence_number":7}`),
+			want:   true,
+		},
+		{
+			name:   "bio policy plain text fallback message",
+			status: http.StatusBadGateway,
+			err:    errors.New("This content was flagged for possible biological risk."),
+			want:   true,
+		},
+		{
+			name:   "server error echoing bio policy text is not a request fault",
+			status: http.StatusInternalServerError,
+			err:    errors.New(`{"error":{"type":"server_error","message":"Backend crashed while handling prompt: This content was flagged for possible biological risk."}}`),
+			want:   false,
+		},
+		{
+			name:   "arbitrary prefix echoing json user input is not a request fault",
+			status: http.StatusInternalServerError,
+			err:    errors.New(`Backend failed; original user input: {"error":{"code":"bio_policy"}}`),
+			want:   false,
+		},
+		{
+			name:   "prefixed 401 authentication_error with generic invalid_request_error code stays credential fault",
+			status: http.StatusUnauthorized,
+			err:    errors.New(`responses stream terminated after response.metadata: {"error":{"type":"authentication_error","code":"invalid_request_error"}}`),
+			want:   false,
+		},
+		{
+			name:   "prefixed 404 model_not_found with invalid_request_error type stays capability fault",
+			status: http.StatusNotFound,
+			err:    errors.New(`responses stream terminated after response.metadata: {"error":{"type":"invalid_request_error","code":"model_not_found"}}`),
+			want:   false,
 		},
 		{
 			name:   "gemini filter block frame message",
@@ -344,6 +398,70 @@ func TestIsRequestFault(t *testing.T) {
 			err:    errors.New("devin upstream error (permission_denied): model access is not allowed for this account"),
 			want:   false,
 		},
+		{
+			name:   "cloudflare 1010 signature block is request fault",
+			status: http.StatusForbidden,
+			err:    errors.New("error code: 1010"),
+			want:   true,
+		},
+		{
+			name:   "cloudflare 1010 signature block with whitespace and mixed case",
+			status: http.StatusForbidden,
+			err:    errors.New("  Error Code: 1010\r\n"),
+			want:   true,
+		},
+		{
+			name: "cloudflare 1010 signature block from statusError",
+			err: statusError{
+				status: http.StatusForbidden,
+				body:   "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name: "cloudflare 1010 signature block from responseBodyError",
+			err: responseBodyError{
+				status: http.StatusForbidden,
+				body:   "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name:   "cloudflare 1010 signature block with stream termination wrapper",
+			status: http.StatusForbidden,
+			err:    errors.New("responses stream terminated after 12ms: error code: 1010"),
+			want:   true,
+		},
+		{
+			name:   "plain 403 forbidden remains credential failure",
+			status: http.StatusForbidden,
+			err:    errors.New("forbidden"),
+			want:   false,
+		},
+		{
+			name:   "cloudflare 1010 on non-403 status remains non-request fault",
+			status: http.StatusBadGateway,
+			err:    errors.New("error code: 1010"),
+			want:   false,
+		},
+		{
+			name:   "prefix collision error code 10100 remains credential failure",
+			status: http.StatusForbidden,
+			err:    errors.New("error code: 10100"),
+			want:   false,
+		},
+		{
+			name:   "structured json 403 mentioning error code 1010 remains credential failure",
+			status: http.StatusForbidden,
+			err:    errors.New(`{"error":{"type":"permission_error","code":"insufficient_quota","message":"error code: 1010"}}`),
+			want:   false,
+		},
+		{
+			name:   "unrelated 403 prose containing error code 1010 remains credential failure",
+			status: http.StatusForbidden,
+			err:    errors.New("account disabled: error code: 1010"),
+			want:   false,
+		},
 		{name: "quota", status: http.StatusTooManyRequests, err: errors.New("quota")},
 		{name: "transport", status: http.StatusBadGateway, err: errors.New("unexpected EOF")},
 		{name: "invalid JSON body", status: http.StatusBadGateway, err: errors.New(`{"error":`)},
@@ -384,6 +502,144 @@ func TestIsClientCancellation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := IsClientCancellation(tc.status, tc.err); got != tc.want {
 				t.Fatalf("IsClientCancellation(%d, %v) = %t, want %t", tc.status, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsDevinContentPolicyError(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		err    error
+		want   bool
+	}{
+		{
+			name:   "devin content policy 403",
+			status: http.StatusForbidden,
+			err:    errors.New("devin upstream error (permission_denied): Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again."),
+			want:   true,
+		},
+		{
+			name: "devin content policy from statusError",
+			err: statusError{
+				status: http.StatusForbidden,
+				body:   "devin upstream error (permission_denied): Your request was blocked by our content policy.",
+			},
+			want: true,
+		},
+		{
+			name:   "devin MCP config 403 is not content policy",
+			status: http.StatusForbidden,
+			err:    errors.New("devin upstream error (permission_denied): Unable to process request due to an MCP configuration issue."),
+			want:   false,
+		},
+		{
+			name:   "non-403 status returns false",
+			status: http.StatusBadRequest,
+			err:    errors.New("devin upstream error (permission_denied): Your request was blocked by our content policy."),
+			want:   false,
+		},
+		{
+			name:   "non-devin content policy 403 returns false",
+			status: http.StatusForbidden,
+			err:    errors.New("permission_denied: Your request was blocked by our content policy."),
+			want:   false,
+		},
+		{
+			name:   "generic 403 returns false",
+			status: http.StatusForbidden,
+			err:    errors.New("forbidden"),
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsDevinContentPolicyError(tc.status, tc.err); got != tc.want {
+				t.Fatalf("IsDevinContentPolicyError(%d, %v) = %t, want %t", tc.status, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsCloudflareSignatureBlock(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		err    error
+		want   bool
+	}{
+		{
+			name:   "plain 403 error code 1010",
+			status: http.StatusForbidden,
+			err:    errors.New("error code: 1010"),
+			want:   true,
+		},
+		{
+			name:   "trimmed mixed case",
+			status: http.StatusForbidden,
+			err:    errors.New("  ERROR CODE: 1010\n"),
+			want:   true,
+		},
+		{
+			name: "status derived from statusError",
+			err: statusError{
+				status: http.StatusForbidden,
+				body:   "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name: "responseBodyProvider payload",
+			err: responseBodyError{
+				status: http.StatusForbidden,
+				body:   "error code: 1010",
+			},
+			want: true,
+		},
+		{
+			name:   "stream wrapper stripped",
+			status: http.StatusForbidden,
+			err:    errors.New("responses stream terminated after 5ms: error code: 1010"),
+			want:   true,
+		},
+		{
+			name:   "non-403 status returns false",
+			status: http.StatusBadRequest,
+			err:    errors.New("error code: 1010"),
+			want:   false,
+		},
+		{
+			name:   "nil error returns false",
+			status: http.StatusForbidden,
+			err:    nil,
+			want:   false,
+		},
+		{
+			name:   "prefix collision 10100 returns false",
+			status: http.StatusForbidden,
+			err:    errors.New("error code: 10100"),
+			want:   false,
+		},
+		{
+			name:   "json payload returns false",
+			status: http.StatusForbidden,
+			err:    errors.New(`{"error":{"message":"error code: 1010"}}`),
+			want:   false,
+		},
+		{
+			name:   "extra prose returns false",
+			status: http.StatusForbidden,
+			err:    errors.New("forbidden: error code: 1010"),
+			want:   false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsCloudflareSignatureBlock(tc.status, tc.err); got != tc.want {
+				t.Fatalf("IsCloudflareSignatureBlock(%d, %v) = %t, want %t", tc.status, tc.err, got, tc.want)
 			}
 		})
 	}

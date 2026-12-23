@@ -10,7 +10,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,12 +18,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -71,8 +72,8 @@ func (h *ClaudeCodeAPIHandler) Models() []map[string]any {
 // Parameters:
 //   - c: The Gin context for the request.
 func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
-	// Extract raw JSON data from the incoming request
-	rawJSON, err := c.GetRawData()
+	// Extract raw JSON data from the incoming request, decoding any supported Content-Encoding.
+	rawJSON, err := handlers.ReadRequestBody(c)
 	// If data retrieval fails, return a 400 Bad Request error.
 	if err != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(err, http.StatusBadRequest), handlers.ErrorResponse{
@@ -103,8 +104,8 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
 // Parameters:
 //   - c: The Gin context for the request.
 func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
-	// Extract raw JSON data from the incoming request
-	rawJSON, err := c.GetRawData()
+	// Extract raw JSON data from the incoming request, decoding any supported Content-Encoding.
+	rawJSON, err := handlers.ReadRequestBody(c)
 	// If data retrieval fails, return a 400 Bad Request error.
 	if err != nil {
 		c.JSON(clienterror.HTTPStatusFromErrorOr(err, http.StatusBadRequest), handlers.ErrorResponse{
@@ -273,6 +274,8 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 		return
 	}
 	upstreamHeaders = resolvedHeaders
+	waitKeepAliveC, canWriteWaitKeepAlive, stopWaitKeepAlive := h.StartContinuityWaitKeepAliveForPeek(c, keepAliveC)
+	defer stopWaitKeepAlive()
 
 	// Peek at the first chunk to determine success or failure before setting headers
 	for {
@@ -288,6 +291,7 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 			}
 			if committed {
 				stopKeepAlive()
+				stopWaitKeepAlive()
 				pendingErrors := make(chan *interfaces.ErrorMessage, 1)
 				pendingErrors <- errMsg
 				close(pendingErrors)
@@ -305,6 +309,7 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 		case chunk, ok := <-dataChan:
 			if !ok {
 				stopKeepAlive()
+				stopWaitKeepAlive()
 				if errMsg, hasPendingError := handlers.PendingStreamError(errChan); hasPendingError {
 					if committed {
 						pendingErrors := make(chan *interfaces.ErrorMessage, 1)
@@ -329,6 +334,7 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 
 			// Success! Set headers now.
 			stopKeepAlive()
+			stopWaitKeepAlive()
 			commitSSE()
 
 			// Write the first chunk
@@ -347,8 +353,14 @@ func (h *ClaudeCodeAPIHandler) handleStreamingResponse(c *gin.Context, rawJSON [
 			// Continue streaming the rest
 			h.forwardClaudeStreamWithState(c, flusher, func(err error) { cliCancel(err) }, dataChan, errChan, &streamState)
 			return
+		case <-waitKeepAliveC:
+			if canWriteWaitKeepAlive() && !writeKeepAlive() {
+				return
+			}
 		case <-keepAliveC:
-			writeKeepAlive()
+			if !writeKeepAlive() {
+				return
+			}
 		}
 	}
 }
@@ -564,29 +576,47 @@ func (h *ClaudeCodeAPIHandler) toClaudeError(msg *interfaces.ErrorMessage) claud
 }
 
 func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.ErrorMessage, retryAfter string) claudeErrorResponse {
-	status := http.StatusInternalServerError
-	errText := http.StatusText(status)
+	rawStatus := http.StatusInternalServerError
+	var errCause error
 	if msg != nil {
 		if msg.StatusCode > 0 {
-			status = msg.StatusCode
-			errText = http.StatusText(status)
+			rawStatus = msg.StatusCode
 		}
+		errCause = msg.Error
+	}
+	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
+	return h.toClaudeErrorWithResolvedStatus(msg, rawStatus, status, statusOverridden, retryAfter)
+}
+
+func (h *ClaudeCodeAPIHandler) toClaudeErrorWithResolvedStatus(msg *interfaces.ErrorMessage, rawStatus, status int, statusOverridden bool, retryAfter string) claudeErrorResponse {
+	errText := http.StatusText(rawStatus)
+	var errCause error
+	if msg != nil {
+		errCause = msg.Error
 		if msg.Error != nil {
 			if v := strings.TrimSpace(claudeErrorText(msg.Error)); v != "" {
 				errText = v
 			}
 		}
+		if msg.DirectResponse && len(bytes.TrimSpace(msg.Body)) > 0 {
+			if errCause == nil || !hasResponseBody(errCause) {
+				errText = strings.TrimSpace(string(msg.Body))
+			}
+		}
 	}
 	errType, message := claudeErrorDetailFromText(status, errText)
-	if status == http.StatusTooManyRequests && msg != nil && msg.Error != nil {
+	if statusOverridden {
+		errType = claudeErrorTypeFromStatus(status)
+	}
+	if rawStatus == http.StatusTooManyRequests && errCause != nil {
 		var cooldown interface{ IsModelCooldown() bool }
-		if errors.As(msg.Error, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
+		if errors.As(errCause, &cooldown) && cooldown != nil && cooldown.IsModelCooldown() {
 			if seconds, errParse := strconv.ParseInt(retryAfter, 10, 64); errParse == nil && seconds > 0 {
 				delay := retryAfter + "s"
 				if seconds <= (1<<63-1)/int64(time.Second) {
 					delay = (time.Duration(seconds) * time.Second).String()
 				}
-				message += " (reset after " + delay + ")"
+				message += " (retry after " + delay + ")"
 			}
 		}
 	}
@@ -603,12 +633,28 @@ func (h *ClaudeCodeAPIHandler) toClaudeErrorWithRetryAfter(msg *interfaces.Error
 	return response
 }
 
-func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
-	status := http.StatusInternalServerError
-	if msg != nil && msg.StatusCode > 0 {
-		status = msg.StatusCode
+func hasResponseBody(err error) bool {
+	if err == nil {
+		return false
 	}
-	if msg != nil && msg.DirectResponse {
+	type responseBodyProvider interface {
+		ResponseBody() []byte
+	}
+	var responseBody responseBodyProvider
+	return errors.As(err, &responseBody) && responseBody != nil && len(responseBody.ResponseBody()) > 0
+}
+
+func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
+	rawStatus := http.StatusInternalServerError
+	var errCause error
+	if msg != nil {
+		if msg.StatusCode > 0 {
+			rawStatus = msg.StatusCode
+		}
+		errCause = msg.Error
+	}
+	status, statusOverridden := h.ResolveCooldownStatusCode(rawStatus, errCause)
+	if msg != nil && msg.DirectResponse && !statusOverridden {
 		for key, values := range handlers.FilterUpstreamHeaders(msg.Headers) {
 			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
 				continue
@@ -643,24 +689,36 @@ func (h *ClaudeCodeAPIHandler) WriteErrorResponse(c *gin.Context, msg *interface
 			c.Writer.Header().Add("Retry-After", value)
 		}
 	}
-	if msg != nil && msg.Addon != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
-		for key, values := range msg.Addon {
-			if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
-				continue
+	if msg != nil && handlers.PassthroughHeadersEnabled(h.CurrentConfig()) {
+		writeHeaders := func(headers http.Header, skipContentType bool) {
+			for key, values := range headers {
+				if len(values) == 0 || handlers.IsCPAReservedResponseHeader(key) {
+					continue
+				}
+				canonicalKey := http.CanonicalHeaderKey(key)
+				if skipContentType && canonicalKey == "Content-Type" {
+					continue
+				}
+				// A locally trusted cooldown deadline outranks the raw upstream
+				// Retry-After; keep the value written above.
+				if coreauth.HasTrustedRetryDeadline(msg.Error) && canonicalKey == "Retry-After" {
+					continue
+				}
+				c.Writer.Header().Del(key)
+				for _, value := range values {
+					c.Writer.Header().Add(key, value)
+				}
 			}
-			// A locally trusted cooldown deadline outranks the raw upstream
-			// Retry-After; keep the value written above.
-			if coreauth.HasTrustedRetryDeadline(msg.Error) && http.CanonicalHeaderKey(key) == "Retry-After" {
-				continue
-			}
-			c.Writer.Header().Del(key)
-			for _, value := range values {
-				c.Writer.Header().Add(key, value)
-			}
+		}
+		if msg.Addon != nil {
+			writeHeaders(msg.Addon, false)
+		}
+		if msg.DirectResponse && len(msg.Headers) > 0 {
+			writeHeaders(handlers.FilterUpstreamHeaders(msg.Headers), true)
 		}
 	}
 
-	body, err := json.Marshal(h.toClaudeErrorWithRetryAfter(msg, retryAfter))
+	body, err := json.Marshal(h.toClaudeErrorWithResolvedStatus(msg, rawStatus, status, statusOverridden, retryAfter))
 	if err != nil {
 		body = []byte(`{"type":"error","error":{"type":"api_error","message":"Internal Server Error"}}`)
 	}
@@ -716,7 +774,45 @@ func claudeErrorDetailFromText(status int, errText string) (string, string) {
 		}
 	}
 
+	message = normalizeClaudePromptTooLongMessage(errType, message)
 	return errType, message
+}
+
+// normalizeClaudePromptTooLongMessage adds Anthropic's canonical "prompt is too long: "
+// prefix to Google/Gemini invalid_request_error token-limit messages so Claude clients
+// can recognize context overflow and trigger automatic compaction.
+func normalizeClaudePromptTooLongMessage(errType, message string) string {
+	if errType != "invalid_request_error" {
+		return message
+	}
+	lower := strings.ToLower(message)
+	if strings.HasPrefix(lower, "prompt is too long") {
+		return message
+	}
+	if isGoogleInputTokenExceededMessage(lower) {
+		return "prompt is too long: " + message
+	}
+	return message
+}
+
+func isGoogleInputTokenExceededMessage(lower string) bool {
+	const tokenPhrase = "input token count"
+	for remaining := lower; ; {
+		idx := strings.Index(remaining, tokenPhrase)
+		if idx < 0 {
+			return false
+		}
+		rest := strings.TrimSpace(remaining[idx+len(tokenPhrase):])
+		if strings.HasPrefix(rest, "(") {
+			if end := strings.Index(rest, ")"); end >= 0 {
+				rest = strings.TrimSpace(rest[end+1:])
+			}
+		}
+		if strings.HasPrefix(rest, "exceeds the maximum") {
+			return true
+		}
+		remaining = remaining[idx+len(tokenPhrase):]
+	}
 }
 
 func claudeErrorTypeFromStatus(status int) string {
@@ -749,6 +845,10 @@ func claudeErrorTypeFromStatus(status int) string {
 
 func appendClaudeAPIResponse(c *gin.Context, data []byte) {
 	if c == nil || len(data) == 0 {
+		return
+	}
+	// Handler payloads are translated or synthesized; never append them to executor capture.
+	if captured, _ := c.Get(logging.APIResponseCapturedContextKey); captured == true {
 		return
 	}
 	if _, exists := c.Get("API_RESPONSE_TIMESTAMP"); !exists {

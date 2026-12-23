@@ -100,12 +100,26 @@ func TestClaudeExecutor_Issue7000ModelAndChoiceBoundaries(t *testing.T) {
 		{name: "sonnet bracket", route: "claude-sonnet-5-5[1m]", choice: forced, want: auto},
 		{name: "high date bracket thinking suffix", route: "claude-opus-5-5-high-20260901[1m](high)", choice: forced, want: auto},
 		{name: "reasoning variant", route: "claude-sonnet-5-5-reasoning", choice: forced, want: auto},
+		{name: "opus 5.6", route: "claude-opus-5-6", choice: forced, want: auto},
+		{name: "sonnet 5.6", route: "claude-sonnet-5-6", choice: forced, want: auto},
+		{name: "sonnet 5.6 bracket", route: "claude-sonnet-5-6[1m]", choice: forced, want: auto},
+		{name: "opus 5.6 high date bracket thinking suffix", route: "claude-opus-5-6-high-20261221[1m](high)", choice: forced, want: auto},
+		{name: "prefixed dated 5.6 alias", route: "custom-alias", normalized: "anthropic/claude-sonnet-5-6-20261221[1m]", choice: forced, want: auto},
+		{name: "prefixed near match", route: "anthropic/claude-opus-5-60", choice: forced, want: forced},
+		{name: "prefixed custom variant", route: "anthropic/claude-sonnet-5-6-custom", choice: forced, want: forced},
+		{name: "near match opus 5.6", route: "claude-opus-5-60", choice: forced, want: forced},
 		{name: "old opus", route: "claude-opus-5", choice: forced, want: forced},
 		{name: "old sonnet", route: "claude-sonnet-4-6", choice: forced, want: forced},
 		{name: "haiku", route: "claude-haiku-5-5", choice: forced, want: forced},
 		{name: "near match opus", route: "claude-opus-5-50", choice: forced, want: forced},
 		{name: "near match sonnet", route: "claude-sonnet-5-50", choice: forced, want: forced},
 		{name: "invalid family variant", route: "claude-opus-5-5-custom", choice: forced, want: forced},
+		{name: "antigravity opus low untouched", route: "claude-opus-5-5-low", choice: forced, want: forced},
+		{name: "antigravity opus medium untouched", route: "claude-opus-5-5-medium", choice: forced, want: forced},
+		{name: "antigravity opus max untouched", route: "claude-opus-5-5-max", choice: forced, want: forced},
+		{name: "antigravity sonnet low untouched", route: "claude-sonnet-5-5-low", choice: forced, want: forced},
+		{name: "antigravity sonnet medium untouched", route: "claude-sonnet-5-5-medium", choice: forced, want: forced},
+		{name: "antigravity sonnet max untouched", route: "claude-sonnet-5-5-max", choice: forced, want: forced},
 		{name: "auto", route: "claude-opus-5-5", choice: auto, want: auto},
 		{name: "none", route: "claude-sonnet-5-5", choice: `{"type":"none"}`, want: `{"type":"none"}`},
 		{name: "omitted", route: "claude-opus-5-5"},
@@ -131,11 +145,49 @@ func TestClaudeExecutor_Issue7000ModelAndChoiceBoundaries(t *testing.T) {
 	}
 }
 
+func TestClaudeExecutor_PrefixedClaude56ToolChoicePreservesThinking(t *testing.T) {
+	for _, model := range []string{"anthropic/claude-opus-5-6", "anthropic/claude-sonnet-5-6"} {
+		for _, choice := range []string{`{"type":"any","disable_parallel_tool_use":true}`, `{"type":"tool","name":"lookup_weather","disable_parallel_tool_use":true}`} {
+			for _, method := range []string{"Execute", "ExecuteStream", "CountTokens"} {
+				t.Run(model+"/"+ojson.Get(choice, "type").String()+"/"+method, func(t *testing.T) {
+					doc := ojson.NewDoc(preservedThinkingReplayPayload("client-alias"))
+					_ = doc.SetRaw("tools", claudeIssue7000Tools)
+					_ = doc.SetRaw("tool_choice", choice)
+					_ = doc.Set("output_config.effort", "high")
+					auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "key-prefixed-claude"}}
+					req := cliproxyexecutor.Request{Model: model, Payload: doc.Bytes()}
+					opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude, Stream: method == "ExecuteStream"}
+					body, _ := captureClaudeIssue7000(t, NewClaudeExecutor(&config.Config{}), auth, req, opts, method)
+					for path, want := range map[string]any{
+						"model":                                 model,
+						"tool_choice.type":                      "auto",
+						"tool_choice.disable_parallel_tool_use": true,
+						"thinking.type":                         "adaptive",
+						"output_config.effort":                  "high",
+						"thinking.block_binding.prefix_mismatch_behavior": "drop_block",
+					} {
+						if got := ojson.GetBytes(body, path).Value(); got != want {
+							t.Errorf("%s = %v, want %v", path, got, want)
+						}
+					}
+					if ojson.GetBytes(body, "tool_choice.name").Exists() || !strings.Contains(string(body), preservedThinkingTestSignature) {
+						t.Error("forced tool name survived or signed thinking was lost")
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestKimiExecutor_Issue7000DoesNotRewriteDelegatedToolChoice(t *testing.T) {
 	const choice = `{"type":"tool","name":"lookup_weather","disable_parallel_tool_use":true}`
-	body, _ := captureClaudeIssue7000(t, NewKimiExecutor(&config.Config{}), &cliproxyauth.Auth{Provider: "kimi", Attributes: map[string]string{"api_key": "kimi-issue7000"}}, cliproxyexecutor.Request{Model: "claude-opus-5-5", Payload: claudeIssue7000Payload("claude-opus-5-5", choice)}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, "Execute")
-	if got := ojson.GetBytes(body, "tool_choice").Value(); !reflect.DeepEqual(got, ojson.Parse(choice).Value()) {
-		t.Fatalf("delegated provider tool_choice changed: %s", body)
+	for _, model := range []string{"claude-opus-5-5", "anthropic/claude-opus-5-6"} {
+		auth := &cliproxyauth.Auth{Provider: "kimi", Attributes: map[string]string{"api_key": "kimi-issue7000"}}
+		req := cliproxyexecutor.Request{Model: model, Payload: claudeIssue7000Payload(model, choice)}
+		body, _ := captureClaudeIssue7000(t, NewKimiExecutor(&config.Config{}), auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}, "Execute")
+		if got := ojson.GetBytes(body, "tool_choice").Value(); !reflect.DeepEqual(got, ojson.Parse(choice).Value()) {
+			t.Fatalf("delegated provider tool_choice changed for %s: %s", model, body)
+		}
 	}
 }
 
@@ -168,11 +220,15 @@ func TestClaudeExecutor_Issue7000OpenAITranslation(t *testing.T) {
 					if ojson.GetBytes(body, "tool_choice.name").Exists() {
 						t.Errorf("forced tool name survived: %s", body)
 					}
-					if withSchema && (!strings.Contains(ojson.GetBytes(body, "system").Raw, "issue7000_title") || !strings.Contains(ojson.GetBytes(body, "system").Raw, "JSON")) {
-						t.Errorf("existing schema prompt fallback missing: %s", body)
-					}
-					if ojson.GetBytes(body, "output_config.format").Exists() {
-						t.Errorf("translated schema should retain prompt fallback, not native output format: %s", body)
+					if withSchema {
+						if got := ojson.GetBytes(body, "output_config.format").Value(); !reflect.DeepEqual(got, ojson.Parse(`{"type":"json_schema","schema":`+schema+`}`).Value()) {
+							t.Errorf("translated schema should reach output_config.format unchanged: %s", body)
+						}
+						if strings.Contains(ojson.GetBytes(body, "system").Raw, "conforms strictly") {
+							t.Errorf("schema instruction must not be sent beside output_config.format: %s", body)
+						}
+					} else if ojson.GetBytes(body, "output_config.format").Exists() {
+						t.Errorf("output_config.format without a schema: %s", body)
 					}
 				})
 			}
@@ -256,7 +312,13 @@ func TestClaudeExecutor_Issue7000CountTokensUpstreamAndLocal(t *testing.T) {
 }
 
 func TestClaudeExecutor_Issue7000PayloadRulesRemainFinal(t *testing.T) {
-	const model = "claude-opus-5-5"
+	for _, model := range []string{"claude-opus-5-5", "anthropic/claude-sonnet-5-6"} {
+		t.Run(model, func(t *testing.T) { checkClaudeToolChoicePayloadRules(t, model) })
+	}
+}
+
+func checkClaudeToolChoicePayloadRules(t *testing.T, model string) {
+	t.Helper()
 	for _, method := range []string{"Execute", "ExecuteStream", "CountTokens"} {
 		for _, filter := range []bool{false, true} {
 			name := method + "/override"

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1082,7 +1083,7 @@ func TestManager_CodexTerminalRenewalRecoveryLifecycle_Issue5783(t *testing.T) {
 		t.Fatal("VerifyInference must fail when stream ends with response.incomplete")
 	}
 
-	// Operator-triggered VerifyInference pins to primary, uses an isolated session and minimal 1-token prompt, and marks InferenceVerified = true upon response.completed.
+	// Operator-triggered VerifyInference pins to primary, uses an isolated session and a minimal 16-token (Codex floor) prompt, and marks InferenceVerified = true upon response.completed.
 	executor.mu.Lock()
 	executor.streamPayloads = nil
 	executor.streamCalls = nil
@@ -1102,8 +1103,8 @@ func TestManager_CodexTerminalRenewalRecoveryLifecycle_Issue5783(t *testing.T) {
 	if gotSession := verifyOpts.Headers.Get("X-Session-Id"); gotSession == "" || len(gotSession) < 7 || gotSession[:7] != "verify-" {
 		t.Fatalf("VerifyInference X-Session-Id = %q, want isolated verify-* session", gotSession)
 	}
-	if !containsSubstr(string(verifyReq.Payload), `"max_output_tokens":1`) || !containsSubstr(string(verifyReq.Payload), `"store":false`) {
-		t.Fatalf("VerifyInference payload = %s, want minimal 1-token non-stored prompt", string(verifyReq.Payload))
+	if !containsSubstr(string(verifyReq.Payload), `"max_output_tokens":16`) || !containsSubstr(string(verifyReq.Payload), `"store":false`) {
+		t.Fatalf("VerifyInference payload = %s, want minimal 16-token non-stored prompt", string(verifyReq.Payload))
 	}
 	if !afterVerify.InferenceVerified || afterVerify.RecoveryStageAt(now) != RecoveryStageInferenceVerified {
 		t.Fatalf("expected InferenceVerified=true and stage=inference_verified after VerifyInference, got %v / %q", afterVerify.InferenceVerified, afterVerify.RecoveryStageAt(now))
@@ -1928,5 +1929,34 @@ func TestManager_ForceRefreshAuth_SignInRequiredDoesNotReadmitDeadCredential_Iss
 	if !afterUpdSIWC.Unavailable || afterUpdSIWC.Status != StatusError || !afterUpdSIWC.RequiresSignIn {
 		t.Fatalf("Update of inactive SIWC partition cleared terminal outer failure: Unavailable=%v Status=%s RequiresSignIn=%v",
 			afterUpdSIWC.Unavailable, afterUpdSIWC.Status, afterUpdSIWC.RequiresSignIn)
+	}
+}
+
+func TestSanitizeRenewalMessageRedactsBareGoogleTokensAPIKeysAndPLT(t *testing.T) {
+	raw := "refresh failed ya29.a0AfB_bareAccess99 1//0gBareRefresh_88 sk-proj-0123456789abcdef0000 ?plt=SECRET_PLT_42"
+	got := SanitizeRenewalMessage(raw)
+	for _, leaked := range []string{
+		"ya29.a0AfB_bareAccess99",
+		"1//0gBareRefresh_88",
+		"sk-proj-0123456789abcdef0000",
+		"SECRET_PLT_42",
+	} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("SanitizeRenewalMessage() leaked %q in %q", leaked, got)
+		}
+	}
+
+	for _, sample := range []string{
+		"appeal denied: plt=PRIVATE_VALUE",
+		"plt=PRIVATE_VALUE",
+	} {
+		gotPatterns := redactRenewalPatterns(sample)
+		if strings.Contains(gotPatterns, "PRIVATE_VALUE") || strings.Contains(gotPatterns, "[redacted]]") {
+			t.Fatalf("redactRenewalPatterns(%q) = %q, want clean plt=[redacted]", sample, gotPatterns)
+		}
+		gotSanitized := SanitizeRenewalMessage(sample)
+		if strings.Contains(gotSanitized, "PRIVATE_VALUE") || strings.Contains(gotSanitized, "[redacted]]") {
+			t.Fatalf("SanitizeRenewalMessage(%q) = %q, want clean plt=[redacted]", sample, gotSanitized)
+		}
 	}
 }

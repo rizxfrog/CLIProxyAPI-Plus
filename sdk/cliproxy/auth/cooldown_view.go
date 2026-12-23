@@ -51,31 +51,38 @@ func CooldownSnapshotForAuth(auth *Auth, now time.Time) []CooldownView {
 	for _, key := range keys {
 		state := auth.ModelStates[key]
 		model := canonicalModelKey(key)
-		if state == nil || model == "" {
+		lookupKey := canonicalModelLookupKey(model)
+		if state == nil || model == "" || lookupKey == "" {
 			continue
 		}
 		blocked, reason, next := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now)
 		if !blocked || !next.After(now) {
 			continue
 		}
-		if previous, ok := byModel[model]; ok {
+		modelName := model
+		if previous, ok := byModel[lookupKey]; ok {
+			if previous.view.ModelKey != "" {
+				modelName = previous.view.ModelKey
+			}
 			preferQuotaTie := next.Equal(previous.view.RetryAt) && reason == blockReasonCooldown && previous.reason != blockReasonCooldown
 			if !next.After(previous.view.RetryAt) && !preferQuotaTie {
 				continue
 			}
 		}
-		byModel[model] = modelCooldown{
-			view:   newCooldownView("model", model, next, now, state.Quota, state.StatusMessage, state.LastError),
+		byModel[lookupKey] = modelCooldown{
+			view:   newCooldownView("model", modelName, next, now, state.Quota, state.StatusMessage, state.LastError),
 			reason: reason,
 		}
 	}
 	models := make([]string, 0, len(byModel))
-	for model := range byModel {
-		models = append(models, model)
+	for lookupKey := range byModel {
+		models = append(models, lookupKey)
 	}
-	sort.Strings(models)
-	for _, model := range models {
-		views = append(views, byModel[model].view)
+	sort.Slice(models, func(i, j int) bool {
+		return byModel[models[i]].view.ModelKey < byModel[models[j]].view.ModelKey
+	})
+	for _, lookupKey := range models {
+		views = append(views, byModel[lookupKey].view)
 	}
 	return views
 }
@@ -137,7 +144,8 @@ func cooldownErrorReason(err *Error) string {
 	case isTransientRateLimitResultError(err):
 		return "transient_rate_limit"
 	}
-	switch statusCodeFromResult(err) {
+	status := statusCodeFromResult(err)
+	switch status {
 	case 401:
 		return "unauthorized"
 	case 402, 403:
@@ -146,7 +154,8 @@ func cooldownErrorReason(err *Error) string {
 		return "not_found"
 	case 429:
 		return "quota"
-	case 408, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526:
+	}
+	if isTransientCooldownStatus(status) {
 		return "transient_error"
 	}
 	if err != nil {

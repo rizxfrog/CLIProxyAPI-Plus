@@ -1,10 +1,14 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +17,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/kvstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	apihandlers "github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -163,7 +168,7 @@ func newVideoAuthBindingTestHandler(t *testing.T, executor *videoAuthCaptureExec
 		if _, errRegister := manager.Register(context.Background(), auth); errRegister != nil {
 			t.Fatalf("manager.Register(%s): %v", authID, errRegister)
 		}
-		registry.GetGlobalRegistry().RegisterClient(authID, auth.Provider, []*registry.ModelInfo{{ID: defaultXAIVideosModel}})
+		registry.GetGlobalRegistry().RegisterClient(authID, auth.Provider, []*registry.ModelInfo{{ID: defaultXAIVideosModel}, {ID: xaiVideos15Model}})
 		manager.RefreshSchedulerEntry(authID)
 	}
 	t.Cleanup(func() {
@@ -1173,6 +1178,94 @@ func assertPreviewAliasRouting(t *testing.T, executor *videoAuthCaptureExecutor,
 	}
 }
 
+type videoHomeKV struct {
+	kvstore.KVClient
+	key   string
+	value []byte
+	ttl   time.Duration
+	reads int
+	err   error
+}
+
+func (s *videoHomeKV) KVSet(_ context.Context, key string, value []byte, opts kvstore.KVSetOptions) (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
+	s.key, s.value, s.ttl = key, bytes.Clone(value), opts.PX
+	return true, nil
+}
+
+func (s *videoHomeKV) KVGet(_ context.Context, key string) ([]byte, bool, error) {
+	s.reads++
+	return s.value, key == s.key, s.err
+}
+
+func TestVideosHomeBindingAcrossNodes(t *testing.T) {
+	resetVideoAuthBindingsForTest(t)
+	store := &videoHomeKV{}
+	previous := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) { return store, true, nil })
+	t.Cleanup(func() { kvstore.RegisterHomeProvider(previous) })
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = w.Write([]byte("video"))
+	}))
+	defer upstream.Close()
+	executor := &videoAuthCaptureExecutor{requestID: "video-home-bound", contentURL: upstream.URL}
+	h := newVideoAuthBindingTestHandler(t, executor)
+	h.CurrentConfig().VideoResultAuthCacheTTL = "23m"
+	for _, create := range []struct {
+		path    string
+		handler gin.HandlerFunc
+	}{{videosPath, h.XAIVideosGenerations}, {openAIVideosPath, h.VideosCreate}} {
+		created := performVideosEndpointRequest(t, http.MethodPost, create.path, "application/json", strings.NewReader(`{"model":"grok-imagine-video-1.5","prompt":"puppy"}`), create.handler)
+		if created.Code != http.StatusOK || store.key != videoBindingKey(executor.requestID) || store.ttl != 23*time.Minute {
+			t.Fatalf("create %s: status=%d, key=%q, TTL=%v", create.path, created.Code, store.key, store.ttl)
+		}
+		ids := executor.AuthIDs()
+		owner := ids[len(ids)-1]
+		for _, route := range []struct {
+			path    string
+			handler gin.HandlerFunc
+		}{{videosPath + "/:request_id", h.XAIVideosRetrieve}, {openAIVideosPath + "/:video_id", h.VideosRetrieve}, {openAIVideosPath + "/:video_id/content", h.VideosContent}} {
+			// Simulate a different CPA node with only the shared Home store.
+			videoAuthBindings = newVideoAuthBindingStore()
+			path := strings.NewReplacer(":request_id", executor.requestID, ":video_id", executor.requestID).Replace(route.path)
+			reads := store.reads
+			res := performVideosRouteRequest(t, http.MethodGet, route.path, path, "", nil, route.handler)
+			if res.Code != http.StatusOK || store.reads != reads+1 {
+				t.Fatalf("%s: reads=%d status=%d: %s", path, store.reads-reads, res.Code, res.Body.String())
+			}
+			ids, models := executor.AuthIDs(), executor.Models()
+			if ids[len(ids)-1] != owner || models[len(models)-1] != xaiVideos15Model {
+				t.Fatalf("%s: auths=%v models=%v", path, ids, models)
+			}
+		}
+		store.key = ""
+	}
+}
+
+func TestVideosHomeBindingFailure(t *testing.T) {
+	resetVideoAuthBindingsForTest(t)
+	store := &videoHomeKV{err: io.ErrUnexpectedEOF}
+	previous := kvstore.RegisterHomeProvider(func() (kvstore.KVClient, bool, error) { return store, true, nil })
+	t.Cleanup(func() { kvstore.RegisterHomeProvider(previous) })
+	executor := &videoAuthCaptureExecutor{requestID: "video-home-error"}
+	h := newVideoAuthBindingTestHandler(t, executor)
+	created := performVideosEndpointRequest(t, http.MethodPost, videosPath, "application/json", strings.NewReader(`{"model":"grok-imagine-video-1.5","prompt":"puppy"}`), h.XAIVideosGenerations)
+	if created.Code != http.StatusOK {
+		t.Fatalf("write failure lost created job: %s", created.Body.String())
+	}
+	local := performVideosRouteRequest(t, http.MethodGet, videosPath+"/:request_id", videosPath+"/"+executor.requestID, "", nil, h.XAIVideosRetrieve)
+	if local.Code != http.StatusOK || store.reads != 0 {
+		t.Fatalf("local binding: status=%d reads=%d", local.Code, store.reads)
+	}
+	videoAuthBindings = newVideoAuthBindingStore()
+	remote := performVideosRouteRequest(t, http.MethodGet, videosPath+"/:request_id", videosPath+"/"+executor.requestID, "", nil, h.XAIVideosRetrieve)
+	if remote.Code != http.StatusServiceUnavailable || len(executor.AuthIDs()) != 2 {
+		t.Fatalf("failed lookup: status=%d calls=%v", remote.Code, executor.AuthIDs())
+	}
+}
+
 func TestVideoAuthBindingTTLUsesConfig(t *testing.T) {
 	base := apihandlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{VideoResultAuthCacheTTL: "45m"}, nil)
 	handler := NewOpenAIAPIHandler(base)
@@ -1226,4 +1319,252 @@ func videosCreateRequestFromFormContext(body string) ([]byte, error) {
 	resp := httptest.NewRecorder()
 	router.ServeHTTP(resp, req)
 	return rawJSON, err
+}
+
+type formFieldPair struct {
+	key   string
+	value string
+}
+
+func videosCreateRequestFromMultipartContext(t *testing.T, fields []formFieldPair) ([]byte, error) {
+	t.Helper()
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	for _, field := range fields {
+		if errWrite := writer.WriteField(field.key, field.value); errWrite != nil {
+			t.Fatalf("WriteField(%q) error = %v", field.key, errWrite)
+		}
+	}
+	if errClose := writer.Close(); errClose != nil {
+		t.Fatalf("multipart writer Close() error = %v", errClose)
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	var rawJSON []byte
+	var err error
+	router.POST(videosPath, func(c *gin.Context) {
+		rawJSON, err = videosCreateRequestFromForm(c)
+	})
+	req := httptest.NewRequest(http.MethodPost, videosPath, &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	resp := httptest.NewRecorder()
+	router.ServeHTTP(resp, req)
+	return rawJSON, err
+}
+
+func TestVideosCreateFormRequestReferenceImageURLs(t *testing.T) {
+	const (
+		dataURLPNG  = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB"
+		dataURLJPEG = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/"
+		dataURLSVG  = "data:image/svg+xml,<svg>a,b</svg>"
+		httpsURLA   = "https://example.com/a.png"
+		httpsURLB   = "https://example.com/b.png"
+	)
+
+	tests := []struct {
+		name      string
+		multipart bool
+		fields    []formFieldPair
+		want      []string
+	}{
+		{
+			name:      "multipart single base64 data URL",
+			multipart: true,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: dataURLPNG},
+			},
+			want: []string{dataURLPNG},
+		},
+		{
+			name:      "multipart repeated reference_image_urls fields",
+			multipart: true,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: httpsURLA},
+				{key: "reference_image_urls", value: httpsURLB},
+			},
+			want: []string{httpsURLA, httpsURLB},
+		},
+		{
+			name:      "multipart bracketed reference_image_urls[] fields with data URL",
+			multipart: true,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls[]", value: httpsURLA},
+				{key: "reference_image_urls[]", value: dataURLPNG},
+			},
+			want: []string{httpsURLA, dataURLPNG},
+		},
+		{
+			name:      "urlencoded repeated and bracketed fields",
+			multipart: false,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: httpsURLA},
+				{key: "reference_image_urls", value: dataURLPNG},
+				{key: "reference_image_urls[]", value: httpsURLB},
+			},
+			want: []string{httpsURLA, dataURLPNG, httpsURLB},
+		},
+		{
+			name:      "multipart JSON array containing https and data URL",
+			multipart: true,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: `["` + httpsURLA + `","` + dataURLPNG + `"]`},
+			},
+			want: []string{httpsURLA, dataURLPNG},
+		},
+		{
+			name:      "urlencoded comma-separated https URLs",
+			multipart: false,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: httpsURLA + ", " + httpsURLB},
+			},
+			want: []string{httpsURLA, httpsURLB},
+		},
+		{
+			name:      "urlencoded comma-separated data URL followed by https URL",
+			multipart: false,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: dataURLPNG + "," + httpsURLB},
+			},
+			want: []string{dataURLPNG, httpsURLB},
+		},
+		{
+			name:      "urlencoded comma-separated https URL followed by data URL",
+			multipart: false,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: httpsURLA + "," + dataURLPNG},
+			},
+			want: []string{httpsURLA, dataURLPNG},
+		},
+		{
+			name:      "urlencoded comma-separated multiple data URLs",
+			multipart: false,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: dataURLPNG + "," + dataURLJPEG},
+			},
+			want: []string{dataURLPNG, dataURLJPEG},
+		},
+		{
+			name:      "multipart single data URL with comma in payload",
+			multipart: true,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: dataURLSVG},
+			},
+			want: []string{dataURLSVG},
+		},
+		{
+			name:      "multipart JSON array ignores non-string entries and extracts object URLs",
+			multipart: true,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: `["https://example.com/a.png", null, 123, {"url":"` + dataURLPNG + `"}, {"image_url":{"url":"https://example.com/b.png"}}]`},
+			},
+			want: []string{httpsURLA, dataURLPNG, httpsURLB},
+		},
+		{
+			name:      "urlencoded comma-separated CDN URL with embedded comma",
+			multipart: false,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: "https://cdn.example.com/cdn-cgi/image/w=800,q=80/a.png," + httpsURLB},
+			},
+			want: []string{"https://cdn.example.com/cdn-cgi/image/w=800,q=80/a.png", httpsURLB},
+		},
+		{
+			name:      "multipart single URL containing consecutive commas stays intact",
+			multipart: true,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: "https://cdn.example/a,,b.png"},
+			},
+			want: []string{"https://cdn.example/a,,b.png"},
+		},
+		{
+			name:      "multipart data URL containing consecutive commas stays intact",
+			multipart: true,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: "data:image/svg+xml,<svg>a,,b</svg>"},
+			},
+			want: []string{"data:image/svg+xml,<svg>a,,b</svg>"},
+		},
+		{
+			name:      "urlencoded consecutive commas between two URLs split at next URL boundary",
+			multipart: false,
+			fields: []formFieldPair{
+				{key: "model", value: "grok-imagine-video"},
+				{key: "prompt", value: "Animate this scene"},
+				{key: "reference_image_urls", value: httpsURLA + ",," + httpsURLB + ","},
+			},
+			want: []string{httpsURLA, httpsURLB},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				rawJSON []byte
+				err     error
+			)
+			if tc.multipart {
+				rawJSON, err = videosCreateRequestFromMultipartContext(t, tc.fields)
+			} else {
+				form := url.Values{}
+				for _, field := range tc.fields {
+					form.Add(field.key, field.value)
+				}
+				rawJSON, err = videosCreateRequestFromFormContext(form.Encode())
+			}
+			if err != nil {
+				t.Fatalf("videosCreateRequestFromForm() error = %v", err)
+			}
+
+			var got []string
+			ojson.GetBytesNoCopy(rawJSON, "reference_image_urls").ForEach(func(_, item ojson.Result) bool {
+				got = append(got, item.String())
+				return true
+			})
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("reference_image_urls = %#v, want %#v (raw=%s)", got, tc.want, string(rawJSON))
+			}
+
+			xaiPayload, _, errBuild := buildXAIVideosCreateRequest(rawJSON, "grok-imagine-video")
+			if errBuild != nil {
+				t.Fatalf("buildXAIVideosCreateRequest() error = %v", errBuild)
+			}
+			var gotUpstream []string
+			ojson.GetBytesNoCopy(xaiPayload, "reference_images").ForEach(func(_, item ojson.Result) bool {
+				gotUpstream = append(gotUpstream, item.Get("url").String())
+				return true
+			})
+			if !reflect.DeepEqual(gotUpstream, tc.want) {
+				t.Fatalf("upstream reference_images = %#v, want %#v", gotUpstream, tc.want)
+			}
+		})
+	}
 }

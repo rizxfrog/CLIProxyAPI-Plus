@@ -46,7 +46,18 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	isCompat := helps.APIKeyModelIsCompat(req)
 	targetModel := resolveMetaSignatureTargetModel(baseModel, req, opts)
 	originalTranslated := helps.TranslateRequestWithAPIKeyModelCompatibility(ctx, opts.Headers, e.cfg, from, to, targetModel, originalPayload, stream, isCompat)
-	originalTranslated = helps.SetStringIfDifferent(originalTranslated, "model", baseModel)
+	origDoc := ojson.NewDoc(originalTranslated)
+	origChanged := helps.SetStringIfDifferentDoc(origDoc, "model", baseModel)
+	if syncMetaPromptCacheRetentionDoc(origDoc, originalPayload) {
+		origChanged = true
+	}
+	if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) &&
+		helps.StripResponsesIncludeValuesDoc(origDoc, "output.encrypted_content", "web_search_call.results") {
+		origChanged = true
+	}
+	if origChanged {
+		originalTranslated = origDoc.Bytes()
+	}
 	body, err := helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, from, to, targetModel, bytes.Clone(req.Payload), stream, isCompat)
 	if err != nil {
 		return nil, err
@@ -62,7 +73,10 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	helps.SetStringIfDifferentDoc(doc, "model", baseModel)
 	helps.SetBoolIfDifferentDoc(doc, "stream", stream)
 	_ = doc.Delete("generate")
-	_ = doc.Delete("prompt_cache_retention")
+	syncMetaPromptCacheRetentionDoc(doc, req.Payload)
+	if sourceFormatEqual(from, sdktranslator.FormatOpenAIResponse) {
+		helps.StripResponsesIncludeValuesDoc(doc, "output.encrypted_content", "web_search_call.results")
+	}
 	_ = doc.Delete("safety_identifier")
 	_ = doc.Delete("stream_options")
 	_ = doc.Delete("client_metadata")
@@ -74,7 +88,14 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	baseURL, _ := metaCreds(auth)
 	sanitizeOpenAIResponsesReasoningEncryptedContentForMetaBaseURLDoc(ctx, "meta executor", doc, baseURL)
 	helps.SanitizeMetaWebSearchToolsDoc(doc)
-	helps.NormalizeCodexToolIntegerTypesDoc(doc, opts.Headers)
+	if errInline := helps.InlineMetaToolRefsDoc(doc); errInline != nil {
+		return nil, errInline
+	}
+	var extraCodexUAs []string
+	if e.cfg != nil {
+		extraCodexUAs = e.cfg.Client.Codex.ExtraUserAgents
+	}
+	helps.NormalizeCodexToolIntegerTypesDoc(doc, opts.Headers, extraCodexUAs...)
 	helps.EnsureMetaMuseToolNamespaceDoc(doc)
 
 	helps.ApplyPayloadConfigWithRequestDoc(e.cfg, baseModel, e.Identifier(), from.String(), "", doc, originalTranslated, requestedModel, requestPath, opts.Headers)
@@ -95,13 +116,50 @@ func (e *MetaExecutor) prepareResponsesRequest(ctx context.Context, auth *clipro
 	}, nil
 }
 
+// syncMetaPromptCacheRetentionDoc preserves an explicit non-empty string
+// prompt_cache_retention supplied by the caller without injecting a default,
+// and removes null, blank, or non-string values before user payload rules run.
+func syncMetaPromptCacheRetentionDoc(doc *ojson.Doc, source []byte) bool {
+	if doc == nil {
+		return false
+	}
+	if retention := extractMetaPromptCacheRetention(source); retention != "" {
+		return helps.SetStringIfDifferentDoc(doc, "prompt_cache_retention", retention)
+	}
+	if !doc.Get("prompt_cache_retention").Exists() {
+		return false
+	}
+	return doc.Delete("prompt_cache_retention") == nil
+}
+
+func extractMetaPromptCacheRetention(source []byte) string {
+	if len(source) == 0 {
+		return ""
+	}
+	val := ojson.GetBytesNoCopy(source, "prompt_cache_retention")
+	if val.Type != ojson.String {
+		return ""
+	}
+	return strings.TrimSpace(val.String())
+}
+
 func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	if opts.Alt == "responses/compact" {
+		if opts.CompactionHooks != nil {
+			if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+				return resp, compactionExpandError(errExpand)
+			}
+			baseModel := thinking.ParseSuffix(req.Model).ModelName
+			decision := helps.EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+			if decision.Handled {
+				return e.executeMetaCompactionWithDecision(ctx, auth, req, opts, decision)
+			}
+		}
 		return resp, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
 	}
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "meta"); errExpand != nil {
-		return resp, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+		return resp, compactionExpandError(errExpand)
 	}
 	if helps.HasResponsesCompactionTriggerRequest(req, opts) {
 		return e.executeMetaCompaction(ctx, auth, req, opts)
@@ -134,7 +192,7 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	applyMetaAPIHeaders(httpReq, enriched, token, true, opts.Headers, prepared.effectiveModel)
 	e.recordMetaRequest(ctx, enriched, url, httpReq.Header.Clone(), prepared.body)
 
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, enriched, 0)
+	httpClient := helps.NewMetaHTTPClient(ctx, e.cfg, enriched, token, helps.MetaTransportLaneResponses, 0)
 	httpClient = reporter.TrackHTTPClient(httpClient)
 	httpResp, errDo := httpClient.Do(httpReq)
 	if errDo != nil {
@@ -149,13 +207,16 @@ func (e *MetaExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req
 	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
 
 	data, errRead := io.ReadAll(httpResp.Body)
+	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		return resp, errRead
 	}
-	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
 	reporter.ObserveResponseModel(data)
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
+		if httpResp.StatusCode == http.StatusUnauthorized || httpResp.StatusCode == http.StatusForbidden {
+			helps.CloseMetaAuthIdleTransports(enriched, token)
+		}
 		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), data))
 		return resp, wrapMetaUpstreamError(httpResp.StatusCode, data)
 	}
@@ -233,8 +294,9 @@ func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxye
 			switch eventType {
 			case "response.output_item.done":
 				xaiCollectOutputItemDone(eventData, outputItemsByIndex, &outputItemsFallback)
-			case "response.completed", "response.incomplete":
+			case "response.completed", "response.incomplete", "response.done":
 				completedData := patchCodexCompletedOutput(eventData, outputItemsByIndex, outputItemsFallback)
+				_, completedData = normalizeMetaTerminalEventForTranslation(completedData, eventType)
 				upstreamUsage.ObserveResponsesStream(completedData)
 				var param any
 				out := sdktranslator.TranslateNonStream(ctx, prepared.to, prepared.responseFormat, req.Model, prepared.originalPayload, prepared.body, completedData, &param)
@@ -272,9 +334,24 @@ func (e *MetaExecutor) translateMetaCompleted(ctx context.Context, req cliproxye
 }
 
 func (e *MetaExecutor) executeMetaCompaction(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	decision := helps.EvaluatePluginCompaction(ctx, "meta", req, opts, baseModel, helps.ResponsesCompactionSourcePayload(req, opts))
+	return e.executeMetaCompactionWithDecision(ctx, auth, req, opts, decision)
+}
+
+func (e *MetaExecutor) executeMetaCompactionWithDecision(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, decision cliproxyexecutor.CompactionHookResponse) (cliproxyexecutor.Response, error) {
 	var resp cliproxyexecutor.Response
 	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	summaryPayload := helps.PrepareAntigravityCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel)
+	if errReject := helps.PluginCompactionRejectionError(decision); errReject != nil {
+		return resp, errReject
+	}
+	if helps.PluginCompactionHasTakeover(decision) {
+		return helps.BuildPluginCompactionResponse(ctx, nil, auth, "meta", req, opts, baseModel, decision)
+	}
+	summaryPayload, errPrep := helps.PreparePluginOrDefaultCompactionSummaryPayload(helps.ResponsesCompactionSourcePayload(req, opts), baseModel, decision, false)
+	if errPrep != nil {
+		return resp, statusErr{code: http.StatusBadRequest, msg: errPrep.Error()}
+	}
 	summaryReq := cliproxyexecutor.Request{
 		Model:    req.Model,
 		Payload:  summaryPayload,
@@ -286,18 +363,19 @@ func (e *MetaExecutor) executeMetaCompaction(ctx context.Context, auth *cliproxy
 	summaryOpts.OriginalRequest = nil
 	summaryOpts.SourceFormat = sdktranslator.FormatOpenAIResponse
 	summaryOpts.ResponseFormat = sdktranslator.FormatOpenAIResponse
+	summaryOpts.CompactionHooks = nil
 
 	summaryResp, errSummary := e.Execute(ctx, auth, summaryReq, summaryOpts)
 	if errSummary != nil {
 		return resp, errSummary
 	}
-	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummary(baseModel, summaryResp.Payload)
+	respPayload, errBuild := helps.BuildResponsesCompactionResponseFromSummaryWithHooks(ctx, "meta", req.Model, baseModel, opts, decision, summaryResp.Payload)
 	if errBuild != nil {
 		return resp, statusErr{code: http.StatusBadGateway, msg: errBuild.Error()}
 	}
 	return cliproxyexecutor.Response{
 		Payload: respPayload,
-		Headers: summaryResp.Headers,
+		Headers: helps.MergeCompactionHeaders(summaryResp.Headers, decision.Headers),
 	}, nil
 }
 
@@ -326,8 +404,8 @@ func (e *MetaExecutor) executeMetaCompactionStream(ctx context.Context, auth *cl
 }
 
 func (e *MetaExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, "meta"); errExpand != nil {
-		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}
+	if errExpand := helps.ExpandResponsesCompactionCapsulesWithContext(ctx, &req, &opts, "meta"); errExpand != nil {
+		return cliproxyexecutor.Response{}, compactionExpandError(errExpand)
 	}
 	enriched, errAuth := e.ensureAuth(ctx, auth)
 	if errAuth != nil {
@@ -473,15 +551,36 @@ func metaStreamEventError(eventData []byte) error {
 	return wrapMetaUpstreamError(statusCode, eventData)
 }
 
+func isMetaTerminalResponseEvent(eventType string) bool {
+	return eventType == "response.completed" || eventType == "response.incomplete" || eventType == "response.done"
+}
+
+func normalizeMetaTerminalEventForTranslation(eventData []byte, eventType string) (string, []byte) {
+	if eventType != "response.done" {
+		return eventType, eventData
+	}
+	targetType := "response.completed"
+	if strings.EqualFold(strings.TrimSpace(ojson.GetBytesNoCopy(eventData, "response.status").String()), "incomplete") {
+		targetType = "response.incomplete"
+	}
+	doc := ojson.NewDoc(eventData)
+	if errSet := doc.Set("type", targetType); errSet != nil {
+		return eventType, eventData
+	}
+	return targetType, doc.Bytes()
+}
+
 func metaAsCompletedEvent(data []byte) ([]byte, bool) {
 	trimmed := bytes.TrimSpace(data)
 	if !ojson.ValidBytes(trimmed) {
 		return nil, false
 	}
 	root := util.ParseGJSONBytesNoCopy(trimmed)
-	switch root.Get("type").String() {
-	case "response.completed", "response.incomplete":
-		return trimmed, true
+	eventType := root.Get("type").String()
+	switch eventType {
+	case "response.completed", "response.incomplete", "response.done":
+		_, normalized := normalizeMetaTerminalEventForTranslation(trimmed, eventType)
+		return normalized, true
 	}
 	if root.Get("object").String() == "response" || root.Get("output").Exists() {
 		wrapped, errSet := ojson.SetRawBytes([]byte(`{"type":"response.completed"}`), "response", trimmed)

@@ -1,11 +1,11 @@
 package synthesizer
 
 import (
-	"encoding/json"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -39,6 +39,27 @@ func TestSynthesizeVertexOpenAPICredentialSettings(t *testing.T) {
 		}
 		if auths[0].Attributes["openapi"] != strconv.FormatBool(enabled) || auths[0].Attributes["openapi_location"] != "global" {
 			t.Fatalf("API key attributes = %v", auths[0].Attributes)
+		}
+	}
+}
+
+func TestSynthesizeVertexKeyAliasInheritsCredentialOpenAPI(t *testing.T) {
+	const model = "gemini-2.5-pro"
+	for _, fallback := range []bool{false, true} {
+		enabled := !fallback
+		cfg := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{
+			APIKey: "test-key", OpenAPI: &fallback,
+			Models: []config.VertexCompatModel{{Name: model, OpenAPI: &enabled}, {Name: model, Alias: "automatic"}},
+		}}}
+		auths, err := NewConfigSynthesizer().Synthesize(&SynthesisContext{Config: cfg, IDGenerator: NewStableIDGenerator()})
+		if err != nil || len(auths) != 1 {
+			t.Fatalf("Synthesize: got %d credentials, err=%v", len(auths), err)
+		}
+		for request, want := range map[string]bool{model: enabled, "automatic": fallback, "automatic(high)": fallback} {
+			opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.RequestedModelMetadataKey: request}}
+			if got := helps.ShouldExecuteVertexOpenAPIForRequest(cfg, auths[0], model, opts); got != want {
+				t.Errorf("request %s: OpenAPI=%t, want %t", request, got, want)
+			}
 		}
 	}
 }

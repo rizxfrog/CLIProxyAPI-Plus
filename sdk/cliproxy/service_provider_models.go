@@ -92,7 +92,7 @@ func (s *Service) hasExplicitProviderModels(auth *coreauth.Auth, provider string
 		}
 	}
 	if _, name, ok := openAICompatInfoFromAuth(auth); ok {
-		if entry := configEntryForAuthIndex(auth, s.cfg.OpenAICompatibility); entry != nil {
+		if entry := coreauth.ConfigEntryForAuthIndex(auth, s.cfg.OpenAICompatibility); entry != nil {
 			return len(entry.Models) > 0
 		}
 		for _, entry := range s.cfg.OpenAICompatibility {

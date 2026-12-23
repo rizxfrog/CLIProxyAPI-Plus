@@ -1,18 +1,46 @@
 package common
 
 import (
+	"context"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
+type claudeTopLevelSystemItemsContextKey struct{}
+
+// WithClaudeTopLevelSystemItems pins, for one request, whether every
+// system-level message becomes a top-level Claude system block instead of an
+// in-place role=system turn. The executor sets it before translation when
+// model compatibility, wire policy, or local token counting requires the
+// top-level path.
+func WithClaudeTopLevelSystemItems(ctx context.Context, topLevel bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, claudeTopLevelSystemItemsContextKey{}, topLevel)
+}
+
+// ClaudeTopLevelSystemItemsFor returns the value pinned in ctx or, when ctx
+// carries none, whether modelName rejects mid-conversation role=system turns.
+func ClaudeTopLevelSystemItemsFor(ctx context.Context, modelName string) bool {
+	if ctx != nil {
+		if topLevel, ok := ctx.Value(claudeTopLevelSystemItemsContextKey{}).(bool); ok {
+			return topLevel
+		}
+	}
+	return util.IsClaudeLegacySystemReminderModel(modelName)
+}
+
 // ClaudeMessageAccumulator groups consecutive Claude messages by role.
 type ClaudeMessageAccumulator struct {
-	messages     [][]byte
-	role         string
-	content      [][]byte
-	toolUseParts [][]byte
+	messages           [][]byte
+	role               string
+	content            [][]byte
+	toolUseParts       [][]byte
+	pendingSystemTurns [][][]byte
+	leftoverSystem     [][]byte
 }
 
 // NewClaudeMessageAccumulator creates an accumulator sized for the expected messages.
@@ -66,6 +94,17 @@ func (a *ClaudeMessageAccumulator) Flush() {
 		_ = messageDoc.Set("role", a.role)
 		_ = messageDoc.SetRawBytes("content", JoinRawArray(parts))
 		a.messages = append(a.messages, messageDoc.Bytes())
+		if a.role == "user" && len(a.pendingSystemTurns) > 0 {
+			for _, turnBlocks := range a.pendingSystemTurns {
+				if len(turnBlocks) == 0 {
+					continue
+				}
+				systemDoc := ojson.NewDoc([]byte(`{"role":"system","content":[]}`))
+				_ = systemDoc.SetRawBytes("content", JoinRawArray(turnBlocks))
+				a.messages = append(a.messages, systemDoc.Bytes())
+			}
+			a.pendingSystemTurns = nil
+		}
 	}
 	a.role = ""
 	a.content = nil
@@ -75,7 +114,29 @@ func (a *ClaudeMessageAccumulator) Flush() {
 // Messages flushes the final turn and returns all accumulated messages.
 func (a *ClaudeMessageAccumulator) Messages() [][]byte {
 	a.Flush()
+	for _, turnBlocks := range a.pendingSystemTurns {
+		a.leftoverSystem = append(a.leftoverSystem, turnBlocks...)
+	}
+	a.pendingSystemTurns = nil
 	return a.messages
+}
+
+// QueueSystemTurn holds one mid-session system message's blocks until the
+// current or next user turn is closed. Anthropic accepts a role=system turn
+// only after a user message and before an assistant message or the end of
+// messages.
+func (a *ClaudeMessageAccumulator) QueueSystemTurn(blocks [][]byte) {
+	if len(blocks) == 0 {
+		return
+	}
+	cloned := append([][]byte(nil), blocks...)
+	a.pendingSystemTurns = append(a.pendingSystemTurns, cloned)
+}
+
+// UnemittedSystemBlocks returns queued system blocks that no user turn
+// followed. Callers keep them in the top-level system field.
+func (a *ClaudeMessageAccumulator) UnemittedSystemBlocks() [][]byte {
+	return a.leftoverSystem
 }
 
 // AlignClaudeToolResults orders tool_result blocks by the preceding tool_use IDs,
@@ -149,4 +210,122 @@ func claudeMessageContentParts(content ojson.Result) [][]byte {
 		return true
 	})
 	return parts
+}
+
+// ClaudeDocumentHeader returns a formatted metadata header for optional title
+// and context fields on a Claude document block, or "" when neither is set.
+func ClaudeDocumentHeader(part ojson.Result) string {
+	title := strings.TrimSpace(part.Get("title").String())
+	contextText := strings.TrimSpace(part.Get("context").String())
+	if title == "" && contextText == "" {
+		return ""
+	}
+	var b strings.Builder
+	if title != "" {
+		b.WriteString("Document: ")
+		b.WriteString(title)
+	}
+	if contextText != "" {
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString("Context: ")
+		b.WriteString(contextText)
+	}
+	return b.String()
+}
+
+// ClaudeDocumentTextBlock formats a Claude plain-text document block
+// (source.type == "text") into text preserving optional title and context.
+// Returns ("", false) when the source is not a text source or carries no text.
+func ClaudeDocumentTextBlock(part ojson.Result) (string, bool) {
+	source := part.Get("source")
+	if source.Get("type").String() != "text" {
+		return "", false
+	}
+	data := source.Get("data").String()
+	if strings.TrimSpace(data) == "" {
+		return "", false
+	}
+	header := ClaudeDocumentHeader(part)
+	if header == "" {
+		return data, true
+	}
+	return header + "\n" + data, true
+}
+
+// ExpandClaudeContentDocument walks a Claude document block with
+// source.type == "content", converting nested text and image blocks. An
+// optional title/context header is emitted before the first converted item only
+// if at least one item succeeds. Returns true if any item was emitted.
+func ExpandClaudeContentDocument(
+	part ojson.Result,
+	emitText func(string),
+	convertImage func(ojson.Result) ([]byte, bool),
+	emitImage func([]byte),
+	onImageDrop func(),
+) bool {
+	source := part.Get("source")
+	if source.Get("type").String() != "content" {
+		return false
+	}
+	content := source.Get("content")
+	if !content.Exists() {
+		return false
+	}
+	header := ClaudeDocumentHeader(part)
+	headerEmitted := false
+	emitHeader := func() {
+		if header != "" && !headerEmitted {
+			emitText(header)
+			headerEmitted = true
+		}
+	}
+	emitted := false
+	if content.Type == ojson.String {
+		if text := content.String(); strings.TrimSpace(text) != "" {
+			emitHeader()
+			emitText(text)
+			emitted = true
+		}
+		return emitted
+	}
+	if !content.IsArray() {
+		return false
+	}
+	content.ForEach(func(_, item ojson.Result) bool {
+		if item.Type == ojson.String {
+			if text := item.String(); strings.TrimSpace(text) != "" {
+				emitHeader()
+				emitText(text)
+				emitted = true
+			}
+			return true
+		}
+		if !item.IsObject() {
+			return true
+		}
+		switch item.Get("type").String() {
+		case "text":
+			if text := item.Get("text").String(); strings.TrimSpace(text) != "" {
+				emitHeader()
+				emitText(text)
+				emitted = true
+			}
+		case "image":
+			if convertImage != nil && emitImage != nil {
+				if img, ok := convertImage(item); ok {
+					emitHeader()
+					emitImage(img)
+					emitted = true
+				} else if onImageDrop != nil {
+					onImageDrop()
+				}
+			} else if onImageDrop != nil {
+				onImageDrop()
+			}
+		}
+		return true
+	})
+	return emitted
 }

@@ -184,6 +184,8 @@ func (s *Service) stageHomeOverlayWithClient(ctx context.Context, remoteCfg *con
 	merged.Host = baseCfg.Host
 	merged.Port = baseCfg.Port
 	merged.TLS = baseCfg.TLS
+	// Home sends a shared payload; an overlay must not change the node's identity.
+	merged.ServerID = baseCfg.ServerID
 	merged.Home = baseCfg.Home
 	storeAuth := merged.Plugins.StoreAuth
 	forceHomeRuntimeConfig(&merged)
@@ -357,7 +359,7 @@ func (s *Service) startHomeUsageForwarder(ctx context.Context, client *home.Clie
 			for i := range items {
 				if errPush := client.LPushUsage(ctx, items[i]); errPush != nil {
 					for j := i; j < len(items); j++ {
-						redisqueue.Enqueue(items[j])
+						redisqueue.EnqueueForHome(items[j])
 					}
 					if !sleep(time.Second) {
 						return

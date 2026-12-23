@@ -3,9 +3,11 @@ package interactions
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/MoeForge/moego/ojson"
+	executorhelps "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 )
 
 func TestConvertInteractionsRequestToClaudeWithToolMessagesDirect(t *testing.T) {
@@ -199,7 +201,7 @@ func TestConvertClaudeResponseToInteractionsStreamMergesUsageAndStatus(t *testin
 		[]byte(`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`),
 		[]byte(`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`),
 		[]byte(`data: {"type":"content_block_stop","index":0}`),
-		[]byte(`data: {"type":"message_delta","usage":{"output_tokens":2}}`),
+		[]byte(`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}`),
 	} {
 		events = append(events, ConvertClaudeResponseToInteractions(context.Background(), "claude-test", nil, nil, raw, &param)...)
 	}
@@ -230,6 +232,57 @@ func TestConvertClaudeResponseToInteractionsStream(t *testing.T) {
 	}
 }
 
+func TestConvertClaudeResponseToInteractionsWaitsForStreamStopReason(t *testing.T) {
+	var param any
+	usageEvents := ConvertClaudeResponseToInteractions(context.Background(), "claude-test", nil, nil, []byte(`data: {"type":"message_delta","usage":{"output_tokens":2}}`), &param)
+	if payload := findClaudeInteractionsEventPayload(usageEvents, "interaction.completed"); len(payload) != 0 {
+		t.Fatalf("interaction.completed emitted before stop reason. Payload: %s", payload)
+	}
+
+	terminalEvents := ConvertClaudeResponseToInteractions(context.Background(), "claude-test", nil, nil, []byte(`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}`), &param)
+	payload := findClaudeInteractionsEventPayload(terminalEvents, "interaction.completed")
+	if got := ojson.GetBytesNoCopy(payload, "interaction.status").String(); got != "requires_action" {
+		t.Fatalf("interaction.status = %q, want requires_action. Payload: %s", got, payload)
+	}
+}
+
+func TestConvertClaudeResponseToInteractionsMapsStopReasonToStatus(t *testing.T) {
+	for _, tt := range []struct {
+		stopReason string
+		wantStatus string
+	}{
+		{stopReason: "tool_use", wantStatus: "requires_action"},
+		{stopReason: "max_tokens", wantStatus: "incomplete"},
+		{stopReason: "end_turn", wantStatus: "completed"},
+	} {
+		t.Run(tt.stopReason+"/non-stream-native", func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`{"id":"msg_1","model":"claude-test","content":[],"stop_reason":%q}`, tt.stopReason))
+			out := ConvertClaudeResponseToInteractionsNonStream(context.Background(), "claude-test", nil, nil, raw, nil)
+			if got := ojson.GetBytesNoCopy(out, "status").String(); got != tt.wantStatus {
+				t.Fatalf("status = %q, want %q. Output: %s", got, tt.wantStatus, out)
+			}
+		})
+
+		t.Run(tt.stopReason+"/non-stream-sse", func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(`data: {"type":"message_delta","delta":{"stop_reason":%q}}`, tt.stopReason))
+			out := ConvertClaudeResponseToInteractionsNonStream(context.Background(), "claude-test", nil, nil, raw, nil)
+			if got := ojson.GetBytesNoCopy(out, "status").String(); got != tt.wantStatus {
+				t.Fatalf("status = %q, want %q. Output: %s", got, tt.wantStatus, out)
+			}
+		})
+
+		t.Run(tt.stopReason+"/stream", func(t *testing.T) {
+			var param any
+			raw := []byte(fmt.Sprintf(`data: {"type":"message_delta","delta":{"stop_reason":%q}}`, tt.stopReason))
+			events := ConvertClaudeResponseToInteractions(context.Background(), "claude-test", nil, nil, raw, &param)
+			payload := findClaudeInteractionsEventPayload(events, "interaction.completed")
+			if got := ojson.GetBytesNoCopy(payload, "interaction.status").String(); got != tt.wantStatus {
+				t.Fatalf("interaction.status = %q, want %q. Payload: %s", got, tt.wantStatus, payload)
+			}
+		})
+	}
+}
+
 func findClaudeInteractionsEventPayload(events [][]byte, eventType string) []byte {
 	prefix := []byte("data:")
 	for _, event := range events {
@@ -245,4 +298,72 @@ func findClaudeInteractionsEventPayload(events [][]byte, eventType string) []byt
 		}
 	}
 	return nil
+}
+
+func TestConvertInteractionsRequestToClaude_OfficialToolChoice(t *testing.T) {
+	declaredTools := `[{"type":"function","name":"alpha","parameters":{"type":"object"}},{"type":"function","name":"beta","parameters":{"type":"object"}},{"type":"function","name":"gamma","parameters":{"type":"object"}}]`
+	cases := []struct {
+		name           string
+		toolChoice     string
+		wantToolChoice string
+		wantTools      []string
+	}{
+		{name: "none", toolChoice: `"none"`, wantToolChoice: `{"type":"none"}`, wantTools: []string{"alpha", "beta", "gamma"}},
+		{name: "validated degrades to auto", toolChoice: `"validated"`, wantToolChoice: `{"type":"auto"}`, wantTools: []string{"alpha", "beta", "gamma"}},
+		{name: "single any maps to forced tool and narrows tools", toolChoice: `{"allowed_tools":{"mode":"any","tools":["beta"]}}`, wantToolChoice: `{"type":"tool","name":"beta"}`, wantTools: []string{"beta"}},
+		{name: "single auto filters tools and does not force", toolChoice: `{"allowed_tools":{"mode":"auto","tools":["beta"]}}`, wantToolChoice: `{"type":"auto"}`, wantTools: []string{"beta"}},
+		{name: "multi any filters tools and sets any", toolChoice: `{"allowed_tools":{"mode":"any","tools":["alpha","gamma"]}}`, wantToolChoice: `{"type":"any"}`, wantTools: []string{"alpha", "gamma"}},
+		{name: "multi validated filters tools and sets auto", toolChoice: `{"allowed_tools":{"mode":"validated","tools":["alpha","gamma"]}}`, wantToolChoice: `{"type":"auto"}`, wantTools: []string{"alpha", "gamma"}},
+		{name: "zero matches fails closed to none", toolChoice: `{"allowed_tools":{"mode":"auto","tools":["missing"]}}`, wantToolChoice: `{"type":"none"}`, wantTools: nil},
+		{name: "single any missing fails closed to none", toolChoice: `{"allowed_tools":{"mode":"any","tools":["missing"]}}`, wantToolChoice: `{"type":"none"}`, wantTools: nil},
+	}
+	t.Run("single any fails closed when declared input tools produce no convertible Claude tools", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-test","input":"hi","tools":[{"type":"google_search"}],"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["missing"]}}}}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != `{"type":"none"}` {
+			t.Fatalf("tool_choice = %s, want none. Output: %s", got, string(out))
+		}
+	})
+	t.Run("single any preserves whitelist after Claude 5.5 tool_choice downgrade", func(t *testing.T) {
+		raw := []byte(`{"model":"claude-opus-5-5","input":"hi","tools":` + declaredTools + `,"generation_config":{"tool_choice":{"allowed_tools":{"mode":"any","tools":["beta"]}}}}`)
+		out, err := ConvertInteractionsRequestToClaude("claude-opus-5-5", raw, false)
+		if err != nil {
+			t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+		}
+		downgraded := executorhelps.NormalizeClaudeToolChoice("claude", "claude-opus-5-5", out)
+		if got := ojson.GetBytesNoCopy(downgraded, "tool_choice").Raw; got != `{"type":"auto"}` {
+			t.Fatalf("downgraded tool_choice = %s, want auto. Output: %s", got, string(downgraded))
+		}
+		toolsArr := ojson.GetBytesNoCopy(downgraded, "tools").Array()
+		if len(toolsArr) != 1 || toolsArr[0].Get("name").String() != "beta" {
+			t.Fatalf("downgraded tools = %v, want only [beta]. Output: %s", toolsArr, string(downgraded))
+		}
+	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"claude-test","input":"hi","tools":` + declaredTools + `,"generation_config":{"tool_choice":` + tc.toolChoice + `}}`)
+			out, err := ConvertInteractionsRequestToClaude("claude-test", raw, false)
+			if err != nil {
+				t.Fatalf("ConvertInteractionsRequestToClaude error: %v", err)
+			}
+			if got := ojson.GetBytesNoCopy(out, "tool_choice").Raw; got != tc.wantToolChoice {
+				t.Fatalf("tool_choice = %s, want %s. Output: %s", got, tc.wantToolChoice, string(out))
+			}
+			var gotTools []string
+			for _, item := range ojson.GetBytesNoCopy(out, "tools").Array() {
+				gotTools = append(gotTools, item.Get("name").String())
+			}
+			if len(gotTools) != len(tc.wantTools) {
+				t.Fatalf("tools = %v, want %v. Output: %s", gotTools, tc.wantTools, string(out))
+			}
+			for i := range tc.wantTools {
+				if gotTools[i] != tc.wantTools[i] {
+					t.Fatalf("tools[%d] = %q, want %q", i, gotTools[i], tc.wantTools[i])
+				}
+			}
+		})
+	}
 }

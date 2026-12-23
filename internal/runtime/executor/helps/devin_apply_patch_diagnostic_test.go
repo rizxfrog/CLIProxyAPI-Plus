@@ -79,7 +79,7 @@ func TestDevinApplyPatchDiagnosticsControlCharacterReasons(t *testing.T) {
 		`decode apply_patch input value: invalid character 'x' in string`,
 		`decode apply_patch input value: invalid character 'secret' in string`,
 	} {
-		if got := devinPatchReasonCode(reason); got != "other" {
+		if got := applyPatchReasonCode(reason); got != "other" {
 			t.Errorf("reason %q classified as %q", reason, got)
 		}
 	}
@@ -276,5 +276,32 @@ func TestRecoverDevinBareApplyPatch(t *testing.T) {
 				t.Fatalf("RecoverDevinBareApplyPatch(%q) unexpectedly succeeded with %q", tc.input, got)
 			}
 		})
+	}
+}
+
+func TestDevinApplyPatchDiagnosticsHasPatchActivity(t *testing.T) {
+	if (*DevinApplyPatchDiagnostics)(nil).HasPatchActivity() {
+		t.Fatal("nil diagnostics reported patch activity")
+	}
+
+	d := NewDevinApplyPatchDiagnostics([]byte(devinDiagnosticPatchRequest))
+	if d.HasPatchActivity() {
+		t.Fatal("empty diagnostics reported patch activity")
+	}
+
+	d.Observe(0, DevinToolCallDelta{Name: "shell", Arguments: `{"cmd":"ls"}`})
+	if d.HasPatchActivity() {
+		t.Fatal("non-patch tool call reported patch activity")
+	}
+
+	d.Observe(1, DevinToolCallDelta{Name: "apply_patch", Arguments: `{"input":"*** Begin Patch"}`})
+	if !d.HasPatchActivity() {
+		t.Fatal("apply_patch tool call did not report patch activity")
+	}
+
+	dUnnamed := NewDevinApplyPatchDiagnostics([]byte(devinDiagnosticPatchRequest))
+	dUnnamed.Observe(0, DevinToolCallDelta{InvalidJSONStr: "*** Begin Patch"})
+	if !dUnnamed.HasPatchActivity() {
+		t.Fatal("unnamed tool call did not report patch activity")
 	}
 }

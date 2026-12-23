@@ -2,11 +2,12 @@ package home
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 )
 
 func TestDispatchFencePreservesConcurrencyReleaseUntilClose(t *testing.T) {
@@ -46,8 +47,8 @@ func TestPreparedMigrationKeepsReleaseAtSourceUntilTakeover(t *testing.T) {
 		}
 	})
 	enableBalanceTestClient(source)
-	if errProbe := source.rebuildCommandPoolAndProbe(context.Background()); errProbe != nil {
-		t.Fatal(errProbe)
+	if errActivate := source.activateSubscriptionLocked(source.sub); errActivate != nil {
+		t.Fatal(errActivate)
 	}
 	payload, errJSON := json.Marshal(rebalanceInstruction{ID: "release-plan", Term: 1, Target: clusterNode{IP: target.homeCfg.Host, Port: target.homeCfg.Port}})
 	if errJSON != nil {
@@ -85,8 +86,8 @@ func TestPreparedMigrationKeepsReleaseAtSourceUntilTakeover(t *testing.T) {
 func TestSourceReleaseOwnershipDoesNotSurviveAddressSwitch(t *testing.T) {
 	target, commands := newRedisCommandTestClient(t, balanceTestRedisReply)
 	source, _ := newRedisCommandTestClient(t, balanceTestRedisReply)
-	if errProbe := source.rebuildCommandPoolAndProbe(context.Background()); errProbe != nil {
-		t.Fatal(errProbe)
+	if errActivate := source.activateSubscriptionLocked(source.sub); errActivate != nil {
+		t.Fatal(errActivate)
 	}
 	source.markMembershipTakeoverEligible()
 	source.mu.Lock()

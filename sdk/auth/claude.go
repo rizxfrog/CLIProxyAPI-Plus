@@ -56,7 +56,7 @@ func (a *ClaudeAuthenticator) Login(ctx context.Context, cfg *config.Config, opt
 		return nil, fmt.Errorf("claude pkce generation failed: %w", err)
 	}
 
-	state, err := misc.GenerateRandomState()
+	state, err := claude.GenerateState()
 	if err != nil {
 		return nil, fmt.Errorf("claude state generation failed: %w", err)
 	}
@@ -194,6 +194,19 @@ waitForCallback:
 		return nil, claude.NewAuthenticationError(claude.ErrCodeExchangeFailed, err)
 	}
 
+	record, err := buildClaudeLoginRecord(authSvc, authBundle)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Println("Claude authentication successful")
+	if authBundle.APIKey != "" {
+		fmt.Println("Claude API key obtained and stored")
+	}
+
+	return record, nil
+}
+
+func buildClaudeLoginRecord(authSvc *claude.ClaudeAuth, authBundle *claude.ClaudeAuthBundle) (*coreauth.Auth, error) {
 	tokenStorage := authSvc.CreateTokenStorage(authBundle)
 
 	if tokenStorage == nil || tokenStorage.Email == "" {
@@ -213,18 +226,19 @@ waitForCallback:
 	if tokenStorage.OrganizationName != "" {
 		metadata["organization_name"] = tokenStorage.OrganizationName
 	}
+	if tokenStorage.OrganizationType != "" {
+		metadata["organization_type"] = tokenStorage.OrganizationType
+	}
+	if tokenStorage.RateLimitTier != "" {
+		metadata["rate_limit_tier"] = tokenStorage.RateLimitTier
+	}
 	if len(tokenStorage.DeviceIDs) > 0 {
 		metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), tokenStorage.DeviceIDs...)
 	}
 
-	fmt.Println("Claude authentication successful")
-	if authBundle.APIKey != "" {
-		fmt.Println("Claude API key obtained and stored")
-	}
-
 	return &coreauth.Auth{
 		ID:       fileName,
-		Provider: a.Provider(),
+		Provider: "claude",
 		FileName: fileName,
 		Storage:  tokenStorage,
 		Metadata: metadata,

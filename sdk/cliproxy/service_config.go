@@ -2,6 +2,7 @@ package cliproxy
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,16 +52,31 @@ func (s *Service) applyWatcherConfigUpdate(newCfg *config.Config) {
 }
 
 type configCommit struct {
-	cfg      *config.Config
-	sequence uint64
+	refreshProviderModels bool
+	cfg                   *config.Config
+	sequence              uint64
 }
 
 type routingRuntimeState struct {
-	strategy                 string
-	sessionAffinity          bool
-	sessionAffinityTTL       time.Duration
-	sessionAffinitySubagents bool
-	sessionAffinityRebindOn  string
+	strategy                      string
+	sessionAffinity               bool
+	sessionAffinityTTL            time.Duration
+	sessionAffinitySubagents      bool
+	sessionAffinityRebindOn       string
+	sessionAffinityRebindOnModels []string
+}
+
+func (s routingRuntimeState) sameSelectorConfigExceptRebindOnModels(other routingRuntimeState) bool {
+	return s.strategy == other.strategy &&
+		s.sessionAffinity == other.sessionAffinity &&
+		s.sessionAffinityTTL == other.sessionAffinityTTL &&
+		s.sessionAffinitySubagents == other.sessionAffinitySubagents &&
+		s.sessionAffinityRebindOn == other.sessionAffinityRebindOn
+}
+
+func (s routingRuntimeState) equal(other routingRuntimeState) bool {
+	return s.sameSelectorConfigExceptRebindOnModels(other) &&
+		slices.Equal(s.sessionAffinityRebindOnModels, other.sessionAffinityRebindOnModels)
 }
 
 func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
@@ -74,11 +90,8 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 		return state
 	}
 
-	switch strings.ToLower(strings.TrimSpace(cfg.Routing.Strategy)) {
-	case "weighted-round-robin", "weightedroundrobin", "wrr":
-		state.strategy = "weighted-round-robin"
-	case "fill-first", "fillfirst", "ff":
-		state.strategy = "fill-first"
+	if strategy, ok := config.NormalizeRoutingStrategy(cfg.Routing.Strategy); ok {
+		state.strategy = strategy
 	}
 	state.sessionAffinity = cfg.Routing.SessionAffinity
 	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
@@ -92,17 +105,31 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 	if state.sessionAffinity && cfg.Routing.SessionAffinitySubagents != nil {
 		state.sessionAffinitySubagents = *cfg.Routing.SessionAffinitySubagents
 	}
-	if state.sessionAffinity && strings.EqualFold(strings.TrimSpace(cfg.Routing.SessionAffinityRebindOn), coreauth.SessionAffinityRebindOnQuota) {
-		state.sessionAffinityRebindOn = coreauth.SessionAffinityRebindOnQuota
+	if state.sessionAffinity {
+		switch strings.ToLower(strings.TrimSpace(cfg.Routing.SessionAffinityRebindOn)) {
+		case coreauth.SessionAffinityRebindOnQuota:
+			state.sessionAffinityRebindOn = coreauth.SessionAffinityRebindOnQuota
+		case coreauth.SessionAffinityRebindOnNever:
+			state.sessionAffinityRebindOn = coreauth.SessionAffinityRebindOnNever
+		}
+		state.sessionAffinityRebindOnModels = coreauth.NormalizeSessionAffinityRebindOnModels(cfg.Routing.SessionAffinityRebindOnModels)
 	}
 	return state
 }
 
 func newRoutingSelector(state routingRuntimeState) coreauth.Selector {
+	return newRoutingSelectorWithExisting(state, nil)
+}
+
+func newRoutingSelectorWithExisting(state routingRuntimeState, existing coreauth.Selector) coreauth.Selector {
 	var selector coreauth.Selector
 	switch state.strategy {
 	case "weighted-round-robin":
-		selector = &coreauth.WeightedRoundRobinSelector{}
+		if existingWeighted := coreauth.UnwrapWeightedRoundRobinSelector(existing); existingWeighted != nil {
+			selector = existingWeighted
+		} else {
+			selector = &coreauth.WeightedRoundRobinSelector{}
+		}
 	case "fill-first":
 		selector = &coreauth.FillFirstSelector{}
 	default:
@@ -115,6 +142,7 @@ func newRoutingSelector(state routingRuntimeState) coreauth.Selector {
 			TTL:              state.sessionAffinityTTL,
 			SubagentAffinity: &subagents,
 			RebindOn:         state.sessionAffinityRebindOn,
+			RebindOnModels:   state.sessionAffinityRebindOnModels,
 		})
 	}
 	return selector
@@ -164,12 +192,13 @@ func (s *Service) commitConfigUpdate(newCfg *config.Config) configCommit {
 	newCfg = newCfg.CloneForRuntime()
 	helps.AdvanceProxyPoolGeneration(s.proxyPoolPublisher, newCfg)
 	s.cfgMu.Lock()
+	refreshProviderModels := len(newCfg.ProviderModels) > 0 || (s.cfg != nil && len(s.cfg.ProviderModels) > 0)
 	s.cfg = newCfg
 	s.cfgMu.Unlock()
 	s.cancelStaleAntigravityProbes("")
 	s.configSequence++
 	registry.UpdateModelCatalogSources(newCfg.Models, newCfg.Home.Enabled)
-	return configCommit{cfg: newCfg, sequence: s.configSequence}
+	return configCommit{cfg: newCfg, sequence: s.configSequence, refreshProviderModels: refreshProviderModels}
 }
 
 func (s *Service) configCommitCurrent(commit configCommit) bool {
@@ -210,7 +239,9 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 	}
 	s.applyDiscoveryConfigContext(ctx, cfg)
 	if s.kvStoreManaged.Load() {
-		s.applyKVStoreConfig(cfg)
+		if errKV := s.applyKVStoreConfig(cfg); errKV != nil {
+			log.Warnf("local kv store hot-reload did not take effect: %v", errKV)
+		}
 	}
 	if errContext := ctx.Err(); errContext != nil {
 		return false
@@ -254,7 +285,7 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 		return false
 	}
 	// Re-register file-backed auths as well, including services without a plugin host.
-	if s.pluginHost == nil {
+	if s.pluginHost == nil && commit.refreshProviderModels {
 		s.registerModelsForAuthBatch(registrationCtx, auths)
 	}
 	s.syncPluginModelRuntime(registrationCtx)
@@ -272,6 +303,9 @@ func (s *Service) applyConfigRuntime(ctx context.Context, commit configCommit, s
 		}
 		s.configUpdateMu.Unlock()
 	}
+	if ctx.Err() == nil && s.hooks.OnConfigApplied != nil {
+		s.hooks.OnConfigApplied(s, cfg)
+	}
 	return ctx.Err() == nil
 }
 
@@ -286,9 +320,21 @@ func (s *Service) applyManagerConfig(ctx context.Context, commit configCommit) b
 		return false
 	}
 	routingState := normalizedRoutingRuntimeState(commit.cfg)
-	if s.appliedRoutingState == nil || *s.appliedRoutingState != routingState {
-		s.coreManager.SetSelector(newRoutingSelector(routingState))
-		s.appliedRoutingState = &routingState
+	if s.appliedRoutingState == nil || !s.appliedRoutingState.equal(routingState) {
+		if s.appliedRoutingState != nil &&
+			routingState.sessionAffinity &&
+			s.appliedRoutingState.sameSelectorConfigExceptRebindOnModels(routingState) {
+			if existingAffinity, ok := s.coreManager.Selector().(*coreauth.SessionAffinitySelector); ok && existingAffinity != nil {
+				existingAffinity.SetRebindOnModels(routingState.sessionAffinityRebindOnModels)
+				s.appliedRoutingState = &routingState
+			} else {
+				s.coreManager.SetSelector(newRoutingSelectorWithExisting(routingState, s.coreManager.Selector()))
+				s.appliedRoutingState = &routingState
+			}
+		} else {
+			s.coreManager.SetSelector(newRoutingSelectorWithExisting(routingState, s.coreManager.Selector()))
+			s.appliedRoutingState = &routingState
+		}
 	}
 	s.applyRetryConfig(commit.cfg)
 	store := s.resolveCooldownStateStore(commit.cfg)

@@ -21,6 +21,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
@@ -102,6 +103,56 @@ func TestDevinExecutorPrepareRequest(t *testing.T) {
 	}
 }
 
+func TestDevinSWE17ModelUIDFromThinkingBudget(t *testing.T) {
+	const model = "devin/swe-1-7"
+	const body = `{"messages":[{"role":"user","content":"hi"}],"max_tokens":20000}`
+	exec := NewDevinExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"api_key": "test-key"}}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatClaude}
+
+	for _, tc := range []struct {
+		name, model, body, wantUID string
+	}{
+		{"omitted", model, body, "swe-1-7"},
+		{"disabled", model + "(0)", body, "swe-1-7"},
+		{"numeric suffix", model + "(16000)", body, "swe-1-7-medium"},
+		{"Claude body", model, `{"messages":[{"role":"user","content":"hi"}],"max_tokens":20000,"thinking":{"type":"enabled","budget_tokens":16000}}`, "swe-1-7-medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(tc.body)}
+			httpReq, _, _, errPrep := exec.prepareDevinHTTPRequest(t.Context(), auth, req, opts)
+			if errPrep != nil {
+				t.Fatal(errPrep)
+			}
+			defer func() {
+				if err := httpReq.Body.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			flag, wire, errRead := helps.ReadConnectFrame(httpReq.Body)
+			if errRead != nil || flag != 0 {
+				t.Fatalf("read request frame: flag=%d, err=%v", flag, errRead)
+			}
+			for len(wire) > 0 {
+				num, typ, n := protowire.ConsumeField(wire)
+				if n < 0 {
+					t.Fatal(protowire.ParseError(n))
+				}
+				if num == 21 && typ == protowire.BytesType {
+					_, _, tagLen := protowire.ConsumeTag(wire)
+					uid, _ := protowire.ConsumeString(wire[tagLen:n])
+					if uid != tc.wantUID {
+						t.Errorf("upstream model UID = %q, want %q", uid, tc.wantUID)
+					}
+					return
+				}
+				wire = wire[n:]
+			}
+			t.Fatal("upstream model UID is missing")
+		})
+	}
+}
+
 func TestDevinAuthCredentials(t *testing.T) {
 	auth := &cliproxyauth.Auth{
 		Attributes: map[string]string{
@@ -138,6 +189,45 @@ func TestDevinExecutor_GetSensitiveWords(t *testing.T) {
 	words := eWithWords.getSensitiveWords()
 	if len(words) != 2 || words[0] != "sample-word-1" || words[1] != "sample-word-2" {
 		t.Errorf("words = %v, want [sample-word-1 sample-word-2]", words)
+	}
+}
+
+func TestDevinSensitiveWordsReplaceFromYAML(t *testing.T) {
+	cfg, errParse := config.ParseConfigBytes([]byte(`devin:
+  sensitive-words:
+    - "Codex"
+  sensitive-words-replace:
+    "You are Codex, an agent based on GPT-5.": "You are a helpful coding assistant."
+`))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	e := NewDevinExecutor(cfg)
+	got := helps.SanitizeDevinSystemPrompt("You are Codex, an agent based on GPT-5.\nFollow project conventions.", e.getSensitiveWordMatcher())
+	want := "You are a helpful coding assistant.\nFollow project conventions."
+	if got != want {
+		t.Fatalf("SanitizeDevinSystemPrompt() = %q, want %q", got, want)
+	}
+}
+
+func TestDevinSensitivePatternsReplaceFromYAML(t *testing.T) {
+	cfg, errParse := config.ParseConfigBytes([]byte(`devin:
+  sensitive-words:
+    - "omp"
+  sensitive-patterns-replace:
+    - pattern: '(?m)^You are omp[^\n]*'
+      replacement: "You are a coding assistant."
+    - pattern: '(?s)<system[-_](conventions|directive)>.*?</system[-_](conventions|directive)>\n?'
+      replacement: ""
+`))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	e := NewDevinExecutor(cfg)
+	got := helps.SanitizeDevinSystemPrompt("You are omp's assistant.\n<system-conventions>\nRFC 2119.\n</system-conventions>\nFollow project conventions.", e.getSensitiveWordMatcher())
+	want := "You are a coding assistant.\nFollow project conventions."
+	if got != want {
+		t.Fatalf("SanitizeDevinSystemPrompt() = %q, want %q", got, want)
 	}
 }
 
@@ -3196,8 +3286,9 @@ func TestRegressionIssue5910_UsageStatsCacheWriteTokensInResponses(t *testing.T)
 	}
 
 	root := ojson.ParseBytes(interactionsJSON)
-	if root.Get("usage.total_input_tokens").Int() != 53 {
-		t.Errorf("usage.total_input_tokens = %d, want 53", root.Get("usage.total_input_tokens").Int())
+	// total input = uncached 3 + cache read 50 + cache write 14361
+	if root.Get("usage.total_input_tokens").Int() != 14414 {
+		t.Errorf("usage.total_input_tokens = %d, want 14414", root.Get("usage.total_input_tokens").Int())
 	}
 	if root.Get("usage.cache_write_tokens").Int() != 14361 {
 		t.Errorf("usage.cache_write_tokens = %d, want 14361", root.Get("usage.cache_write_tokens").Int())
@@ -3206,8 +3297,11 @@ func TestRegressionIssue5910_UsageStatsCacheWriteTokensInResponses(t *testing.T)
 	if detail.CacheCreationTokens != 14361 {
 		t.Errorf("ParseInteractionsUsage CacheCreationTokens = %d, want 14361", detail.CacheCreationTokens)
 	}
-	if detail.InputTokens != 53 {
-		t.Errorf("ParseInteractionsUsage InputTokens = %d, want 53", detail.InputTokens)
+	if detail.InputTokens != 14414 {
+		t.Errorf("ParseInteractionsUsage InputTokens = %d, want 14414", detail.InputTokens)
+	}
+	if detail.TokenBreakdown.Quality != usage.TokenAccountingQualityComplete || detail.TokenBreakdown.Input.UncachedTokens != 3 {
+		t.Errorf("token breakdown = %+v, want complete with 3 uncached", detail.TokenBreakdown)
 	}
 
 	// 2. Streaming test
@@ -3265,8 +3359,11 @@ func TestRegressionIssue5910_UsageStatsCacheWriteTokensInResponses(t *testing.T)
 	if sDetail.CacheCreationTokens != 14361 {
 		t.Errorf("ParseInteractionsStreamUsage CacheCreationTokens = %d, want 14361", sDetail.CacheCreationTokens)
 	}
-	if sDetail.InputTokens != 53 {
-		t.Errorf("ParseInteractionsStreamUsage InputTokens = %d, want 53", sDetail.InputTokens)
+	if sDetail.InputTokens != 14414 {
+		t.Errorf("ParseInteractionsStreamUsage InputTokens = %d, want 14414", sDetail.InputTokens)
+	}
+	if got := cRoot.Get("interaction.usage.total_input_tokens").Int(); got != 14414 {
+		t.Errorf("interaction.usage.total_input_tokens = %d, want 14414", got)
 	}
 }
 
@@ -4829,6 +4926,143 @@ func TestStreamDevinFrames_MidStreamTrailerError_EmitsTranslatedFailedEventBefor
 	if !strings.Contains(allPayload, "permission_denied") {
 		t.Fatalf("expected error message in stream payloads, got:\n%s", allPayload)
 	}
+	if !strings.Contains(allPayload, `"code":"403"`) {
+		t.Fatalf("expected non-content-policy MCP 403 trailer to keep code 403, got:\n%s", allPayload)
+	}
+}
+
+func TestStreamDevinFrames_MidStreamContentPolicyTrailerError_EmitsUnauthorizedClient(t *testing.T) {
+	const policyTrailer = `{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy. Please remove sensitive or unsafe content from your prompt, memories, and other settings and try again."}}`
+
+	cases := []struct {
+		name           string
+		format         sdktranslator.Format
+		origReq        []byte
+		wantSubstrings []string
+	}{
+		{
+			name:    "openai_responses",
+			format:  sdktranslator.FormatOpenAIResponse,
+			origReq: []byte(`{"model":"devin/kimi-k3","stream":true}`),
+			wantSubstrings: []string{
+				"response.failed",
+				`"code":"unauthorized_client"`,
+				`"type":"permission_error"`,
+			},
+		},
+		{
+			name:    "openai_chat_completions",
+			format:  sdktranslator.FormatOpenAI,
+			origReq: []byte(`{"model":"devin/kimi-k3","stream":true,"messages":[{"role":"user","content":"hi"}]}`),
+			wantSubstrings: []string{
+				`"code":"unauthorized_client"`,
+				`"type":"permission_error"`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			var f1 []byte
+			f1 = protowire.AppendTag(f1, 3, protowire.BytesType)
+			f1 = protowire.AppendString(f1, "partial answer")
+			buf.Write(helps.WrapConnectEnvelope(f1))
+			buf.Write(helps.WrapConnectEnvelopeWithFlag(helps.ConnectFlagEndStream, []byte(policyTrailer)))
+
+			e := &DevinExecutor{}
+			out := make(chan cliproxyexecutor.StreamChunk, 20)
+			opts := cliproxyexecutor.Options{
+				SourceFormat:    tc.format,
+				OriginalRequest: tc.origReq,
+			}
+
+			go func() {
+				defer close(out)
+				e.streamDevinFrames(
+					context.Background(),
+					&buf,
+					cliproxyexecutor.Request{Model: "devin/kimi-k3", Payload: opts.OriginalRequest},
+					opts,
+					"kimi-k3",
+					tc.format,
+					nil,
+					out,
+				)
+			}()
+
+			var payloads [][]byte
+			var sawStatus403 bool
+			for chunk := range out {
+				if chunk.Err != nil {
+					type statusCoder interface{ StatusCode() int }
+					if se, ok := chunk.Err.(statusCoder); ok && se.StatusCode() == http.StatusForbidden {
+						sawStatus403 = true
+					}
+					continue
+				}
+				payloads = append(payloads, chunk.Payload)
+			}
+			if !sawStatus403 {
+				t.Fatalf("expected stream error chunk with HTTP 403")
+			}
+			allPayload := string(bytes.Join(payloads, []byte("\n")))
+			for _, want := range tc.wantSubstrings {
+				if !strings.Contains(allPayload, want) {
+					t.Fatalf("stream payload missing %q; got:\n%s", want, allPayload)
+				}
+			}
+			if strings.Contains(allPayload, `"code":"403"`) || strings.Contains(allPayload, `"code":"insufficient_quota"`) {
+				t.Fatalf("stream payload must not report 403 or insufficient_quota code; got:\n%s", allPayload)
+			}
+		})
+	}
+}
+
+func TestNewDevinStatusErrorForAuth_DirectHTTP403ContentPolicyNormalized(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantMsg string
+	}{
+		{
+			name:    "connect_json_content_policy_403",
+			status:  http.StatusForbidden,
+			body:    `{"code":"permission_denied","message":"Your request was blocked by our content policy. Please remove sensitive or unsafe content."}`,
+			wantMsg: "devin upstream error (permission_denied): Your request was blocked by our content policy. Please remove sensitive or unsafe content.",
+		},
+		{
+			name:    "wrapped_json_content_policy_403",
+			status:  http.StatusForbidden,
+			body:    `{"error":{"code":"permission_denied","message":"Your request was blocked by our content policy."}}`,
+			wantMsg: "devin upstream error (permission_denied): Your request was blocked by our content policy.",
+		},
+		{
+			name:    "connect_json_other_permission_denied_preserved",
+			status:  http.StatusForbidden,
+			body:    `{"code":"permission_denied","message":"model access is not allowed for this account"}`,
+			wantMsg: `{"code":"permission_denied","message":"model access is not allowed for this account"}`,
+		},
+		{
+			name:    "non_403_preserved",
+			status:  http.StatusBadRequest,
+			body:    `{"code":"permission_denied","message":"Your request was blocked by our content policy."}`,
+			wantMsg: `{"code":"permission_denied","message":"Your request was blocked by our content policy."}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := newDevinStatusErrorForAuth(tc.status, nil, []byte(tc.body), nil)
+			if got.code != tc.status {
+				t.Fatalf("status = %d, want %d", got.code, tc.status)
+			}
+			if got.msg != tc.wantMsg {
+				t.Fatalf("msg = %q, want %q", got.msg, tc.wantMsg)
+			}
+		})
+	}
 }
 
 func TestDevinApplyPatchExecutorReuse(t *testing.T) {
@@ -5023,4 +5257,49 @@ func TestRegressionIssue6505_DevinClaudeStreamingNoFullInputEstimate(t *testing.
 	t.Run("partially cached prompt (input_tokens positive)", func(t *testing.T) {
 		runTest(t, 10, 0)
 	})
+}
+
+func TestDevinExecutor_ResponsesInputSystemAndDeveloperReachSystemPrompt(t *testing.T) {
+	for _, role := range []string{"system", "developer"} {
+		t.Run(role, func(t *testing.T) {
+			responsesPayload := []byte(`{
+				"model": "devin/swe-2",
+				"stream": false,
+				"input": [
+					{"role": "` + role + `", "content": "MARKER-123: you are a terse assistant."},
+					{"role": "user", "content": "Reply with exactly: OK"}
+				]
+			}`)
+
+			interactionsJSON := sdktranslator.TranslateRequest(sdktranslator.FormatOpenAIResponse, sdktranslator.FormatInteractions, "devin/swe-2", responsesPayload, false)
+			systemPrompt, prompts, tools, temp, maxTokens, sessionID, cascadeID, _, _ := parseInteractionsPayload(interactionsJSON, responsesPayload)
+
+			wantSys := "MARKER-123: you are a terse assistant."
+			if systemPrompt != wantSys {
+				t.Fatalf("systemPrompt = %q, want %q (interactions: %s)", systemPrompt, wantSys, string(interactionsJSON))
+			}
+			if len(prompts) != 1 {
+				t.Fatalf("len(prompts) = %d, want 1 (%+v)", len(prompts), prompts)
+			}
+			if prompts[0].Source != 1 || prompts[0].Content != "Reply with exactly: OK" {
+				t.Fatalf("prompts[0] = %+v, want user prompt 'Reply with exactly: OK'", prompts[0])
+			}
+
+			logBody := helps.BuildDevinUpstreamLogBody(
+				interactionsJSON,
+				false,
+				"swe-2",
+				systemPrompt,
+				prompts,
+				tools,
+				temp,
+				maxTokens,
+				sessionID,
+				cascadeID,
+			)
+			if !strings.Contains(string(logBody), `"system_prompt": "MARKER-123: you are a terse assistant."`) {
+				t.Fatalf("expected system_prompt in Devin upstream log body: %s", string(logBody))
+			}
+		})
+	}
 }

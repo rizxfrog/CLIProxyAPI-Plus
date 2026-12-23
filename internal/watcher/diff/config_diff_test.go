@@ -48,6 +48,28 @@ func TestBuildConfigChangeDetailsClientCodexOptimizeMultiAgentV2(t *testing.T) {
 	}
 }
 
+func TestBuildConfigChangeDetailsClientCodexExtraUserAgents(t *testing.T) {
+	oldCfg, newCfg := &config.Config{}, &config.Config{}
+	newCfg.Client.Codex.ExtraUserAgents = []string{"orca_desktop", "T3 Code/"}
+	for _, tc := range []struct {
+		old, new *config.Config
+		want     string
+	}{
+		{oldCfg, newCfg, "client.codex.extra-user-agents: [] -> [orca_desktop T3 Code/]"},
+		{newCfg, oldCfg, "client.codex.extra-user-agents: [orca_desktop T3 Code/] -> []"},
+	} {
+		changes := BuildConfigChangeDetails(tc.old, tc.new)
+		if len(changes) != 1 || changes[0] != tc.want {
+			t.Fatalf("changes = %v, want [%s]", changes, tc.want)
+		}
+	}
+	sameNormalized := &config.Config{}
+	sameNormalized.Client.Codex.ExtraUserAgents = []string{" orca_desktop ", "", "ORCA_DESKTOP", "T3 Code/"}
+	if changes := BuildConfigChangeDetails(newCfg, sameNormalized); len(changes) != 0 {
+		t.Fatalf("equivalent normalized ExtraUserAgents produced changes: %v", changes)
+	}
+}
+
 func TestBuildConfigChangeDetailsClientCodexWebSearchResultCache(t *testing.T) {
 	oldCfg, newCfg := &config.Config{}, &config.Config{}
 	newCfg.Client.Codex.WebSearchResultCache = config.CodexWebSearchResultCacheConfig{
@@ -469,7 +491,7 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 			},
 		},
 		XAI:    config.XAIConfig{InjectXSearch: true},
-		Claude: config.ClaudeConfig{ToolSearch: true},
+		Claude: config.ClaudeConfig{ToolSearch: true, ServerSideFallback: true},
 		ClaudeKey: []config.ClaudeKey{
 			{APIKey: "c1", BaseURL: "http://new", ProxyURL: "http://p", Headers: map[string]string{"H": "1"}, ExcludedModels: []string{"a"}},
 			{APIKey: "c2"},
@@ -522,6 +544,7 @@ func TestBuildConfigChangeDetails_FlagsAndKeys(t *testing.T) {
 	expectContains(t, details, `antigravity.connection-pool.idle-conn-timeout: "30s" -> "10s"`)
 	expectContains(t, details, "xai.inject-x-search: false -> true")
 	expectContains(t, details, "claude.tool-search: false -> true")
+	expectContains(t, details, "claude.server-side-fallback: false -> true")
 	expectContains(t, details, "api-keys count: 1 -> 2")
 	expectContains(t, details, "claude-api-key count: 1 -> 2")
 	expectContains(t, details, "codex-api-key count: 1 -> 2")
@@ -821,21 +844,224 @@ func TestBuildConfigChangeDetails_KVStore(t *testing.T) {
 	newCfg := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled: true,
-			Path:     " ./data/kv.db ",
+			Disabled:            true,
+			Path:                " ./data/kv.db ",
+			ThoughtSignatureTTL: " 48h ",
+			SyncMode:            " Periodic ",
+			SyncInterval:        " 10s ",
+			TTLRefreshThreshold: 0.5,
 		},
 	}
 	changes := BuildConfigChangeDetails(oldCfg, newCfg)
 	expectContains(t, changes, "kv-store.disabled: false -> true")
 	expectContains(t, changes, "kv-store.path: "+oldCfg.EffectiveKVStorePath()+" -> ./data/kv.db")
+	expectContains(t, changes, "kv-store.thought-signature-ttl: 168h0m0s -> 48h0m0s")
+	expectContains(t, changes, "kv-store.sync-mode: sync -> periodic")
+	expectContains(t, changes, "kv-store.sync-interval: 5s -> 10s")
+	expectContains(t, changes, "kv-store.ttl-refresh-threshold: 0 -> 0.5")
 	samePathTrimmed := &config.Config{
 		AuthDir: "/tmp/auth-a",
 		KVStore: config.KVStoreConfig{
-			Disabled: true,
-			Path:     "./data/kv.db",
+			Disabled:            true,
+			Path:                "./data/kv.db",
+			ThoughtSignatureTTL: "48h",
+			SyncMode:            "periodic",
+			SyncInterval:        "10s",
+			TTLRefreshThreshold: 0.5,
 		},
 	}
 	if unchanged := BuildConfigChangeDetails(newCfg, samePathTrimmed); len(unchanged) != 0 {
-		t.Fatalf("whitespace-only path difference produced changes: %v", unchanged)
+		t.Fatalf("whitespace/case-only kv-store difference produced changes: %v", unchanged)
 	}
+	defaultEquivalent := &config.Config{
+		AuthDir: "/tmp/auth-a",
+		KVStore: config.KVStoreConfig{
+			Disabled:     false,
+			SyncMode:     "sync",
+			SyncInterval: "5s",
+		},
+	}
+	if unchangedDefault := BuildConfigChangeDetails(oldCfg, defaultEquivalent); len(unchangedDefault) != 0 {
+		t.Fatalf("default-equivalent kv-store config produced changes: %v", unchangedDefault)
+	}
+}
+
+func TestBuildConfigChangeDetails_SensitiveWordsReplace(t *testing.T) {
+	oldCfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			SensitiveWordsReplace: map[string]string{"Codex": "Assistant"},
+		},
+		ClaudeKey: []config.ClaudeKey{{
+			APIKey: "k1",
+			Cloak:  &config.CloakConfig{SensitiveWordsReplace: map[string]string{"a": "b"}},
+		}},
+	}
+	newCfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			SensitiveWordsReplace: map[string]string{"Codex": "Assistant", "GPT-5": "Model"},
+		},
+		Devin: config.DevinConfig{
+			SensitiveWordsReplace: map[string]string{"Claude Code": "Devin"},
+		},
+		ClaudeKey: []config.ClaudeKey{{
+			APIKey: "k1",
+			Cloak:  &config.CloakConfig{SensitiveWordsReplace: map[string]string{"a": "c"}},
+		}},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "antigravity.sensitive-words-replace: 1 -> 2")
+	expectContains(t, changes, "devin.sensitive-words-replace: 0 -> 1")
+	expectContains(t, changes, "claude[0].cloak.sensitive-words-replace: 1 -> 1")
+
+	emptyA := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "k1", Cloak: &config.CloakConfig{}}}}
+	emptyB := &config.Config{
+		Antigravity: config.AntigravityConfig{SensitiveWordsReplace: map[string]string{}},
+		Devin:       config.DevinConfig{SensitiveWordsReplace: map[string]string{}},
+		ClaudeKey:   []config.ClaudeKey{{APIKey: "k1", Cloak: &config.CloakConfig{SensitiveWordsReplace: map[string]string{}}}},
+	}
+	if noDiff := BuildConfigChangeDetails(emptyA, emptyB); len(noDiff) != 0 {
+		t.Fatalf("expected no diff between nil and empty SensitiveWordsReplace maps, got %v", noDiff)
+	}
+
+	emptyValOld := &config.Config{
+		Antigravity: config.AntigravityConfig{SensitiveWordsReplace: map[string]string{"Codex": ""}},
+		Devin:       config.DevinConfig{SensitiveWordsReplace: map[string]string{"Codex": ""}},
+		ClaudeKey:   []config.ClaudeKey{{APIKey: "k1", Cloak: &config.CloakConfig{SensitiveWordsReplace: map[string]string{"Codex": ""}}}},
+	}
+	emptyValNew := &config.Config{
+		Antigravity: config.AntigravityConfig{SensitiveWordsReplace: map[string]string{"GPT-5": ""}},
+		Devin:       config.DevinConfig{SensitiveWordsReplace: map[string]string{"GPT-5": ""}},
+		ClaudeKey:   []config.ClaudeKey{{APIKey: "k1", Cloak: &config.CloakConfig{SensitiveWordsReplace: map[string]string{"GPT-5": ""}}}},
+	}
+	emptyValChanges := BuildConfigChangeDetails(emptyValOld, emptyValNew)
+	expectContains(t, emptyValChanges, "antigravity.sensitive-words-replace: 1 -> 1")
+	expectContains(t, emptyValChanges, "devin.sensitive-words-replace: 1 -> 1")
+	expectContains(t, emptyValChanges, "claude[0].cloak.sensitive-words-replace: 1 -> 1")
+
+	nilCloakOld := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "k1"}}}
+	addedCloakNew := &config.Config{ClaudeKey: []config.ClaudeKey{{
+		APIKey: "k1",
+		Cloak:  &config.CloakConfig{SensitiveWords: []string{"API"}, SensitiveWordsReplace: map[string]string{"a": "b"}},
+	}}}
+	expectContains(t, BuildConfigChangeDetails(nilCloakOld, addedCloakNew), "claude[0].cloak: added")
+	expectContains(t, BuildConfigChangeDetails(addedCloakNew, nilCloakOld), "claude[0].cloak: removed")
+
+	sameLenWordsNew := &config.Config{ClaudeKey: []config.ClaudeKey{{
+		APIKey: "k1",
+		Cloak:  &config.CloakConfig{SensitiveWords: []string{"proxy"}, SensitiveWordsReplace: map[string]string{"a": "b"}},
+	}}}
+	expectContains(t, BuildConfigChangeDetails(addedCloakNew, sameLenWordsNew), "claude[0].cloak.sensitive-words: 1 -> 1")
+}
+
+func TestBuildConfigChangeDetails_SensitivePatternsReplace(t *testing.T) {
+	oldCfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "a", Replacement: ""}},
+		},
+		ClaudeKey: []config.ClaudeKey{{
+			APIKey: "k1",
+			Cloak:  &config.CloakConfig{SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "c", Replacement: ""}}},
+		}},
+	}
+	newCfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "a", Replacement: ""}, {Pattern: "b", Replacement: "x"}},
+		},
+		Devin: config.DevinConfig{
+			SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "d", Replacement: ""}},
+		},
+		ClaudeKey: []config.ClaudeKey{{
+			APIKey: "k1",
+			Cloak:  &config.CloakConfig{SensitivePatternsReplace: []config.SensitivePatternRule{{Pattern: "c", Replacement: "y"}}},
+		}},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "antigravity.sensitive-patterns-replace: 1 -> 2")
+	expectContains(t, changes, "devin.sensitive-patterns-replace: 0 -> 1")
+	expectContains(t, changes, "claude[0].cloak.sensitive-patterns-replace: 1 -> 1")
+
+	emptyA := &config.Config{ClaudeKey: []config.ClaudeKey{{APIKey: "k1", Cloak: &config.CloakConfig{}}}}
+	emptyB := &config.Config{
+		Antigravity: config.AntigravityConfig{SensitivePatternsReplace: []config.SensitivePatternRule{}},
+		Devin:       config.DevinConfig{SensitivePatternsReplace: []config.SensitivePatternRule{}},
+		ClaudeKey:   []config.ClaudeKey{{APIKey: "k1", Cloak: &config.CloakConfig{SensitivePatternsReplace: []config.SensitivePatternRule{}}}},
+	}
+	if noDiff := BuildConfigChangeDetails(emptyA, emptyB); len(noDiff) != 0 {
+		t.Fatalf("expected no diff between nil and empty SensitivePatternsReplace slices, got %v", noDiff)
+	}
+}
+
+func TestBuildConfigChangeDetails_DevinModelLevelCooling(t *testing.T) {
+	oldCfg := &config.Config{}
+	newCfg := &config.Config{
+		Devin: config.DevinConfig{ModelLevelCooling: true},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "devin.model-level-cooling: false -> true")
+}
+
+func TestBuildConfigChangeDetails_VertexRequestScopedErrors(t *testing.T) {
+	ruleA := config.RequestScopedErrorRule{Status: 400, Match: []string{"err_a"}, Action: "stop"}
+	ruleB := config.RequestScopedErrorRule{Status: 500, Match: []string{"err_b"}, Action: "continue"}
+
+	oldCfg := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{ruleA}},
+		},
+	}
+	newCfg := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{ruleA, ruleB}},
+		},
+	}
+
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "vertex[0].request-scoped-errors: updated (1 -> 2 entries)")
+
+	commaOld := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{{Status: 400, Match: []string{"a,b"}, Action: "stop"}}},
+		},
+	}
+	commaNew := &config.Config{
+		VertexCompatAPIKey: []config.VertexCompatKey{
+			{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{{Status: 400, Match: []string{"a", "b"}, Action: "stop"}}},
+		},
+	}
+	expectContains(t, BuildConfigChangeDetails(commaOld, commaNew), "vertex[0].request-scoped-errors: updated (1 -> 1 entries)")
+
+	emptyNil := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{APIKey: "v1"}}}
+	emptySlice := &config.Config{VertexCompatAPIKey: []config.VertexCompatKey{{APIKey: "v1", RequestScopedErrors: []config.RequestScopedErrorRule{}}}}
+	if noDiff := BuildConfigChangeDetails(emptyNil, emptySlice); len(noDiff) != 0 {
+		t.Fatalf("expected no diff between nil and empty RequestScopedErrors slices, got %v", noDiff)
+	}
+}
+
+func TestBuildConfigChangeDetails_MetaConnectionPool(t *testing.T) {
+	disabled := false
+	enabled := true
+	maxOld := 2
+	maxNew := 4
+	oldCfg := &config.Config{
+		Meta: config.MetaConfig{
+			ConnectionPool: config.MetaConnectionPoolConfig{
+				Enabled:             &disabled,
+				IdleConnTimeout:     "90s",
+				MaxIdleConnsPerHost: &maxOld,
+			},
+		},
+	}
+	newCfg := &config.Config{
+		Meta: config.MetaConfig{
+			ConnectionPool: config.MetaConnectionPoolConfig{
+				Enabled:             &enabled,
+				IdleConnTimeout:     "120s",
+				MaxIdleConnsPerHost: &maxNew,
+			},
+		},
+	}
+	changes := BuildConfigChangeDetails(oldCfg, newCfg)
+	expectContains(t, changes, "meta.connection-pool.enabled: false -> true")
+	expectContains(t, changes, `meta.connection-pool.idle-conn-timeout: "90s" -> "120s"`)
+	expectContains(t, changes, "meta.connection-pool.max-idle-conns-per-host: 2 -> 4")
 }

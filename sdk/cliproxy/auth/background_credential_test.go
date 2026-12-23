@@ -59,7 +59,7 @@ func TestBackgroundCredentialSharesAutomaticRefreshRotation(t *testing.T) {
 	<-executor.entered
 	second := make(chan error, 1)
 	go func() {
-		_, err := manager.refreshAuthForRequestAtEpoch(t.Context(), auth.ID, "", auth.RegistrationEpoch, refreshIfDue)
+		_, err := manager.refreshAuthWithMode(t.Context(), auth.ID, "", auth.RegistrationEpoch, 0, refreshIfDue)
 		second <- err
 	}()
 	close(executor.release)

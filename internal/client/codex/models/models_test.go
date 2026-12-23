@@ -2,10 +2,11 @@ package models
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
@@ -108,14 +109,17 @@ func TestCodexClientModelsResponse_InputModalitiesFromRegistry(t *testing.T) {
 		t.Fatal("expected codex entry for mixed-modalities model")
 	}
 	mixedModalities, ok := mixedEntry["input_modalities"].([]any)
-	if !ok || len(mixedModalities) != 2 {
-		t.Fatalf("mixed input_modalities = %#v, want [text image]", mixedEntry["input_modalities"])
+	if !ok || len(mixedModalities) != 3 {
+		t.Fatalf("mixed input_modalities = %#v, want [text image audio]", mixedEntry["input_modalities"])
 	}
 	if got, _ := mixedModalities[0].(string); got != "text" {
 		t.Fatalf("mixed input_modalities[0] = %q, want text", got)
 	}
 	if got, _ := mixedModalities[1].(string); got != "image" {
 		t.Fatalf("mixed input_modalities[1] = %q, want image", got)
+	}
+	if got, _ := mixedModalities[2].(string); got != "audio" {
+		t.Fatalf("mixed input_modalities[2] = %q, want audio", got)
 	}
 	if got, ok := mixedEntry["supports_image_detail_original"].(bool); !ok || got {
 		t.Fatalf("mixed supports_image_detail_original = %#v, want false for non-Codex model", mixedEntry["supports_image_detail_original"])
@@ -143,17 +147,26 @@ func TestCodexClientHidesSpeechModels(t *testing.T) {
 	}
 }
 
-func TestCodexClientModelsResponse_AppliesDisplayNameToTemplateModel(t *testing.T) {
-	resp := BuildResponse([]map[string]any{{
-		"id":           "gpt-5.5",
-		"display_name": "Configured Codex Name",
-	}}, nil, false)
-	models, ok := resp["models"].([]map[string]any)
-	if !ok || len(models) != 1 {
-		t.Fatalf("models = %#v, want one model", resp["models"])
-	}
-	if got := stringModelValue(models[0], "display_name"); got != "Configured Codex Name" {
-		t.Fatalf("display_name = %q, want Configured Codex Name", got)
+func TestCodexClientModelsResponse_DisplayName(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, displayName, want string
+	}{
+		{"template", "gpt-5.5", "Configured Codex Name", "Configured Codex Name"},
+		{"copilot fable", "claude-fable-5.2", "Claude Fable 5.2 (Copilot)", "Claude Fable 5.2 (Copilot)"},
+		{"copilot mai", "mai-code-2", "MAI Code 2 (Copilot)", "MAI Code 2 (Copilot)"},
+		{"catalog fallback", "mai-code-2", "", "MAI Code 2"},
+		{"id fallback", "unknown-display-name-test", "", "unknown-display-name-test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := BuildResponseForClient([]map[string]any{{"id": tc.id, "display_name": tc.displayName}}, nil, false, "pi")
+			models, ok := resp["models"].([]map[string]any)
+			if !ok || len(models) != 1 {
+				t.Fatalf("models = %#v, want one model", resp["models"])
+			}
+			if got := stringModelValue(models[0], "display_name"); got != tc.want {
+				t.Errorf("display_name = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -303,6 +316,53 @@ func TestCodexClientModelsResponse_ClaudeSearchToolNeedsCapability(t *testing.T)
 	})
 }
 
+func TestCodexClientModes(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, version string
+		thinking          *registry.ThinkingSupport
+		want              []string
+	}{
+		{"Astra", "gpt-6.3-astra", "0.177.1", nil, []string{"ultra", "persistent"}},
+		{"before persistent budgets", "gpt-6.3-astra", "0.176.0", nil, []string{"ultra"}},
+		{"legacy", "gpt-6.3-astra", "0.143.9", nil, nil},
+		{"ultra only", "gpt-6.2-astra", "0.177.1", nil, []string{"ultra"}},
+		{"fallback template", "no-declared-modes", "0.177.1", nil, nil},
+		{"explicit levels", "gpt-6.3-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"medium"}}, nil},
+		{"explicit modes", "gpt-6.3-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"medium"}, Modes: []string{"persistent", "unknown", "persistent"}}, []string{"persistent"}},
+		{"compact fallback", "custom-mode-test", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"ultra", "persistent"}}, []string{"ultra"}},
+		{"missing persistent metadata", "gpt-6.2-astra", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"persistent"}}, nil},
+		{"instructions without budget", "gpt-6.1-sol", "0.177.1", &registry.ThinkingSupport{Levels: []string{"high"}, Modes: []string{"persistent"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := map[string]any{"id": tc.id}
+			if tc.thinking != nil {
+				model["thinking"] = tc.thinking
+			}
+			resp := BuildResponseForClient([]map[string]any{model}, nil, false, tc.version)
+			entry := resp["models"].([]map[string]any)[0]
+			var modes []string
+			for _, value := range entry["supported_reasoning_levels"].([]any) {
+				effort := value.(map[string]any)["effort"].(string)
+				switch effort {
+				case "ultra", "persistent":
+					modes = append(modes, effort)
+				case "unknown", "disabled":
+					t.Fatalf("unexpected picker effort %q", effort)
+				}
+			}
+			if !slices.Equal(modes, tc.want) || slices.Contains(modes, stringModelValue(entry, "default_reasoning_level")) {
+				t.Fatalf("modes = %v, want %v, default = %v", modes, tc.want, entry["default_reasoning_level"])
+			}
+			if slices.Contains(modes, "persistent") {
+				messages := entry["model_messages"].(map[string]any)
+				if stringModelValue(messages, "persistent_instructions") == "" || messages["persistent_turn_budget"] == nil {
+					t.Fatal("missing persistent template metadata")
+				}
+			}
+		})
+	}
+}
+
 func TestCodexClientModelsResponse_PreservesUltraReasoningEffort(t *testing.T) {
 	resp := BuildResponse([]map[string]any{{"id": "gpt-5.6-sol"}}, nil, false)
 	models, ok := resp["models"].([]map[string]any)
@@ -426,7 +486,7 @@ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
 		t.Fatalf("first default display_name = %q, want First", got)
 	}
 
-	second := []byte(`{"models":[{"slug":"gpt-5.5","display_name":"Second"}]}`)
+	second := []byte(`{"models":[{"slug":"gpt-5.5","display_name":"Second","supports_decisions":true,"supports_openai_grammar_tools":true}]}`)
 	templates, defaultTemplate, err = loadCodexClientModelTemplatesSnapshot(second, 101)
 	if err != nil {
 		t.Fatalf("load second snapshot: %v", err)
@@ -436,6 +496,14 @@ func TestLoadCodexClientModelTemplatesRefreshesOnRevision(t *testing.T) {
 	}
 	if got := stringModelValue(defaultTemplate, "display_name"); got != "Second" {
 		t.Fatalf("second default display_name = %q, want Second", got)
+	}
+	for _, template := range []map[string]any{templates["gpt-5.5"], defaultTemplate} {
+		if _, exists := template["supports_decisions"]; exists {
+			t.Fatal("template supplied route-dependent supports_decisions")
+		}
+		if _, exists := template["supports_openai_grammar_tools"]; exists {
+			t.Fatal("template supplied route-dependent supports_openai_grammar_tools")
+		}
 	}
 
 	templates, _, err = loadCodexClientModelTemplatesSnapshot(first, 101)
@@ -1295,12 +1363,18 @@ func TestCodexClientModelsResponse_AudioOnlyModalitiesDoesNotRestoreTemplate(t *
 	modelRegistry := registry.GetGlobalRegistry()
 	clientA := "audio-only-client"
 	aliasName := "audio-only-astra-alias"
+	videoAliasName := "video-only-astra-alias"
 
 	modelRegistry.RegisterClient(clientA, "openai-compatibility", []*registry.ModelInfo{
 		{
 			ID:                       aliasName,
 			MetadataModelID:          "gpt-6-astra",
 			SupportedInputModalities: []string{"audio"},
+		},
+		{
+			ID:                       videoAliasName,
+			MetadataModelID:          "gpt-6-astra",
+			SupportedInputModalities: []string{"video"},
 		},
 	})
 	t.Cleanup(func() {
@@ -1309,21 +1383,36 @@ func TestCodexClientModelsResponse_AudioOnlyModalitiesDoesNotRestoreTemplate(t *
 
 	availableModels := []map[string]any{
 		{"id": aliasName},
+		{"id": videoAliasName},
 	}
 
 	resp := BuildResponseForClient(availableModels, modelRegistry.GetModelProviders, false, "0.153.4")
 	models, ok := resp["models"].([]map[string]any)
-	if !ok || len(models) != 1 {
-		t.Fatalf("models = %#v, want one model", resp["models"])
+	if !ok || len(models) != 2 {
+		t.Fatalf("models = %#v, want two models", resp["models"])
 	}
 
-	entry := models[0]
-	mods, okMods := entry["input_modalities"].([]any)
-	if !okMods || len(mods) != 0 {
-		t.Fatalf("audio-only input_modalities = %#v, want empty array []", entry["input_modalities"])
+	bySlug := make(map[string]map[string]any, len(models))
+	for _, entry := range models {
+		bySlug[stringModelValue(entry, "slug")] = entry
 	}
-	if got, _ := entry["supports_image_detail_original"].(bool); got {
+
+	audioEntry := bySlug[aliasName]
+	mods, okMods := audioEntry["input_modalities"].([]any)
+	if !okMods || len(mods) != 1 || mods[0] != "audio" {
+		t.Fatalf("audio-only input_modalities = %#v, want [audio]", audioEntry["input_modalities"])
+	}
+	if got, _ := audioEntry["supports_image_detail_original"].(bool); got {
 		t.Errorf("supports_image_detail_original must be absent/false for audio-only model")
+	}
+
+	videoEntry := bySlug[videoAliasName]
+	mods, okMods = videoEntry["input_modalities"].([]any)
+	if !okMods || len(mods) != 0 {
+		t.Fatalf("video-only input_modalities = %#v, want empty array []", videoEntry["input_modalities"])
+	}
+	if got, _ := videoEntry["supports_image_detail_original"].(bool); got {
+		t.Errorf("supports_image_detail_original must be absent/false for video-only model")
 	}
 }
 
@@ -1985,4 +2074,610 @@ func TestCodexClientModelsResponse_DoesNotAdvertiseImageDetailOriginalForClaudeO
 			t.Errorf("%s supports_image_detail_original = %#v, want false", slug, entry["supports_image_detail_original"])
 		}
 	}
+}
+
+func TestCodexClientModelsResponse_FallbackFiltersAudioFromDefaultTemplate(t *testing.T) {
+	_, revision := registry.GetCodexClientModelsSnapshot()
+	codexClientModelTemplatesMu.Lock()
+	previousLoaded := codexClientModelTemplatesLoaded
+	previousRevision := codexClientModelTemplatesRevision
+	previousTemplates := codexClientModelTemplates
+	previousDefault := codexClientDefaultTemplate
+	previousErr := codexClientModelTemplatesErr
+	codexClientModelTemplatesLoaded = false
+	codexClientModelTemplatesMu.Unlock()
+	t.Cleanup(func() {
+		codexClientModelTemplatesMu.Lock()
+		codexClientModelTemplatesLoaded = previousLoaded
+		codexClientModelTemplatesRevision = previousRevision
+		codexClientModelTemplates = previousTemplates
+		codexClientDefaultTemplate = previousDefault
+		codexClientModelTemplatesErr = previousErr
+		codexClientModelTemplatesMu.Unlock()
+	})
+
+	snapshot := []byte(`{"models":[{
+		"slug":"gpt-5.5",
+		"display_name":"GPT-6.2-Sol",
+		"description":"Fast model.",
+		"base_instructions":"Full instructions",
+		"minimal_client_version":"0.166.0",
+		"visibility":"list",
+		"context_window":500000,
+		"max_context_window":872000,
+		"priority":2,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["text","image","audio"],
+		"supports_image_detail_original":true,
+		"service_tiers":[{"id":"priority"}]
+	}]}`)
+	if _, _, errLoad := loadCodexClientModelTemplatesSnapshot(snapshot, revision); errLoad != nil {
+		t.Fatalf("loadCodexClientModelTemplatesSnapshot: %v", errLoad)
+	}
+
+	// Verify with an older client version (< 0.166.0) that non-template fallback models
+	// decouple minimal_client_version from the donor template and filter donor audio modality.
+	resp := BuildResponseForClient([]map[string]any{
+		{"id": "custom-audio-filter-model"},
+	}, nil, false, "0.153.4")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 1 {
+		t.Fatalf("models = %#v, want 1 entry", resp["models"])
+	}
+
+	mods, okMods := models[0]["input_modalities"].([]any)
+	if !okMods || len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
+		t.Fatalf("fallback input_modalities = %#v, want [text image]", models[0]["input_modalities"])
+	}
+	if got := stringModelValue(models[0], "minimal_client_version"); got != "0.124.0" {
+		t.Fatalf("fallback minimal_client_version = %q, want 0.124.0", got)
+	}
+	if cmp, okCmp := compareDottedVersions(stringModelValue(models[0], "minimal_client_version"), "0.153.4"); !okCmp || cmp > 0 {
+		t.Fatalf("fallback minimal_client_version = %q must remain compatible with older client 0.153.4", models[0]["minimal_client_version"])
+	}
+}
+
+func TestCodexClientModelsResponse_FallbackSetsSupportedInAPIAndVisibility(t *testing.T) {
+	_, revision := registry.GetCodexClientModelsSnapshot()
+	codexClientModelTemplatesMu.Lock()
+	previousLoaded := codexClientModelTemplatesLoaded
+	previousRevision := codexClientModelTemplatesRevision
+	previousTemplates := codexClientModelTemplates
+	previousDefault := codexClientDefaultTemplate
+	previousErr := codexClientModelTemplatesErr
+	codexClientModelTemplatesLoaded = false
+	codexClientModelTemplatesMu.Unlock()
+	t.Cleanup(func() {
+		codexClientModelTemplatesMu.Lock()
+		codexClientModelTemplatesLoaded = previousLoaded
+		codexClientModelTemplatesRevision = previousRevision
+		codexClientModelTemplates = previousTemplates
+		codexClientDefaultTemplate = previousDefault
+		codexClientModelTemplatesErr = previousErr
+		codexClientModelTemplatesMu.Unlock()
+	})
+
+	snapshot := []byte(`{"models":[{
+		"slug":"gpt-5.5",
+		"display_name":"GPT-6 Chat Thinking",
+		"description":"Hidden non-API template.",
+		"base_instructions":"Full instructions",
+		"minimal_client_version":"0.144.0",
+		"visibility":"hide",
+		"supported_in_api":false,
+		"context_window":272000,
+		"max_context_window":272000,
+		"priority":1,
+		"default_reasoning_level":"medium",
+		"supported_reasoning_levels":[{"effort":"medium","description":"Medium"}],
+		"input_modalities":["text","image"],
+		"supports_image_detail_original":true,
+		"service_tiers":[]
+	}]}`)
+	if _, _, errLoad := loadCodexClientModelTemplatesSnapshot(snapshot, revision); errLoad != nil {
+		t.Fatalf("loadCodexClientModelTemplatesSnapshot: %v", errLoad)
+	}
+
+	resp := BuildResponseForClient([]map[string]any{
+		{"id": "deepseek-v4.1-flash"},
+		{"id": "gpt-image-2"},
+	}, nil, false, "0.171.0")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 2 {
+		t.Fatalf("models = %#v, want 2 entries", resp["models"])
+	}
+
+	bySlug := make(map[string]map[string]any, len(models))
+	for _, entry := range models {
+		bySlug[stringModelValue(entry, "slug")] = entry
+	}
+
+	thirdParty, okThirdParty := bySlug["deepseek-v4.1-flash"]
+	if !okThirdParty {
+		t.Fatalf("missing deepseek-v4.1-flash entry: %#v", bySlug)
+	}
+	if supported, okSupported := thirdParty["supported_in_api"].(bool); !okSupported || !supported {
+		t.Errorf("deepseek-v4.1-flash supported_in_api = %#v, want true", thirdParty["supported_in_api"])
+	}
+	if vis := stringModelValue(thirdParty, "visibility"); vis != "list" {
+		t.Errorf("deepseek-v4.1-flash visibility = %q, want list", vis)
+	}
+
+	imageModel, okImage := bySlug["gpt-image-2"]
+	if !okImage {
+		t.Fatalf("missing gpt-image-2 entry: %#v", bySlug)
+	}
+	if vis := stringModelValue(imageModel, "visibility"); vis != "hide" {
+		t.Errorf("gpt-image-2 visibility = %q, want hide", vis)
+	}
+}
+
+func TestCodexClientModelsResponse_NamedTemplateFiltersUnsupportedModalities(t *testing.T) {
+	_, revision := registry.GetCodexClientModelsSnapshot()
+	codexClientModelTemplatesMu.Lock()
+	previousLoaded := codexClientModelTemplatesLoaded
+	previousRevision := codexClientModelTemplatesRevision
+	previousTemplates := codexClientModelTemplates
+	previousDefault := codexClientDefaultTemplate
+	previousErr := codexClientModelTemplatesErr
+	codexClientModelTemplatesLoaded = false
+	codexClientModelTemplatesMu.Unlock()
+	t.Cleanup(func() {
+		codexClientModelTemplatesMu.Lock()
+		codexClientModelTemplatesLoaded = previousLoaded
+		codexClientModelTemplatesRevision = previousRevision
+		codexClientModelTemplates = previousTemplates
+		codexClientDefaultTemplate = previousDefault
+		codexClientModelTemplatesErr = previousErr
+		codexClientModelTemplatesMu.Unlock()
+	})
+
+	snapshot := []byte(`{"models":[{
+		"slug":"gpt-5.5",
+		"display_name":"GPT-5.5",
+		"description":"Default template.",
+		"minimal_client_version":"0.124.0",
+		"visibility":"list",
+		"context_window":272000,
+		"priority":1,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["text","image"],
+		"supports_image_detail_original":true
+	},{
+		"slug":"audio-vision-model",
+		"display_name":"Audio Vision",
+		"description":"Named template that lists audio.",
+		"minimal_client_version":"0.124.0",
+		"visibility":"list",
+		"context_window":272000,
+		"priority":2,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["text","image","audio"],
+		"supports_image_detail_original":true
+	},{
+		"slug":"audio-text-model",
+		"display_name":"Audio Text",
+		"description":"Named template that lists audio without image.",
+		"minimal_client_version":"0.124.0",
+		"visibility":"list",
+		"context_window":272000,
+		"priority":3,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["text","audio"],
+		"supports_image_detail_original":true
+	},{
+		"slug":"audio-only-model",
+		"display_name":"Audio Only",
+		"description":"Named template that lists only unsupported modalities.",
+		"minimal_client_version":"0.124.0",
+		"visibility":"list",
+		"context_window":272000,
+		"priority":4,
+		"default_reasoning_level":"low",
+		"supported_reasoning_levels":[{"effort":"low","description":"Fast"}],
+		"input_modalities":["audio"],
+		"supports_image_detail_original":true
+	}]}`)
+	if _, _, errLoad := loadCodexClientModelTemplatesSnapshot(snapshot, revision); errLoad != nil {
+		t.Fatalf("loadCodexClientModelTemplatesSnapshot: %v", errLoad)
+	}
+
+	resp := BuildResponseForClient([]map[string]any{
+		{"id": "audio-vision-model"},
+		{"id": "audio-text-model"},
+		{"id": "audio-only-model"},
+	}, func(string) []string { return []string{"codex"} }, false, "0.167.1")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 3 {
+		t.Fatalf("models = %#v, want 3 entries", resp["models"])
+	}
+	bySlug := make(map[string]map[string]any, len(models))
+	for _, entry := range models {
+		bySlug[stringModelValue(entry, "slug")] = entry
+	}
+
+	vision := bySlug["audio-vision-model"]
+	mods, okMods := vision["input_modalities"].([]any)
+	if !okMods || len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
+		t.Fatalf("audio-vision-model input_modalities = %#v, want [text image]", vision["input_modalities"])
+	}
+	if vision["supports_image_detail_original"] != true {
+		t.Fatalf("audio-vision-model supports_image_detail_original = %#v, want true", vision["supports_image_detail_original"])
+	}
+
+	textOnly := bySlug["audio-text-model"]
+	mods, okMods = textOnly["input_modalities"].([]any)
+	if !okMods || len(mods) != 1 || mods[0] != "text" {
+		t.Fatalf("audio-text-model input_modalities = %#v, want [text]", textOnly["input_modalities"])
+	}
+	if _, present := textOnly["supports_image_detail_original"]; present {
+		t.Fatalf("audio-text-model supports_image_detail_original = %#v, want absent", textOnly["supports_image_detail_original"])
+	}
+
+	audioOnly := bySlug["audio-only-model"]
+	mods, okMods = audioOnly["input_modalities"].([]any)
+	if !okMods || len(mods) != 0 {
+		t.Fatalf("audio-only-model input_modalities = %#v, want []", audioOnly["input_modalities"])
+	}
+	if _, present := audioOnly["supports_image_detail_original"]; present {
+		t.Fatalf("audio-only-model supports_image_detail_original = %#v, want absent", audioOnly["supports_image_detail_original"])
+	}
+}
+
+func TestCodexClientModelsResponse_EmbeddedGPT62SolAndGPT55OmitAudio(t *testing.T) {
+	resp := BuildResponseForClient([]map[string]any{
+		{"id": "gpt-6.2-sol"},
+		{"id": "gpt-5.5"},
+	}, func(string) []string { return []string{"codex"} }, false, "0.167.1")
+	models, ok := resp["models"].([]map[string]any)
+	if !ok || len(models) != 2 {
+		t.Fatalf("models = %#v, want 2 entries", resp["models"])
+	}
+	bySlug := make(map[string]map[string]any, len(models))
+	for _, entry := range models {
+		bySlug[stringModelValue(entry, "slug")] = entry
+	}
+	for _, slug := range []string{"gpt-6.2-sol", "gpt-5.5"} {
+		entry, exists := bySlug[slug]
+		if !exists {
+			t.Fatalf("missing %s entry", slug)
+		}
+		mods, okMods := entry["input_modalities"].([]any)
+		if !okMods || len(mods) != 2 || mods[0] != "text" || mods[1] != "image" {
+			t.Fatalf("%s input_modalities = %#v, want [text image]", slug, entry["input_modalities"])
+		}
+		if entry["supports_image_detail_original"] != true {
+			t.Fatalf("%s supports_image_detail_original = %#v, want true", slug, entry["supports_image_detail_original"])
+		}
+	}
+}
+
+func TestCodexClientModelsResponse_InputModalitiesControlledByModelsJSON(t *testing.T) {
+	assertModalities := func(t *testing.T, entry map[string]any, want ...string) {
+		t.Helper()
+		mods, okMods := entry["input_modalities"].([]any)
+		if !okMods || len(mods) != len(want) {
+			t.Fatalf("slug %q input_modalities = %#v, want %v", stringModelValue(entry, "slug"), entry["input_modalities"], want)
+		}
+		for i, wantMod := range want {
+			if got, _ := mods[i].(string); got != wantMod {
+				t.Fatalf("slug %q input_modalities[%d] = %q, want %q", stringModelValue(entry, "slug"), i, got, wantMod)
+			}
+		}
+	}
+
+	t.Run("embedded models.json enables audio for gpt-6.3-astra and gemini while keeping gpt-6.2-sol text+image", func(t *testing.T) {
+		for _, providersFn := range []ProvidersForModelFunc{
+			nil,
+			func(id string) []string {
+				if id == "gemini-2.5-pro" {
+					return []string{"gemini"}
+				}
+				return []string{"codex"}
+			},
+		} {
+			resp := BuildResponseForClient([]map[string]any{
+				{"id": "gpt-6.3-astra"},
+				{"id": "gpt-6.2-sol"},
+				{"id": "gemini-2.5-pro"},
+			}, providersFn, false, "0.177.4")
+			models, ok := resp["models"].([]map[string]any)
+			if !ok || len(models) != 3 {
+				t.Fatalf("models = %#v, want 3 entries", resp["models"])
+			}
+			bySlug := make(map[string]map[string]any, len(models))
+			for _, entry := range models {
+				bySlug[stringModelValue(entry, "slug")] = entry
+			}
+
+			astra := bySlug["gpt-6.3-astra"]
+			assertModalities(t, astra, "text", "image", "audio")
+			if astra["supports_image_detail_original"] != true {
+				t.Fatalf("gpt-6.3-astra supports_image_detail_original = %#v, want true", astra["supports_image_detail_original"])
+			}
+
+			sol := bySlug["gpt-6.2-sol"]
+			assertModalities(t, sol, "text", "image")
+			if sol["supports_image_detail_original"] != true {
+				t.Fatalf("gpt-6.2-sol supports_image_detail_original = %#v, want true", sol["supports_image_detail_original"])
+			}
+
+			gemini := bySlug["gemini-2.5-pro"]
+			assertModalities(t, gemini, "text", "image", "audio")
+			if got, okBool := gemini["supports_image_detail_original"].(bool); !okBool || got {
+				t.Fatalf("gemini-2.5-pro supports_image_detail_original = %#v, want false", gemini["supports_image_detail_original"])
+			}
+		}
+	})
+
+	t.Run("registered codex model modalities override template both ways", func(t *testing.T) {
+		modelRegistry := registry.GetGlobalRegistry()
+		clientID := "codex-modalities-override-test"
+		modelRegistry.RegisterClient(clientID, "codex", []*registry.ModelInfo{
+			{
+				ID:                       "gpt-6.3-astra",
+				SupportedInputModalities: []string{"text", "image"},
+			},
+			{
+				ID:                       "gpt-6.2-sol",
+				SupportedInputModalities: []string{"text", "image", "audio"},
+			},
+		})
+		t.Cleanup(func() {
+			modelRegistry.UnregisterClient(clientID)
+		})
+
+		resp := BuildResponseForClient([]map[string]any{
+			{"id": "gpt-6.3-astra"},
+			{"id": "gpt-6.2-sol"},
+		}, modelRegistry.GetModelProviders, false, "0.177.4")
+		models := resp["models"].([]map[string]any)
+		bySlug := make(map[string]map[string]any, len(models))
+		for _, entry := range models {
+			bySlug[stringModelValue(entry, "slug")] = entry
+		}
+
+		assertModalities(t, bySlug["gpt-6.3-astra"], "text", "image")
+		assertModalities(t, bySlug["gpt-6.2-sol"], "text", "image", "audio")
+	})
+
+	t.Run("mixed codex and non-codex routes intersect modalities and avoid audio leak", func(t *testing.T) {
+		modelRegistry := registry.GetGlobalRegistry()
+		codexClient := "codex-audio-mixed-codex"
+		copilotClient := "codex-audio-mixed-copilot"
+		compatClient := "codex-audio-mixed-compat"
+		aliasNoMods := "gpt-6.3-astra"
+
+		modelRegistry.RegisterClient(codexClient, "codex", []*registry.ModelInfo{
+			{
+				ID:                       aliasNoMods,
+				SupportedInputModalities: []string{"text", "image", "audio"},
+			},
+		})
+		modelRegistry.RegisterClient(copilotClient, "copilot", []*registry.ModelInfo{
+			{
+				ID:                       aliasNoMods,
+				SupportedInputModalities: []string{"text", "image"},
+			},
+		})
+		t.Cleanup(func() {
+			modelRegistry.UnregisterClient(codexClient)
+			modelRegistry.UnregisterClient(copilotClient)
+		})
+
+		resp := BuildResponseForClient([]map[string]any{{"id": aliasNoMods}}, modelRegistry.GetModelProviders, false, "0.177.4")
+		entry := resp["models"].([]map[string]any)[0]
+		assertModalities(t, entry, "text", "image")
+		if got, okBool := entry["supports_image_detail_original"].(bool); !okBool || got {
+			t.Fatalf("mixed route supports_image_detail_original = %#v, want false", entry["supports_image_detail_original"])
+		}
+
+		modelRegistry.UnregisterClient(copilotClient)
+		modelRegistry.RegisterClient(compatClient, "openai-compatibility", []*registry.ModelInfo{
+			{ID: aliasNoMods},
+		})
+		t.Cleanup(func() {
+			modelRegistry.UnregisterClient(compatClient)
+		})
+
+		respCompat := BuildResponseForClient([]map[string]any{{"id": aliasNoMods}}, modelRegistry.GetModelProviders, false, "0.177.4")
+		entryCompat := respCompat["models"].([]map[string]any)[0]
+		assertModalities(t, entryCompat, "text", "image")
+	})
+
+	t.Run("model payload supportedInputModalities controls Home catalog entries", func(t *testing.T) {
+		resp := BuildResponseForClient([]map[string]any{
+			{"id": "gpt-6.3-astra", "supportedInputModalities": []string{"text", "image"}},
+			{"id": "gpt-6.2-sol", "supportedInputModalities": []string{"text", "image", "audio"}},
+		}, nil, false, "0.177.4")
+		models := resp["models"].([]map[string]any)
+		bySlug := make(map[string]map[string]any, len(models))
+		for _, entry := range models {
+			bySlug[stringModelValue(entry, "slug")] = entry
+		}
+
+		assertModalities(t, bySlug["gpt-6.3-astra"], "text", "image")
+		assertModalities(t, bySlug["gpt-6.2-sol"], "text", "image", "audio")
+	})
+
+	t.Run("undeclared codex template route constrains mixed compat audio", func(t *testing.T) {
+		modelRegistry := registry.GetGlobalRegistry()
+		codexClient := "codex-undeclared-gpt55"
+		compatClient := "compat-audio-gpt55"
+		modelRegistry.RegisterClient(codexClient, "codex", []*registry.ModelInfo{
+			{ID: "gpt-5.5"},
+		})
+		modelRegistry.RegisterClient(compatClient, "openai-compatibility", []*registry.ModelInfo{
+			{
+				ID:                       "gpt-5.5",
+				ExplicitInputModalities:  true,
+				SupportedInputModalities: []string{"text", "image", "audio"},
+			},
+		})
+		t.Cleanup(func() {
+			modelRegistry.UnregisterClient(codexClient)
+			modelRegistry.UnregisterClient(compatClient)
+		})
+
+		resp := BuildResponseForClient([]map[string]any{{"id": "gpt-5.5"}}, modelRegistry.GetModelProviders, false, "0.177.4")
+		entry := resp["models"].([]map[string]any)[0]
+		assertModalities(t, entry, "text", "image")
+	})
+
+	t.Run("mixed alias uses per-route metadata ID regardless of registration order", func(t *testing.T) {
+		for _, tt := range []struct {
+			name       string
+			codexFirst bool
+		}{
+			{name: "codex_first", codexFirst: true},
+			{name: "compat_first", codexFirst: false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				modelRegistry := registry.GetGlobalRegistry()
+				aliasID := "mixed-meta-order-alias-" + tt.name
+				codexClient := "codex-meta-order-" + tt.name
+				compatClient := "compat-meta-order-" + tt.name
+
+				regCodex := func() {
+					modelRegistry.RegisterClient(codexClient, "codex", []*registry.ModelInfo{
+						{ID: aliasID, MetadataModelID: "gpt-6.2-sol"},
+					})
+				}
+				regCompat := func() {
+					modelRegistry.RegisterClient(compatClient, "openai-compatibility", []*registry.ModelInfo{
+						{
+							ID:                       aliasID,
+							MetadataModelID:          "gpt-6.3-astra",
+							ExplicitInputModalities:  true,
+							SupportedInputModalities: []string{"text", "image", "audio"},
+						},
+					})
+				}
+
+				if tt.codexFirst {
+					regCodex()
+					regCompat()
+				} else {
+					regCompat()
+					regCodex()
+				}
+				t.Cleanup(func() {
+					modelRegistry.UnregisterClient(codexClient)
+					modelRegistry.UnregisterClient(compatClient)
+				})
+
+				resp := BuildResponseForClient([]map[string]any{{"id": aliasID}}, modelRegistry.GetModelProviders, false, "0.177.4")
+				entry := resp["models"].([]map[string]any)[0]
+				assertModalities(t, entry, "text", "image")
+			})
+		}
+	})
+
+	t.Run("dynamic non-template registration without modalities falls back to channel models.json", func(t *testing.T) {
+		modelRegistry := registry.GetGlobalRegistry()
+		clientID := "gemini-apikey-dynamic-no-mods"
+		modelRegistry.RegisterClient(clientID, "gemini", []*registry.ModelInfo{
+			{
+				ID:              "gemini-2.5-pro",
+				MetadataModelID: "gemini-2.5-pro",
+			},
+		})
+		t.Cleanup(func() {
+			modelRegistry.UnregisterClient(clientID)
+		})
+
+		resp := BuildResponseForClient([]map[string]any{{"id": "gemini-2.5-pro"}}, modelRegistry.GetModelProviders, false, "0.177.4")
+		entry := resp["models"].([]map[string]any)[0]
+		assertModalities(t, entry, "text", "image", "audio")
+	})
+
+	t.Run("codex route without MetadataModelID never borrows another route metadataID", func(t *testing.T) {
+		for _, tt := range []struct {
+			name       string
+			codexFirst bool
+		}{
+			{name: "codex_first", codexFirst: true},
+			{name: "compat_first", codexFirst: false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				modelRegistry := registry.GetGlobalRegistry()
+				codexClient := "codex-no-meta-" + tt.name
+				compatClient := "compat-astra-meta-" + tt.name
+
+				regCodex := func() {
+					modelRegistry.RegisterClient(codexClient, "codex", []*registry.ModelInfo{
+						{ID: "gpt-5.5"},
+					})
+				}
+				regCompat := func() {
+					modelRegistry.RegisterClient(compatClient, "openai-compatibility", []*registry.ModelInfo{
+						{
+							ID:                       "gpt-5.5",
+							MetadataModelID:          "gpt-6.3-astra",
+							ExplicitInputModalities:  true,
+							SupportedInputModalities: []string{"text", "image", "audio"},
+						},
+					})
+				}
+
+				if tt.codexFirst {
+					regCodex()
+					regCompat()
+				} else {
+					regCompat()
+					regCodex()
+				}
+				t.Cleanup(func() {
+					modelRegistry.UnregisterClient(codexClient)
+					modelRegistry.UnregisterClient(compatClient)
+				})
+
+				resp := BuildResponseForClient([]map[string]any{{"id": "gpt-5.5"}}, modelRegistry.GetModelProviders, false, "0.177.4")
+				entry := resp["models"].([]map[string]any)[0]
+				assertModalities(t, entry, "text", "image")
+			})
+		}
+	})
+
+	t.Run("static provider lookup stays channel-scoped without dynamic registration", func(t *testing.T) {
+		resp := BuildResponseForClient(
+			[]map[string]any{{"id": "gpt-6.3-astra"}},
+			func(string) []string { return []string{"codex", "copilot"} },
+			false,
+			"0.177.4",
+		)
+		entry := resp["models"].([]map[string]any)[0]
+		assertModalities(t, entry, "text", "image")
+	})
+
+	t.Run("non-template empty fallback baseline still constrains undeclared providers", func(t *testing.T) {
+		modelRegistry := registry.GetGlobalRegistry()
+		audioClient := "non-template-empty-base-audio"
+		undeclaredClient := "non-template-empty-base-undeclared"
+		modelID := "custom-non-template-empty-base"
+
+		modelRegistry.RegisterClient(audioClient, "openai-compatibility", []*registry.ModelInfo{
+			{
+				ID:                       modelID,
+				ExplicitInputModalities:  true,
+				SupportedInputModalities: []string{"text", "image", "audio"},
+			},
+		})
+		modelRegistry.RegisterClient(undeclaredClient, "custom-undeclared-provider", []*registry.ModelInfo{
+			{ID: modelID},
+		})
+		t.Cleanup(func() {
+			modelRegistry.UnregisterClient(audioClient)
+			modelRegistry.UnregisterClient(undeclaredClient)
+		})
+
+		resolved, okResolved := resolveNonTemplateInputModalities(modelID, nil, modelRegistry.GetModelProviders, nil)
+		if !okResolved || len(resolved) != 0 {
+			t.Fatalf("resolveNonTemplateInputModalities = (%#v, %v), want ([], true)", resolved, okResolved)
+		}
+	})
 }

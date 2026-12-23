@@ -2,7 +2,6 @@ package openai
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -10,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 )
 
 const (
@@ -18,7 +19,7 @@ const (
 )
 
 var (
-	responsesWebsocketMergedInputSink       any
+	responsesWebsocketMergedInputSink       string
 	responsesWebsocketNormalizedRequestSink []byte
 )
 
@@ -312,7 +313,7 @@ func TestMergeResponsesWebsocketInputBoundsLargeTranscriptAllocations(t *testing
 					}
 					responsesWebsocketMergedInputSink = merged
 				}
-				responsesWebsocketMergedInputSink = nil
+				responsesWebsocketMergedInputSink = ""
 			})
 
 			const (

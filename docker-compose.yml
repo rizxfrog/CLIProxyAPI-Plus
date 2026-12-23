@@ -17,7 +17,7 @@ services:
 #      - ${AUTH_DIR_PATH}:/CLIProxyAPI/data/auth_files
 #      - ${PLUGIN_DIR_PATH:-./plugins}:/CLIProxyAPI/plugins
     environment:
-      TZ: Asia/Shanghai
+      TZ: ${TZ:-Asia/Shanghai}
 #      MANAGEMENT_STATIC_PATH:
       MODELS_FILE: /CLIProxyAPI/data/models.json
       DEPLOY: ${DEPLOY:-}

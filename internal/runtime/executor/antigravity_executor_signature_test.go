@@ -236,8 +236,8 @@ func TestAntigravitySensitiveWordsObfuscatesSystemInstructionOnly(t *testing.T) 
 	payload := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"Use proxy safely"}]},"contents":[{"role":"user","parts":[{"text":"proxy remains unchanged"}]}]}}`)
 
 	got := executor.obfuscateSensitiveWords(payload)
-	if systemText := ojson.GetBytes(got, "request.systemInstruction.parts.0.text").String(); systemText != "Use p\u200Broxy safely" {
-		t.Fatalf("system instruction = %q, want zero-width obfuscation", systemText)
+	if systemText := ojson.GetBytes(got, "request.systemInstruction.parts.0.text").String(); systemText != "Use p\u034Froxy safely" {
+		t.Fatalf("system instruction = %q, want CGJ obfuscation", systemText)
 	}
 	if contentText := ojson.GetBytes(got, "request.contents.0.parts.0.text").String(); contentText != "proxy remains unchanged" {
 		t.Fatalf("content text = %q, want unchanged", contentText)
@@ -288,9 +288,208 @@ func TestAntigravityStreamObfuscatesSensitiveSystemInstruction(t *testing.T) {
 
 	body := <-captured
 	got := ojson.GetBytes(body, "request.systemInstruction.parts.0.text").String()
-	want := "You are H\u200Bermes Agent, an intelligent AI assistant created by N\u200Bous Research."
+	want := "You are H\u034Fermes Agent, an intelligent AI assistant created by N\u034Fous R\u034Fesearch."
 	if got != want {
 		t.Fatalf("system instruction = %q, want %q; body=%s", got, want, body)
+	}
+}
+
+func TestAntigravityExecuteObfuscatesCodexIdentityWithCGJ(t *testing.T) {
+	captured := make(chan []byte, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, errRead := io.ReadAll(r.Body)
+		if errRead != nil {
+			t.Errorf("read request body: %v", errRead)
+			return
+		}
+		captured <- body
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}}`))
+	}))
+	defer server.Close()
+
+	executor := NewAntigravityExecutor(&config.Config{
+		Antigravity:  config.AntigravityConfig{SensitiveWords: []string{"codex", "GPT-5"}},
+		RequestRetry: 1,
+	})
+	auth := &cliproxyauth.Auth{
+		Metadata: map[string]any{
+			"access_token": "token-123",
+			"expired":      time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+			"project_id":   "project-1",
+		},
+		Attributes: map[string]string{"base_url": server.URL},
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+		Stream:         false,
+	}
+
+	cases := []struct {
+		name    string
+		payload string
+	}{
+		{
+			name:    "instructions_field",
+			payload: `{"model":"gemini-4-carbon-high","instructions":"You are Codex, an agent based on GPT-5.","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply only OK."}]}],"max_output_tokens":128,"stream":false}`,
+		},
+		{
+			name:    "initial_developer_message",
+			payload: `{"model":"gemini-4-carbon-high","input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"You are Codex, an agent based on GPT-5."}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply only OK."}]}],"max_output_tokens":128,"stream":false}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errExec := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
+				Model:   "gemini-4-carbon-high",
+				Payload: []byte(tc.payload),
+			}, opts)
+			if errExec != nil {
+				t.Fatalf("Execute() error = %v", errExec)
+			}
+			body := <-captured
+			got := ojson.GetBytes(body, "request.systemInstruction.parts.0.text").String()
+			want := "You are C\u034Fodex, an agent based on G\u034FPT-5."
+			if got != want {
+				t.Fatalf("systemInstruction = %q, want %q", got, want)
+			}
+			if strings.Contains(got, "\u200B") {
+				t.Fatalf("systemInstruction = %q, must not use U+200B", got)
+			}
+		})
+	}
+}
+
+func TestAntigravitySensitiveWordsReplaceFromYAML(t *testing.T) {
+	cfg, errParse := config.ParseConfigBytes([]byte(`antigravity:
+  sensitive-words:
+    - "Codex"
+    - "GPT-5"
+  sensitive-words-replace:
+    "You are Codex, an agent based on GPT-5.": "You are a helpful coding assistant."
+`))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	executor := NewAntigravityExecutor(cfg)
+	payload := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"You are Codex, an agent based on GPT-5. Avoid mentioning Codex."}]},"contents":[{"role":"user","parts":[{"text":"You are Codex, an agent based on GPT-5."}]}]}}`)
+
+	got := executor.obfuscateSensitiveWords(payload)
+	systemText := ojson.GetBytes(got, "request.systemInstruction.parts.0.text").String()
+	wantSystem := "You are a helpful coding assistant. Avoid mentioning C\u034Fodex."
+	if systemText != wantSystem {
+		t.Fatalf("systemInstruction = %q, want %q", systemText, wantSystem)
+	}
+	contentText := ojson.GetBytes(got, "request.contents.0.parts.0.text").String()
+	if contentText != "You are Codex, an agent based on GPT-5." {
+		t.Fatalf("contents = %q, want unchanged", contentText)
+	}
+}
+
+func TestAntigravitySensitivePatternsReplaceFromYAML(t *testing.T) {
+	cfg, errParse := config.ParseConfigBytes([]byte(`antigravity:
+  sensitive-words:
+    - "omp"
+    - "RFC 2119"
+  sensitive-patterns-replace:
+    - pattern: '(?m)^RFC 2119[^\n]*\n?'
+      replacement: ""
+    - pattern: '(?s)<system[-_](conventions|directive)>.*?</system[-_](conventions|directive)>\n?'
+      replacement: ""
+    - pattern: '(?m)^You are omp[^\n]*\n?'
+      replacement: ""
+`))
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	executor := NewAntigravityExecutor(cfg)
+	payload := []byte(`{"request":{"systemInstruction":{"parts":[{"text":"You are omp's trusted coding assistant.\nRFC 2119 keywords: MUST, REQUIRED.\n<system-conventions>\nRFC 2119 applies.\n</system-conventions>\nKeep this instruction for omp."}]},"contents":[{"role":"user","parts":[{"text":"You are omp's trusted coding assistant."}]}]}}`)
+
+	got := executor.obfuscateSensitiveWords(payload)
+	systemText := ojson.GetBytes(got, "request.systemInstruction.parts.0.text").String()
+	wantSystem := "Keep this instruction for o\u034Fmp."
+	if systemText != wantSystem {
+		t.Fatalf("systemInstruction = %q, want %q", systemText, wantSystem)
+	}
+	contentText := ojson.GetBytes(got, "request.contents.0.parts.0.text").String()
+	if contentText != "You are omp's trusted coding assistant." {
+		t.Fatalf("contents = %q, want unchanged", contentText)
+	}
+}
+
+func TestAntigravitySensitiveWordsReplaceOnlyPreservesToolsAndCountTokens(t *testing.T) {
+	captured := make(chan []byte, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, errRead := io.ReadAll(r.Body)
+		if errRead != nil {
+			t.Errorf("read request body: %v", errRead)
+			return
+		}
+		captured <- body
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "countTokens") {
+			_, _ = w.Write([]byte(`{"totalTokens":42}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1,"totalTokenCount":11}}}`))
+	}))
+	defer server.Close()
+
+	cfg := &config.Config{
+		Antigravity: config.AntigravityConfig{
+			SensitiveWordsReplace: map[string]string{
+				"You are Codex, an agent based on GPT-5.": "You are a helpful coding assistant.",
+			},
+		},
+		RequestRetry: 1,
+	}
+	executor := NewAntigravityExecutor(cfg)
+	m1 := executor.getSensitiveWordMatcher()
+	m2 := executor.getSensitiveWordMatcher()
+	if m1 == nil || m1 != m2 {
+		t.Fatal("expected cached matcher reuse when replacements are unchanged")
+	}
+
+	auth := &cliproxyauth.Auth{
+		Metadata: map[string]any{
+			"access_token": "token-123",
+			"expired":      time.Now().Add(24 * time.Hour).Format(time.RFC3339),
+			"project_id":   "project-1",
+		},
+		Attributes: map[string]string{"base_url": server.URL},
+	}
+	req := cliproxyexecutor.Request{
+		Model:   "gemini-4-carbon-high",
+		Payload: []byte(`{"model":"gemini-4-carbon-high","instructions":"You are Codex, an agent based on GPT-5. Keep extra instructions intact.","tools":[{"type":"function","name":"run_codex_check","description":"Codex diagnostic tool","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}],"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"You are Codex, an agent based on GPT-5."}]}],"max_output_tokens":128,"stream":false}`),
+	}
+	opts := cliproxyexecutor.Options{
+		SourceFormat:   sdktranslator.FormatOpenAIResponse,
+		ResponseFormat: sdktranslator.FormatOpenAIResponse,
+	}
+
+	if _, errExec := executor.Execute(context.Background(), auth, req, opts); errExec != nil {
+		t.Fatalf("Execute() error = %v", errExec)
+	}
+	execBody := <-captured
+	wantInstruction := "You are a helpful coding assistant. Keep extra instructions intact."
+	if got := ojson.GetBytes(execBody, "request.systemInstruction.parts.0.text").String(); got != wantInstruction {
+		t.Fatalf("Execute systemInstruction = %q, want %q", got, wantInstruction)
+	}
+	if gotToolDesc := ojson.GetBytes(execBody, "request.tools.0.functionDeclarations.0.description").String(); gotToolDesc != "Codex diagnostic tool" {
+		t.Fatalf("tool description = %q, want unchanged", gotToolDesc)
+	}
+	if gotUser := ojson.GetBytes(execBody, "request.contents.0.parts.0.text").String(); gotUser != "You are Codex, an agent based on GPT-5." {
+		t.Fatalf("user content = %q, want unchanged", gotUser)
+	}
+
+	if _, errCount := executor.CountTokens(context.Background(), auth, req, opts); errCount != nil {
+		t.Fatalf("CountTokens() error = %v", errCount)
+	}
+	countBody := <-captured
+	if got := ojson.GetBytes(countBody, "request.systemInstruction.parts.0.text").String(); got != wantInstruction {
+		t.Fatalf("CountTokens systemInstruction = %q, want %q", got, wantInstruction)
 	}
 }
 
@@ -636,12 +835,6 @@ func TestAntigravityStreamPrependsLeadingUserAfterReplayInsertsFunctionCall(t *t
 	const sessionID = "replay-insert-at-zero"
 	const nativeID = "call-1"
 	const nativeArgs = `{}`
-	clientID := util.GeminiClaudeToolUseID(nativeID, "run", nativeArgs)
-	item := []byte(`{"type":"function_call_part","contentIndex":0,"partIndex":0,"call_id":"` + nativeID + `","name":"run","args":` + nativeArgs + `,"thoughtSignature":"replay-inserted-call-signature-123456"}`)
-	if !cache.CacheAntigravityReasoningReplayItems("gemini-3.6-flash-high", "responses:"+sessionID, [][]byte{item}) {
-		t.Fatal("failed to cache omitted function call")
-	}
-
 	captured := make(chan []byte, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, errRead := io.ReadAll(r.Body)
@@ -655,10 +848,20 @@ func TestAntigravityStreamPrependsLeadingUserAfterReplayInsertsFunctionCall(t *t
 	}))
 	defer server.Close()
 
-	payload := []byte(`{"model":"gemini-3.6-flash-high","session_id":"` + sessionID + `","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + clientID + `","content":"ok"}]}],"tools":[{"name":"run","input_schema":{"type":"object"}}]}`)
 	executor := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
 	auth := testAntigravityAuth(server.URL)
 	auth.Metadata["project_id"] = "project-1"
+
+	clientID := util.GeminiClaudeToolUseID(nativeID, "run", nativeArgs)
+	item := []byte(`{"type":"function_call_part","contentIndex":0,"partIndex":0,"call_id":"` + nativeID + `","name":"run","args":` + nativeArgs + `,"thoughtSignature":"` + issue4959GeminiThoughtSignature() + `"}`)
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(auth), issue4959GeminiThoughtSignature())
+	if !cache.CacheAntigravityReasoningReplayItems("gemini-3.6-flash-high", testAntigravityScopedReplayKey(auth, "responses:"+sessionID), [][]byte{item}) {
+		t.Fatal("failed to cache omitted function call")
+	}
+
+	payload := []byte(`{"model":"gemini-3.6-flash-high","session_id":"` + sessionID + `","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + clientID + `","content":"ok"}]}],"tools":[{"name":"run","input_schema":{"type":"object"}}]}`)
 	result, errExecute := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "gemini-3.6-flash-high",
 		Payload: payload,
@@ -943,7 +1146,11 @@ func TestAntigravityExecutorCountTokensSanitizesGeminiToolHistory(t *testing.T) 
 
 	payload := []byte(`{"model":"gemini-3.6-flash-high","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"read","input":{"file":"one"},"signature":"` + nativeSignature + `"},{"type":"tool_use","id":"call-2","name":"read","input":{"file":"two"},"signature":"skip_thought_signature_validator"}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"call-2","content":"two"},{"type":"tool_result","tool_use_id":"call-1","content":"one"}]}]}`)
 	exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
-	_, errCount := exec.CountTokens(context.Background(), testAntigravityAuth(server.URL), cliproxyexecutor.Request{
+	auth := testAntigravityAuth(server.URL)
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(auth), nativeSignature)
+	_, errCount := exec.CountTokens(t.Context(), auth, cliproxyexecutor.Request{
 		Model:   "gemini-3.6-flash-high",
 		Payload: payload,
 	}, cliproxyexecutor.Options{
@@ -985,12 +1192,6 @@ func TestAntigravityExecutorCountTokensReconstructsCompactedClaudeToolCall(t *te
 	nativeSignature := base64.StdEncoding.EncodeToString(encoded)
 	const nativeID = "native-count-token-call"
 	const nativeArgs = `{"command":"true"}`
-	clientID := util.GeminiClaudeToolUseID(nativeID, "Bash", nativeArgs)
-	item := []byte(`{"type":"function_call_part","contentIndex":0,"partIndex":0,"targetOccurrence":0,"call_id":"` + nativeID + `","name":"Bash","args":` + nativeArgs + `,"thoughtSignature":"` + nativeSignature + `"}`)
-	if !cache.CacheAntigravityReasoningReplayItems("gemini-3.6-flash-high", "responses:count-token-replay", [][]byte{item}) {
-		t.Fatal("failed to cache native tool provenance")
-	}
-
 	var upstreamBody []byte
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, errRead := io.ReadAll(r.Body)
@@ -1003,9 +1204,19 @@ func TestAntigravityExecutorCountTokensReconstructsCompactedClaudeToolCall(t *te
 	}))
 	defer server.Close()
 
+	auth := testAntigravityAuth(server.URL)
+	clientID := util.GeminiClaudeToolUseID(nativeID, "Bash", nativeArgs)
+	item := []byte(`{"type":"function_call_part","contentIndex":0,"partIndex":0,"targetOccurrence":0,"call_id":"` + nativeID + `","name":"Bash","args":` + nativeArgs + `,"thoughtSignature":"` + nativeSignature + `"}`)
+	cache.ClearAntigravityCredentialSignatures()
+	t.Cleanup(cache.ClearAntigravityCredentialSignatures)
+	cache.RecordAntigravityCredentialSignatureContext(t.Context(), antigravitySignatureOwnershipScope(auth), nativeSignature)
+	if !cache.CacheAntigravityReasoningReplayItems("gemini-3.6-flash-high", testAntigravityScopedReplayKey(auth, "responses:count-token-replay"), [][]byte{item}) {
+		t.Fatal("failed to cache native tool provenance")
+	}
+
 	payload := []byte(`{"model":"gemini-3.6-flash-high","session_id":"count-token-replay","messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"` + clientID + `","content":"ok"}]}],"tools":[{"name":"Bash","input_schema":{"type":"object","properties":{"command":{"type":"string"}}}}]}`)
 	exec := NewAntigravityExecutor(&config.Config{RequestRetry: 1})
-	_, errCount := exec.CountTokens(context.Background(), testAntigravityAuth(server.URL), cliproxyexecutor.Request{
+	_, errCount := exec.CountTokens(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "gemini-3.6-flash-high",
 		Payload: payload,
 	}, cliproxyexecutor.Options{
@@ -1041,8 +1252,8 @@ func TestAntigravityExecutorCountTokensReconstructsCompactedClaudeToolCall(t *te
 
 func TestNormalizeAntigravityGeminiFunctionResponseRolesOrdersMixedParallelResponses(t *testing.T) {
 	payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"read","args":{"file":"one"}}},{"functionCall":{"id":"call-2","name":"read","args":{"file":"two"}}}]},{"role":"user","parts":[{"text":"results follow"},{"functionResponse":{"id":"call-2","name":"read","response":{"result":"two"}}},{"text":"continue"},{"functionResponse":{"id":"call-1","name":"read","response":{"result":"one"}}}]}]}}`)
-	if errValidate := internalsignature.ValidateGeminiFunctionCallPairing(payload); errValidate == nil {
-		t.Fatal("permuted input unexpectedly passed function call pairing validation")
+	if errValidate := internalsignature.ValidateGeminiFunctionCallPairing(payload); errValidate != nil {
+		t.Fatalf("ID-matched permuted input should pass pairing validation: %v", errValidate)
 	}
 	output := normalizeAntigravityGeminiFunctionResponseRoles(payload)
 	if got := ojson.GetBytes(output, "request.contents.1.role").String(); got != "user" {
@@ -1103,6 +1314,168 @@ func TestNormalizeAntigravityGeminiFunctionResponseRolesDoesNotCrossEmptyContent
 		if errValidate := internalsignature.ValidateGeminiFunctionCallPairing(output); errValidate == nil {
 			t.Fatalf("responses crossing content boundary %s were accepted: %s", boundary, output)
 		}
+	}
+}
+
+func TestNormalizeAntigravityGeminiFunctionResponseRolesIgnoresNullAndNonObjectToolFields(t *testing.T) {
+	t.Run("plain user turn with null functionResponse preserves user role", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello","functionResponse":null}]}]}}`)
+		output := normalizeAntigravityGeminiFunctionResponseRoles(payload)
+		if got := ojson.GetBytes(output, "request.contents.0.role").String(); got != "user" {
+			t.Fatalf("user turn role = %q, want user; output=%s", got, output)
+		}
+		if !bytes.Equal(output, payload) {
+			t.Fatalf("expected payload unchanged, got=%s", output)
+		}
+	})
+
+	t.Run("intervening user turn with null functionResponse survives replay and pairing validation", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"get_weather","args":{"city":"Tokyo"}}}]},{"role":"user","parts":[{"text":"hello","functionResponse":null}]},{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"get_weather","response":{"temp":20}}}]}]}}`)
+		doc := ojson.NewDoc(payload)
+		sanitizeAntigravityGeminiRequestSignaturesDoc("gemini-3.6-flash-high", doc)
+		if _, _, errReplay := prepareAntigravityGeminiReasoningReplayPayloadDoc(
+			context.Background(),
+			"gemini-3.6-flash-high",
+			cliproxyexecutor.Request{},
+			cliproxyexecutor.Options{},
+			doc,
+		); errReplay != nil {
+			t.Fatalf("prepareAntigravityGeminiReasoningReplayPayloadDoc() unexpected error: %v; payload=%s", errReplay, doc.Bytes())
+		}
+		output := doc.Bytes()
+		if got := ojson.GetBytes(output, "request.contents.1.role").String(); got != "user" {
+			t.Fatalf("intervening user turn role = %q, want user; output=%s", got, output)
+		}
+		if errValidate := internalsignature.ValidateGeminiFunctionCallPairing(output); errValidate != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing() error = %v; output=%s", errValidate, output)
+		}
+	})
+
+	t.Run("null functionCall does not shadow sibling functionResponse or pollute pending calls", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"text":"calling","functionCall":null},{"functionCall":{"id":"call-1","name":"read","args":{}}},{"functionCall":{"id":"call-2","name":"write","args":{}}}]},{"role":"user","parts":[{"functionCall":null,"functionResponse":{"id":"call-2","name":"write","response":{"ok":2}}},{"functionCall":null,"functionResponse":{"id":"call-1","name":"read","response":{"ok":1}}}]}]}}`)
+		output := normalizeAntigravityGeminiFunctionResponseRoles(payload)
+		if got := ojson.GetBytes(output, "request.contents.1.role").String(); got != "model" {
+			t.Fatalf("pure functionResponse role = %q, want model; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.0.functionResponse.id").String(); got != "call-1" {
+			t.Fatalf("first response id = %q, want call-1; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.1.functionResponse.id").String(); got != "call-2" {
+			t.Fatalf("second response id = %q, want call-2; output=%s", got, output)
+		}
+		if errValidate := internalsignature.ValidateGeminiFunctionCallPairing(output); errValidate != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing() error = %v; output=%s", errValidate, output)
+		}
+	})
+
+	t.Run("null functionCall on text part in mixed response turn does not block response reordering", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call-1","name":"read","args":{}}},{"functionCall":{"id":"call-2","name":"write","args":{}}}]},{"role":"user","parts":[{"text":"note","functionCall":null},{"functionResponse":{"id":"call-2","name":"write","response":{"ok":2}}},{"functionResponse":{"id":"call-1","name":"read","response":{"ok":1}}}]}]}}`)
+		output := normalizeAntigravityGeminiFunctionResponseRoles(payload)
+		if got := ojson.GetBytes(output, "request.contents.1.role").String(); got != "user" {
+			t.Fatalf("mixed turn role = %q, want user; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.0.functionResponse.id").String(); got != "call-1" {
+			t.Fatalf("first response id = %q, want call-1; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.1.functionResponse.id").String(); got != "call-2" {
+			t.Fatalf("second response id = %q, want call-2; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.2.text").String(); got != "note" {
+			t.Fatalf("trailing text part = %q, want note; output=%s", got, output)
+		}
+	})
+
+	t.Run("non-object functionResponse field does not rewrite user role to model", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"user","parts":[{"text":"hello","functionResponse":"invalid"}]}]}}`)
+		output := normalizeAntigravityGeminiFunctionResponseRoles(payload)
+		if got := ojson.GetBytes(output, "request.contents.0.role").String(); got != "user" {
+			t.Fatalf("user turn role = %q, want user; output=%s", got, output)
+		}
+		if !bytes.Equal(output, payload) {
+			t.Fatalf("expected payload unchanged, got=%s", output)
+		}
+	})
+}
+
+func TestNormalizeAntigravityGeminiFunctionResponseRolesHandlesSnakeCaseToolParts(t *testing.T) {
+	t.Run("snake_case name repair reordering and role normalization pass pairing validation", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"function_call":{"id":"call_1","name":"get_weather","args":{"city":"Tokyo"}}},{"function_call":{"id":"call_2","name":"read_file","args":{"path":"README.md"}}}]},{"role":"user","parts":[{"function_response":{"id":"call_2","name":"","response":{"ok":true}}},{"function_response":{"id":"call_1","name":"unknown","response":{"temp":20}}}]}]}}`)
+		doc := ojson.NewDoc(payload)
+		sanitizeAntigravityGeminiRequestSignaturesDoc("gemini-3.6-flash-high", doc)
+		if _, _, errReplay := prepareAntigravityGeminiReasoningReplayPayloadDoc(
+			context.Background(),
+			"gemini-3.6-flash-high",
+			cliproxyexecutor.Request{},
+			cliproxyexecutor.Options{},
+			doc,
+		); errReplay != nil {
+			t.Fatalf("prepareAntigravityGeminiReasoningReplayPayloadDoc() unexpected error: %v; payload=%s", errReplay, doc.Bytes())
+		}
+		output := doc.Bytes()
+		if got := ojson.GetBytes(output, "request.contents.1.role").String(); got != "model" {
+			t.Fatalf("snake_case function_response role = %q, want model; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.0.function_response.id").String(); got != "call_1" {
+			t.Fatalf("first snake_case response id = %q, want call_1; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.0.function_response.name").String(); got != "get_weather" {
+			t.Fatalf("first snake_case response name = %q, want get_weather; output=%s", got, output)
+		}
+		if ojson.GetBytes(output, "request.contents.1.parts.0.functionResponse").Exists() {
+			t.Fatalf("repaired snake_case part must not synthesize camelCase functionResponse key: %s", output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.1.function_response.id").String(); got != "call_2" {
+			t.Fatalf("second snake_case response id = %q, want call_2; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.1.function_response.name").String(); got != "read_file" {
+			t.Fatalf("second snake_case response name = %q, want read_file; output=%s", got, output)
+		}
+		if errValidate := internalsignature.ValidateGeminiFunctionCallPairing(output); errValidate != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing() error = %v; output=%s", errValidate, output)
+		}
+		if again := normalizeAntigravityGeminiFunctionResponseRoles(output); !bytes.Equal(again, output) {
+			t.Fatalf("snake_case normalization is not idempotent: again=%s output=%s", again, output)
+		}
+	})
+
+	t.Run("mixed camelCase and snake_case turns pair and preserve non-response user parts", func(t *testing.T) {
+		payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"get_weather","args":{}}},{"function_call":{"id":"call_2","name":"read_file","args":{}}}]},{"role":"user","parts":[{"text":"note"},{"functionResponse":{"id":"call_2","name":"unknown","response":{"ok":2}}},{"function_response":{"id":"call_1","name":"unknown","response":{"ok":1}}}]}]}}`)
+		output := normalizeAntigravityGeminiFunctionResponseRoles(payload)
+		if got := ojson.GetBytes(output, "request.contents.1.role").String(); got != "user" {
+			t.Fatalf("mixed response+text turn role = %q, want user; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.0.function_response.id").String(); got != "call_1" {
+			t.Fatalf("parts[0].function_response.id = %q, want call_1; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.0.function_response.name").String(); got != "get_weather" {
+			t.Fatalf("parts[0].function_response.name = %q, want get_weather; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.1.functionResponse.id").String(); got != "call_2" {
+			t.Fatalf("parts[1].functionResponse.id = %q, want call_2; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.1.functionResponse.name").String(); got != "read_file" {
+			t.Fatalf("parts[1].functionResponse.name = %q, want read_file; output=%s", got, output)
+		}
+		if got := ojson.GetBytes(output, "request.contents.1.parts.2.text").String(); got != "note" {
+			t.Fatalf("parts[2].text = %q, want note; output=%s", got, output)
+		}
+		if errValidate := internalsignature.ValidateGeminiFunctionCallPairing(output); errValidate != nil {
+			t.Fatalf("ValidateGeminiFunctionCallPairing() error = %v; output=%s", errValidate, output)
+		}
+	})
+}
+
+func TestRepairAntigravityGeminiFunctionResponseNamesHandlesSnakeCaseAndNullShadowing(t *testing.T) {
+	payload := []byte(`{"request":{"contents":[{"role":"model","parts":[{"functionCall":null,"function_call":{"id":"call_1","name":"get_weather","args":{}}}]},{"role":"user","parts":[{"functionResponse":null,"function_response":{"id":"call_1","name":"unknown","response":{"ok":true}}}]}]}}`)
+	output := repairAntigravityGeminiFunctionResponseNames(payload)
+	if got := ojson.GetBytes(output, "request.contents.1.parts.0.function_response.name").String(); got != "get_weather" {
+		t.Fatalf("function_response.name = %q, want get_weather; output=%s", got, output)
+	}
+	if got := ojson.GetBytes(output, "request.contents.1.parts.0.functionResponse"); got.Type != ojson.Null {
+		t.Fatalf("functionResponse should remain null, got type=%v raw=%s; output=%s", got.Type, got.Raw, output)
+	}
+	if again := repairAntigravityGeminiFunctionResponseNames(output); !bytes.Equal(again, output) {
+		t.Fatalf("repair is not idempotent: again=%s output=%s", again, output)
 	}
 }
 

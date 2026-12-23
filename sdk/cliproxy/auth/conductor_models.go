@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -91,8 +91,12 @@ func openAICompatModelPoolKey(auth *Auth, requestedModel string) string {
 	return strings.ToLower(strings.TrimSpace(auth.ID)) + "|" + openAICompatProviderKey(auth) + "|" + strings.ToLower(base)
 }
 
-func (m *Manager) nextModelPoolOffset(key string, size int) int {
-	if m == nil || size <= 1 {
+func (m *Manager) nextModelPoolOffset(auth *Auth, key string, size int) int {
+	if m == nil || auth == nil || size <= 1 {
+		return 0
+	}
+	authID := auth.ID
+	if strings.TrimSpace(authID) == "" {
 		return 0
 	}
 	key = strings.TrimSpace(key)
@@ -101,17 +105,27 @@ func (m *Manager) nextModelPoolOffset(key string, size int) int {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.modelPoolOffsets == nil {
-		m.modelPoolOffsets = make(map[string]int)
+	if auth.RegistrationEpoch != 0 {
+		current := m.auths[authID]
+		if current == nil || current.RegistrationEpoch != auth.RegistrationEpoch {
+			return 0
+		}
+	} else if m.auths[authID] == nil && m.authEpochs != nil && m.authEpochs[authID] > 0 {
+		return 0
 	}
-	offset := m.modelPoolOffsets[key]
+	if m.modelPoolOffsets == nil {
+		m.modelPoolOffsets = make(map[string]map[string]int)
+	}
+	authOffsets := m.modelPoolOffsets[authID]
+	if authOffsets == nil {
+		authOffsets = make(map[string]int)
+		m.modelPoolOffsets[authID] = authOffsets
+	}
+	offset := authOffsets[key]
 	if offset >= 2_147_483_640 {
 		offset = 0
 	}
-	m.modelPoolOffsets[key] = offset + 1
-	if size <= 0 {
-		return 0
-	}
+	authOffsets[key] = offset + 1
 	return offset % size
 }
 
@@ -156,26 +170,94 @@ func resolveOpenAICompatUpstreamModelPool(cfg *internalconfig.Config, auth *Auth
 	if entry == nil {
 		return nil
 	}
-	return resolveModelAliasPoolFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
+	return resolveModelAliasPoolFromConfigModels(requestedModel, ModelAliasEntries(entry.Models))
 }
 
 func preserveRequestedModelSuffix(requestedModel, resolved string) string {
 	return preserveResolvedModelSuffix(resolved, thinking.ParseSuffix(requestedModel))
 }
 
+func (m *Manager) usesPublishedModelRoutes(auth *Auth) bool {
+	if auth == nil || strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]) != "" {
+		return false
+	}
+	return UsesPublishedCredentialModels(auth.Provider) && !m.HomeEnabled()
+}
+
+func publishedModelRouteForAuth(reg *registry.ModelRegistry, auth *Auth, routeModel string) registry.ClientModelRouteInfo {
+	isCopilot := isCopilotAuth(auth)
+	exact, fallback := PublishedModelCandidates(auth.Provider, routeModel)
+	route := reg.LookupClientModelRoute(auth.ID, exact, fallback)
+	route.SourceModelID = publishedSourceModelID(route.SourceModelID, route.MetadataModelID, isCopilot)
+	if isCopilot && route.SourceModelID == "" {
+		return registry.ClientModelRouteInfo{}
+	}
+	return route
+}
+
+func (a *Auth) allowsModelProtocol(model string, decisions bool) bool {
+	reg := registry.GetGlobalRegistry()
+	if isCopilotAuth(a) {
+		route := publishedModelRouteForAuth(reg, a, model)
+		return a.ActiveCopilotCatalog(time.Now()).AllowsModelProtocol(route, decisions)
+	}
+	return !decisions || publishedModelRouteForAuth(reg, a, model).SupportsDecisions
+}
+
+func publishedSourceModelID(sourceID, metadataID string, legacyCopilot bool) string {
+	// Older Copilot registrations stored the source in the metadata field.
+	if sourceID == "" && legacyCopilot {
+		if metadataID = strings.TrimSpace(metadataID); metadataID != "" {
+			return copilot.ModelPrefix + strings.TrimPrefix(metadataID, copilot.ModelPrefix)
+		}
+	}
+	return sourceID
+}
+
+func (m *Manager) publishedModelExecutionAliasResult(auth *Auth, routeModel string) (OAuthModelAliasResult, bool) {
+	if !m.usesPublishedModelRoutes(auth) {
+		return OAuthModelAliasResult{}, false
+	}
+	route := publishedModelRouteForAuth(registry.GetGlobalRegistry(), auth, routeModel)
+	if route.SourceModelID == "" {
+		// Devin plugin and SDK registrations without a source keep their existing execution mapping.
+		return OAuthModelAliasResult{}, route.ID == ""
+	}
+	result := OAuthModelAliasResult{UpstreamModel: PublishedExecutionModel(route.SourceModelID, route.OAuthAliasSource, routeModel)}
+	if route.OAuthAliasSource == "" {
+		return result, true
+	}
+	// Use the current response mapping only if it still describes the exact published alias and source.
+	entry := m.lookupExactOAuthModelAlias(auth, route.OAuthAlias)
+	if strings.EqualFold(entry.upstreamModel, route.OAuthAliasSource) {
+		result.ForceMapping = entry.forceMapping
+		result.OriginalAlias = route.OAuthAlias
+		if !result.ForceMapping {
+			result.OriginalAlias = preserveRequestedModelSuffix(routeModel, route.OAuthAlias)
+		}
+	}
+	return result, true
+}
+
 func (m *Manager) executionModelCandidates(auth *Auth, routeModel string) []string {
+	if result, published := m.publishedModelExecutionAliasResult(auth, routeModel); published {
+		if result.UpstreamModel == "" {
+			return nil
+		}
+		return []string{result.UpstreamModel}
+	}
 	if auth != nil && auth.Attributes != nil {
 		if homeModel := strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]); homeModel != "" {
 			return []string{homeModel}
 		}
 	}
-	requestedModel := rewriteModelForAuth(routeModel, auth)
+	requestedModel := RewriteModelForAuth(routeModel, auth)
 	requestedModel = m.applyOAuthModelAlias(auth, requestedModel)
 	if pool := m.resolveOpenAICompatUpstreamModelPool(auth, requestedModel); len(pool) > 0 {
 		if len(pool) == 1 {
 			return pool
 		}
-		offset := m.nextModelPoolOffset(openAICompatModelPoolKey(auth, requestedModel), len(pool))
+		offset := m.nextModelPoolOffset(auth, openAICompatModelPoolKey(auth, requestedModel), len(pool))
 		return rotateStrings(pool, offset)
 	}
 	resolved := m.applyAPIKeyModelAlias(auth, requestedModel)
@@ -186,8 +268,8 @@ func (m *Manager) executionModelCandidates(auth *Auth, routeModel string) []stri
 }
 
 // ResolveExecutionModel returns the credential-aware upstream model used by
-// normal execution. It strips auth prefixes, applies configured aliases, and
-// prefers Home-dispatched upstream models when present.
+// normal execution. It prefers Home-dispatched upstream models when present.
+// For local Copilot and Devin credentials, it returns an empty string if no route is published.
 func (m *Manager) ResolveExecutionModel(auth *Auth, routeModel string) string {
 	routeModel = strings.TrimSpace(routeModel)
 	if m == nil {
@@ -195,6 +277,9 @@ func (m *Manager) ResolveExecutionModel(auth *Auth, routeModel string) string {
 	}
 	candidates := m.executionModelCandidates(auth, routeModel)
 	if len(candidates) == 0 {
+		if m.usesPublishedModelRoutes(auth) {
+			return ""
+		}
 		return routeModel
 	}
 	if resolved := strings.TrimSpace(candidates[0]); resolved != "" {
@@ -204,7 +289,13 @@ func (m *Manager) ResolveExecutionModel(auth *Auth, routeModel string) string {
 }
 
 func (m *Manager) selectionModelForAuth(auth *Auth, routeModel string) string {
-	requestedModel := rewriteModelForAuth(routeModel, auth)
+	if m.usesPublishedModelRoutes(auth) {
+		route := publishedModelRouteForAuth(registry.GetGlobalRegistry(), auth, routeModel)
+		if route.SourceModelID != "" || route.ID == "" {
+			return route.SourceModelID
+		}
+	}
+	requestedModel := RewriteModelForAuth(routeModel, auth)
 	if strings.TrimSpace(requestedModel) == "" {
 		requestedModel = strings.TrimSpace(routeModel)
 	}
@@ -237,43 +328,141 @@ func (m *Manager) clientModelProjectionForAuth(auth *Auth, routeModel string, no
 	}
 
 	state := existingModelState(auth, targetKey)
-	isSuspended := auth.Disabled || auth.Status == StatusDisabled
-	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
-		isSuspended = true
-	}
-	isQuotaExceeded := false
-	var suspendReason string
-	if state != nil {
-		if state.Status == StatusDisabled || state.Unavailable || (!state.NextRetryAfter.IsZero() && state.NextRetryAfter.After(now)) {
+	authDisabled := auth.Disabled || auth.Status == StatusDisabled
+	stateDisabled := state != nil && state.Status == StatusDisabled
+	terminalUnauthorized := hasUnauthorizedAuthFailure(auth)
+	openEnded := authDisabled || stateDisabled || terminalUnauthorized
+	isSuspended := openEnded
+
+	var credQuotaUntil time.Time
+	credQuotaSuspended := false
+	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" {
+		if auth.Quota.NextRecoverAt.IsZero() {
 			isSuspended = true
+			credQuotaSuspended = true
+			openEnded = true
+		} else if auth.Quota.NextRecoverAt.After(now) {
+			isSuspended = true
+			credQuotaSuspended = true
+			credQuotaUntil = auth.Quota.NextRecoverAt
+		}
+	}
+
+	var credRetryUntil time.Time
+	credRetrySuspended := false
+	if authForce := effectiveAuthForceUntil(auth); authForce.After(now) && auth.NextRetryAfter.After(now) {
+		isSuspended = true
+		credRetrySuspended = true
+		credRetryUntil = authForce
+	}
+	if !auth.credentialRetryAfter.IsZero() && auth.credentialRetryAfter.After(now) {
+		isSuspended = true
+		credRetrySuspended = true
+		if auth.credentialRetryAfter.After(credRetryUntil) {
+			credRetryUntil = auth.credentialRetryAfter
+		}
+	}
+
+	isQuotaExceeded := credQuotaSuspended
+	stateSuspended := false
+	stateOpenEnded := false
+	var stateUntil time.Time
+	if state != nil {
+		if stateDisabled {
+			stateSuspended = true
+		} else if blocked, _, retryAfter := availabilityBlock(state.Unavailable, state.Quota.Exceeded, state.NextRetryAfter, state.Quota.NextRecoverAt, now); blocked {
+			isSuspended = true
+			stateSuspended = true
+			if retryAfter.IsZero() {
+				openEnded = true
+				stateOpenEnded = true
+			} else {
+				stateUntil = retryAfter
+			}
 		}
 		if state.Quota.Exceeded && (state.Quota.NextRecoverAt.IsZero() || state.Quota.NextRecoverAt.After(now)) {
 			isQuotaExceeded = true
 		}
-		if isSuspended {
-			suspendReason = cooldownReason(state.StatusMessage, state.Quota, state.LastError)
-		}
 	}
-	if len(auth.ModelStates) == 0 && auth.Unavailable && auth.NextRetryAfter.After(now) {
+
+	var authFallbackUntil time.Time
+	if len(auth.ModelStates) == 0 {
 		// With no per-model states, scheduling falls back to the credential-wide
 		// cooldown (isAuthBlockedForModel); the projection must agree with it.
 		// When states exist, unmatched models stay schedulable by design, so the
 		// credential-wide fields must not suspend them here either.
-		isSuspended = true
+		effectiveUnavailable := auth.Unavailable && !isOrphanedAuthUnavailable(auth, now)
+		if blocked, _, retryAfter := availabilityBlock(effectiveUnavailable, auth.Quota.Exceeded, auth.NextRetryAfter, auth.Quota.NextRecoverAt, now); blocked {
+			isSuspended = true
+			if retryAfter.IsZero() {
+				openEnded = true
+			} else {
+				authFallbackUntil = retryAfter
+			}
+		}
 	}
-	if isSuspended && suspendReason == "" {
-		suspendReason = cooldownReason(auth.StatusMessage, auth.Quota, auth.LastError)
+
+	var suspendReason string
+	var suspendUntil time.Time
+	if isSuspended {
+		switch {
+		case authDisabled || stateDisabled:
+			suspendReason = "disabled"
+		case terminalUnauthorized:
+			suspendReason = cooldownReason(auth.StatusMessage, QuotaState{}, auth.LastError)
+			if suspendReason == "" {
+				suspendReason = "unauthorized"
+			}
+		case stateSuspended:
+			suspendReason = cooldownReason(state.StatusMessage, state.Quota, state.LastError)
+			suspendUntil = stateUntil
+			credQuotaOpenEnded := credQuotaSuspended && credQuotaUntil.IsZero()
+			credQuotaDominates := false
+			if credQuotaSuspended && !stateOpenEnded {
+				if credQuotaOpenEnded {
+					credQuotaDominates = true
+				} else if credQuotaUntil.After(suspendUntil) {
+					suspendUntil = credQuotaUntil
+					credQuotaDominates = true
+				}
+			}
+			if credRetrySuspended && !stateOpenEnded && !credQuotaOpenEnded && credRetryUntil.After(suspendUntil) {
+				suspendUntil = credRetryUntil
+				credQuotaDominates = false
+			}
+			if credQuotaDominates && !strings.EqualFold(suspendReason, "quota") && !strings.EqualFold(suspendReason, "credential_quota") {
+				suspendReason = "credential_quota"
+			}
+		default:
+			suspendUntil = authFallbackUntil
+			if credQuotaUntil.After(suspendUntil) {
+				suspendUntil = credQuotaUntil
+			}
+			if credRetryUntil.After(suspendUntil) {
+				suspendUntil = credRetryUntil
+			}
+		}
+		if suspendReason == "" {
+			suspendReason = cooldownReason(auth.StatusMessage, auth.Quota, auth.LastError)
+		}
+	}
+	if openEnded || !isSuspended {
+		suspendUntil = time.Time{}
 	}
 
 	return registry.ClientModelProjection{
 		ModelID:       targetModel,
 		Suspended:     isSuspended,
 		SuspendReason: suspendReason,
+		SuspendUntil:  suspendUntil,
 		QuotaExceeded: isQuotaExceeded,
 	}
 }
 
 func (m *Manager) stateModelForExecution(auth *Auth, routeModel, upstreamModel string, pooled bool) string {
+	if m.usesPublishedModelRoutes(auth) {
+		return canonicalModelKey(upstreamModel)
+	}
 	if auth != nil && auth.Attributes != nil {
 		if homeModel := strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]); homeModel != "" {
 			if resolved := strings.TrimSpace(upstreamModel); resolved != "" {
@@ -284,7 +473,7 @@ func (m *Manager) stateModelForExecution(auth *Auth, routeModel, upstreamModel s
 	}
 	stateModel := executionResultModel(routeModel, upstreamModel, pooled)
 	selectionModel := m.selectionModelForAuth(auth, routeModel)
-	if canonicalModelKey(selectionModel) == canonicalModelKey(upstreamModel) && strings.TrimSpace(selectionModel) != "" {
+	if sameCanonicalModelKey(selectionModel, upstreamModel) && strings.TrimSpace(selectionModel) != "" {
 		return strings.TrimSpace(upstreamModel)
 	}
 	return stateModel
@@ -343,7 +532,13 @@ func (m *Manager) preparedExecutionModelsWithAliasForRequest(ctx context.Context
 
 func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel string) ([]string, bool, OAuthModelAliasResult, *apiKeyModelRoutingSnapshot) {
 	routing := m.loadAPIKeyModelRouting()
-	requestedModel := rewriteModelForAuth(routeModel, auth)
+	if result, published := m.publishedModelExecutionAliasResult(auth, routeModel); published {
+		if result.UpstreamModel == "" {
+			return nil, false, result, routing
+		}
+		return []string{result.UpstreamModel}, false, result, routing
+	}
+	requestedModel := RewriteModelForAuth(routeModel, auth)
 	aliasResult := m.resolveExecutionAliasResultForRequestedWithRouting(routing, auth, requestedModel)
 	if aliasResult.ForceMapping && auth != nil && auth.Attributes != nil && strings.EqualFold(strings.TrimSpace(auth.Attributes[homeForceMappingAttributeKey]), "true") {
 		aliasResult.OriginalAlias = strings.TrimSpace(routeModel)
@@ -361,7 +556,7 @@ func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel strin
 			if len(pool) == 1 {
 				candidates = pool
 			} else {
-				offset := m.nextModelPoolOffset(openAICompatModelPoolKey(auth, upstreamModel), len(pool))
+				offset := m.nextModelPoolOffset(auth, openAICompatModelPoolKey(auth, upstreamModel), len(pool))
 				candidates = rotateStrings(pool, offset)
 			}
 		} else {
@@ -374,11 +569,6 @@ func (m *Manager) executionModelCandidatesWithAlias(auth *Auth, routeModel strin
 	}
 	pooled := len(candidates) > 1
 	return candidates, pooled, aliasResult, routing
-}
-
-func (m *Manager) resolveExecutionAliasResult(auth *Auth, routeModel string) OAuthModelAliasResult {
-	requestedModel := rewriteModelForAuth(routeModel, auth)
-	return m.resolveExecutionAliasResultForRequested(auth, requestedModel)
 }
 
 func (m *Manager) resolveExecutionAliasResultForRequested(auth *Auth, requestedModel string) OAuthModelAliasResult {
@@ -458,51 +648,24 @@ func configuredModelAliasEntries(cfg *internalconfig.Config, auth *Auth) []model
 	if cfg == nil || auth == nil {
 		return nil
 	}
-	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-	var models []modelAliasEntry
-	switch provider {
-	case "gemini":
-		if entry := resolveGeminiAPIKeyConfig(cfg, auth); entry != nil {
-			models = asModelAliasEntries(entry.Models)
-		}
-	case "gemini-interactions":
-		if entry := resolveInteractionsAPIKeyConfig(cfg, auth); entry != nil {
-			models = asModelAliasEntries(entry.Models)
-		}
-	case "claude":
-		if entry := resolveClaudeAPIKeyConfig(cfg, auth); entry != nil {
-			models = asModelAliasEntries(entry.Models)
-		}
-	case "codex":
-		if entry := resolveCodexAPIKeyConfig(cfg, auth); entry != nil {
-			models = asModelAliasEntries(entry.Models)
-		}
-	case "xai":
-		if entry := resolveXAIAPIKeyConfig(cfg, auth); entry != nil {
-			models = asModelAliasEntries(entry.Models)
-		}
-	case "vertex":
-		if entry := resolveVertexAPIKeyConfig(cfg, auth); entry != nil {
-			models = asModelAliasEntries(entry.Models)
-		}
-	case "meta":
-		if entry := resolveMetaAPIKeyConfig(cfg, auth); entry != nil {
-			models = asModelAliasEntries(entry.Models)
-		}
-	default:
-		providerKey := ""
-		compatName := ""
-		if auth.Attributes != nil {
-			providerKey = strings.TrimSpace(auth.Attributes["provider_key"])
-			compatName = strings.TrimSpace(auth.Attributes["compat_name"])
-		}
-		if compatName != "" || strings.EqualFold(strings.TrimSpace(auth.Provider), "openai-compatibility") {
-			if entry := resolveOpenAICompatConfigForAuth(cfg, auth, providerKey, compatName); entry != nil {
-				models = asModelAliasEntries(entry.Models)
+	gemini := func(k *internalconfig.GeminiKey) []internalconfig.GeminiModel { return k.Models }
+	codex := func(k *internalconfig.CodexKey) []internalconfig.CodexModel { return k.Models }
+	sources := ModelAliasSources{
+		Gemini:       KeyModelSource(cfg.GeminiKey, gemini),
+		Interactions: KeyModelSource(cfg.InteractionsKey, gemini),
+		Claude:       KeyModelSource(cfg.ClaudeKey, func(k *internalconfig.ClaudeKey) []internalconfig.ClaudeModel { return k.Models }),
+		Codex:        KeyModelSource(cfg.CodexKey, codex),
+		XAI:          KeyModelSource(cfg.XAIKey, codex),
+		Meta:         KeyModelSource(cfg.MetaKey, codex),
+		Vertex:       KeyModelSource(cfg.VertexCompatAPIKey, func(k *internalconfig.VertexCompatKey) []internalconfig.VertexCompatModel { return k.Models }),
+		Compatibility: func(a *Auth, key, name string) []ModelAliasEntry {
+			if entry := ResolveOpenAICompatConfig(cfg.OpenAICompatibility, a, key, name); entry != nil {
+				return ModelAliasEntries(entry.Models)
 			}
-		}
+			return nil
+		},
 	}
-	return models
+	return sources.ForAuth(auth)
 }
 
 func resolveModelAliasResultForUpstream(cfg *internalconfig.Config, auth *Auth, requestedModel, upstreamModel string) OAuthModelAliasResult {
@@ -530,7 +693,7 @@ func resolveAttemptAliasResult(routing *apiKeyModelRoutingSnapshot, auth *Auth, 
 	if routing == nil || !isConfiguredModelRoutingAuth(auth) {
 		return fallback
 	}
-	requestedModel := rewriteModelForAuth(routeModel, auth)
+	requestedModel := RewriteModelForAuth(routeModel, auth)
 	result := resolveModelAliasResultForUpstream(routing.config, auth, requestedModel, upstreamModel)
 	if strings.TrimSpace(result.UpstreamModel) == "" {
 		return fallback
@@ -561,13 +724,13 @@ func rewriteForceMappedStreamChunk(rewriter *StreamRewriter, payload []byte) []b
 	if len(rewritten) > 0 {
 		return rewritten
 	}
+	if len(rewriter.pendingBuf) > 0 {
+		return nil
+	}
 	if bytes.Contains(payload, []byte("data:")) {
 		if lineWise := rewriteSSEPayloadLines(payload, rewriter.options.RewriteModel); len(lineWise) > 0 {
 			return lineWise
 		}
-	}
-	if len(rewriter.pendingBuf) > 0 {
-		return nil
 	}
 	return nil
 }
@@ -710,7 +873,8 @@ func compileAPIKeyModelAliasForModels[T interface {
 	}
 }
 
-func rewriteModelForAuth(model string, auth *Auth) string {
+// RewriteModelForAuth strips the selected credential prefix from a route model.
+func RewriteModelForAuth(model string, auth *Auth) string {
 	if auth == nil || model == "" {
 		return model
 	}
@@ -748,32 +912,8 @@ func (m *Manager) applyAPIKeyModelAliasWithRouting(routing *apiKeyModelRoutingSn
 		return resolved
 	}
 
-	// Slow path: scan the same config snapshot used to compile the alias table.
-	cfg := routing.config
-	if cfg == nil {
-		cfg = &internalconfig.Config{}
-	}
-
-	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
-	upstreamModel := ""
-	switch provider {
-	case "gemini":
-		upstreamModel = resolveUpstreamModelForGeminiAPIKey(cfg, auth, requestedModel)
-	case "gemini-interactions":
-		upstreamModel = resolveUpstreamModelForInteractionsAPIKey(cfg, auth, requestedModel)
-	case "claude":
-		upstreamModel = resolveUpstreamModelForClaudeAPIKey(cfg, auth, requestedModel)
-	case "codex":
-		upstreamModel = resolveUpstreamModelForCodexAPIKey(cfg, auth, requestedModel)
-	case "xai":
-		upstreamModel = resolveUpstreamModelForXAIAPIKey(cfg, auth, requestedModel)
-	case "vertex":
-		upstreamModel = resolveUpstreamModelForVertexAPIKey(cfg, auth, requestedModel)
-	case "meta":
-		upstreamModel = resolveUpstreamModelForMetaAPIKey(cfg, auth, requestedModel)
-	default:
-		upstreamModel = resolveUpstreamModelForOpenAICompatAPIKey(cfg, auth, requestedModel)
-	}
+	// Slow path: use the same provider resolver as response-alias mapping.
+	upstreamModel := resolveModelAliasFromConfigModels(requestedModel, configuredModelAliasEntries(routing.config, auth))
 
 	// Return upstream model if found, otherwise return requested model.
 	if upstreamModel != "" {
@@ -782,180 +922,57 @@ func (m *Manager) applyAPIKeyModelAliasWithRouting(routing *apiKeyModelRoutingSn
 	return requestedModel
 }
 
-// APIKeyConfigEntry is a generic interface for API key configurations.
-type APIKeyConfigEntry interface {
-	GetAPIKey() string
-	GetBaseURL() string
-	GetPrefix() string
-	GetProxyURL() string
-}
-
-func resolveAPIKeyConfig[T APIKeyConfigEntry](entries []T, auth *Auth) *T {
-	if auth == nil || len(entries) == 0 {
-		return nil
-	}
-	attrKey, attrBase := "", ""
-	if auth.Attributes != nil {
-		attrKey = strings.TrimSpace(auth.Attributes[AttributeAPIKey])
-		attrBase = strings.TrimSpace(auth.Attributes["base_url"])
-	}
-	matchesCredentials := func(entry T) bool {
-		cfgKey := strings.TrimSpace(entry.GetAPIKey())
-		cfgBase := strings.TrimSpace(entry.GetBaseURL())
-		if attrKey != "" && attrBase != "" {
-			return strings.EqualFold(cfgKey, attrKey) && strings.EqualFold(cfgBase, attrBase)
-		}
-		if attrKey != "" {
-			return strings.EqualFold(cfgKey, attrKey) && (cfgBase == "" || strings.EqualFold(cfgBase, attrBase))
-		}
-		return attrBase != "" && strings.EqualFold(cfgBase, attrBase)
-	}
-	if auth.AuthSourceKind() == AuthSourceConfig && auth.Attributes != nil {
-		if index, errIndex := strconv.Atoi(strings.TrimSpace(auth.Attributes[AttributeConfigIndex])); errIndex == nil && index >= 0 && index < len(entries) && matchesCredentials(entries[index]) {
-			return &entries[index]
-		}
-	}
-	for i := range entries {
-		entry := entries[i]
-		if matchesCredentials(entry) && strings.EqualFold(strings.TrimSpace(entry.GetPrefix()), strings.TrimSpace(auth.Prefix)) && strings.EqualFold(strings.TrimSpace(entry.GetProxyURL()), strings.TrimSpace(auth.ProxyURL)) {
-			return &entries[i]
-		}
-	}
-	for i := range entries {
-		if matchesCredentials(entries[i]) {
-			return &entries[i]
-		}
-	}
-	if attrKey != "" {
-		for i := range entries {
-			if strings.EqualFold(strings.TrimSpace(entries[i].GetAPIKey()), attrKey) {
-				return &entries[i]
-			}
-		}
-	}
-	return nil
+func isNonConfigSourceAuth(auth *Auth) bool {
+	return auth == nil || (auth.AuthSourceKind() != "" && auth.AuthSourceKind() != AuthSourceConfig)
 }
 
 func resolveGeminiAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.GeminiKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
-	return resolveAPIKeyConfig(cfg.GeminiKey, auth)
+	return ResolveAPIKeyConfig(cfg.GeminiKey, auth)
 }
 
 func resolveInteractionsAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.GeminiKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
-	return resolveAPIKeyConfig(cfg.InteractionsKey, auth)
+	return ResolveAPIKeyConfig(cfg.InteractionsKey, auth)
 }
 
 func resolveClaudeAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.ClaudeKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
-	return resolveAPIKeyConfig(cfg.ClaudeKey, auth)
+	return ResolveAPIKeyConfig(cfg.ClaudeKey, auth)
 }
 
 func resolveCodexAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.CodexKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
-	return resolveAPIKeyConfig(cfg.CodexKey, auth)
+	return ResolveAPIKeyConfig(cfg.CodexKey, auth)
 }
 
 func resolveXAIAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.XAIKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
-	return resolveAPIKeyConfig(cfg.XAIKey, auth)
+	return ResolveAPIKeyConfig(cfg.XAIKey, auth)
 }
 
 func resolveVertexAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.VertexCompatKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
-	return resolveAPIKeyConfig(cfg.VertexCompatAPIKey, auth)
+	return ResolveAPIKeyConfig(cfg.VertexCompatAPIKey, auth)
 }
 
 func resolveMetaAPIKeyConfig(cfg *internalconfig.Config, auth *Auth) *internalconfig.MetaKey {
-	if cfg == nil {
+	if cfg == nil || isNonConfigSourceAuth(auth) {
 		return nil
 	}
-	return resolveAPIKeyConfig(cfg.MetaKey, auth)
-}
-
-func resolveUpstreamModelForGeminiAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveGeminiAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForInteractionsAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveInteractionsAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForClaudeAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveClaudeAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForCodexAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveCodexAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForXAIAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveXAIAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForVertexAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveVertexAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForMetaAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	entry := resolveMetaAPIKeyConfig(cfg, auth)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
-}
-
-func resolveUpstreamModelForOpenAICompatAPIKey(cfg *internalconfig.Config, auth *Auth, requestedModel string) string {
-	providerKey := ""
-	compatName := ""
-	if auth != nil && len(auth.Attributes) > 0 {
-		providerKey = strings.TrimSpace(auth.Attributes["provider_key"])
-		compatName = strings.TrimSpace(auth.Attributes["compat_name"])
-	}
-	if compatName == "" && !strings.EqualFold(strings.TrimSpace(auth.Provider), "openai-compatibility") {
-		return ""
-	}
-	entry := resolveOpenAICompatConfigForAuth(cfg, auth, providerKey, compatName)
-	if entry == nil {
-		return ""
-	}
-	return resolveModelAliasFromConfigModels(requestedModel, asModelAliasEntries(entry.Models))
+	return ResolveAPIKeyConfig(cfg.MetaKey, auth)
 }
 
 type apiKeyModelAliasTable map[string]map[string]string
@@ -964,55 +981,20 @@ func resolveOpenAICompatConfigForAuth(cfg *internalconfig.Config, auth *Auth, pr
 	if cfg == nil {
 		return nil
 	}
-	if auth != nil && auth.AuthSourceKind() == AuthSourceConfig && auth.Attributes != nil {
-		if index, errIndex := strconv.Atoi(strings.TrimSpace(auth.Attributes[AttributeConfigIndex])); errIndex == nil && index >= 0 && index < len(cfg.OpenAICompatibility) && !cfg.OpenAICompatibility[index].Disabled {
-			return &cfg.OpenAICompatibility[index]
+	if auth != nil && auth.AuthKind() == AuthKindAPIKey {
+		if src := auth.AuthSourceKind(); src != "" && src != AuthSourceConfig {
+			return nil
 		}
 	}
-	authProvider := ""
-	if auth != nil {
-		authProvider = auth.Provider
-	}
-	return resolveOpenAICompatConfig(cfg, providerKey, compatName, authProvider)
+	return ResolveOpenAICompatConfig(cfg.OpenAICompatibility, auth, providerKey, compatName)
 }
 
-func resolveOpenAICompatConfig(cfg *internalconfig.Config, providerKey, compatName, authProvider string) *internalconfig.OpenAICompatibility {
-	if cfg == nil {
-		return nil
-	}
-	candidates := make([]string, 0, 3)
-	if v := strings.TrimSpace(compatName); v != "" {
-		candidates = append(candidates, v)
-	}
-	if v := strings.TrimSpace(providerKey); v != "" {
-		candidates = append(candidates, v)
-	}
-	if v := strings.TrimSpace(authProvider); v != "" {
-		candidates = append(candidates, v)
-	}
-	for i := range cfg.OpenAICompatibility {
-		compat := &cfg.OpenAICompatibility[i]
-		if compat.Disabled {
-			continue
-		}
-		for _, candidate := range candidates {
-			if candidate != "" && strings.EqualFold(strings.TrimSpace(candidate), compat.Name) {
-				return compat
-			}
-		}
-	}
-	return nil
-}
-
-func asModelAliasEntries[T interface {
-	GetName() string
-	GetAlias() string
-	GetForceMapping() bool
-}](models []T) []modelAliasEntry {
+// ModelAliasEntries adapts typed provider models to the common alias resolver.
+func ModelAliasEntries[T ModelAliasEntry](models []T) []ModelAliasEntry {
 	if len(models) == 0 {
 		return nil
 	}
-	out := make([]modelAliasEntry, 0, len(models))
+	out := make([]ModelAliasEntry, 0, len(models))
 	for i := range models {
 		out = append(out, models[i])
 	}

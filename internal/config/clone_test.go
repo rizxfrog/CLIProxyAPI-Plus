@@ -51,6 +51,49 @@ func TestParseConfigBytes_AntigravityConnectionPool(t *testing.T) {
 	}
 }
 
+func TestParseConfigBytesMetaConnectionPoolFlatAndV8(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "flat",
+			yaml: "meta:\n  connection-pool:\n    enabled: true\n    idle-conn-timeout: 90s\n    max-idle-conns-per-host: 4\n",
+		},
+		{
+			name: "v8",
+			yaml: "upstream:\n  meta:\n    connection-pool:\n      enabled: true\n      idle-conn-timeout: 90s\n      max-idle-conns-per-host: 4\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, errParse := ParseConfigBytes([]byte(tc.yaml))
+			if errParse != nil {
+				t.Fatalf("ParseConfigBytes() error = %v", errParse)
+			}
+			if cfg.Meta.ConnectionPool.Enabled == nil || !*cfg.Meta.ConnectionPool.Enabled {
+				t.Fatalf("Enabled = %v, want true", cfg.Meta.ConnectionPool.Enabled)
+			}
+			if cfg.Meta.ConnectionPool.IdleConnTimeout != "90s" {
+				t.Fatalf("IdleConnTimeout = %q, want 90s", cfg.Meta.ConnectionPool.IdleConnTimeout)
+			}
+			if cfg.Meta.ConnectionPool.MaxIdleConnsPerHost == nil || *cfg.Meta.ConnectionPool.MaxIdleConnsPerHost != 4 {
+				t.Fatalf("MaxIdleConnsPerHost = %v, want 4", cfg.Meta.ConnectionPool.MaxIdleConnsPerHost)
+			}
+			cloned := cfg.CloneForRuntime()
+			*cloned.Meta.ConnectionPool.Enabled = false
+			if !*cfg.Meta.ConnectionPool.Enabled {
+				t.Fatal("CloneForRuntime() aliased Meta.ConnectionPool.Enabled pointer")
+			}
+		})
+	}
+
+	for _, bad := range []string{"0s", "-5s", "not-a-duration"} {
+		if _, errParse := ParseConfigBytes([]byte("meta:\n  connection-pool:\n    enabled: true\n    idle-conn-timeout: " + bad + "\n")); errParse == nil {
+			t.Fatalf("expected error for invalid meta.connection-pool.idle-conn-timeout %q", bad)
+		}
+	}
+}
+
 func TestCloneForRuntimeDeepCopiesConfig(t *testing.T) {
 	cfg := sampleCloneRuntimeConfig()
 
@@ -164,6 +207,20 @@ func sampleCloneRuntimeConfig() *Config {
 		},
 		AntigravitySignatureCacheEnabled: &cacheStrict,
 		AntigravitySignatureBypassStrict: &bypassStrict,
+		Antigravity: AntigravityConfig{
+			SensitiveWords:        []string{"Codex"},
+			SensitiveWordsReplace: map[string]string{"You are Codex": "You are an assistant"},
+			SensitivePatternsReplace: []SensitivePatternRule{
+				{Pattern: `(?m)^RFC 2119[^\n]*\n?`, Replacement: ""},
+			},
+		},
+		Devin: DevinConfig{
+			SensitiveWords:        []string{"DevinWord"},
+			SensitiveWordsReplace: map[string]string{"Claude Code": "Devin"},
+			SensitivePatternsReplace: []SensitivePatternRule{
+				{Pattern: `(?m)^You are omp[^\n]*\n?`, Replacement: ""},
+			},
+		},
 		GeminiKey: []GeminiKey{{
 			APIKey:         "gemini-key",
 			Models:         []GeminiModel{{Name: "gemini-upstream", Alias: "gemini-upstream-alias"}},
@@ -182,8 +239,12 @@ func sampleCloneRuntimeConfig() *Config {
 			Headers:        map[string]string{"X-Claude": "one"},
 			ExcludedModels: []string{"claude-hidden"},
 			Cloak: &CloakConfig{
-				SensitiveWords: []string{"secret"},
-				CacheUserID:    &cacheUserID,
+				SensitiveWords:        []string{"secret"},
+				SensitiveWordsReplace: map[string]string{"Claude Code": "Claude"},
+				SensitivePatternsReplace: []SensitivePatternRule{
+					{Pattern: `Claude\s+Code`, Replacement: "Claude"},
+				},
+				CacheUserID: &cacheUserID,
 			},
 		}},
 		OpenAICompatibility: []OpenAICompatibility{{
@@ -364,5 +425,131 @@ func TestParseConfigBytes_ProxyConnectionPool(t *testing.T) {
 	*clone.CodexKey[0].ConnectionPool.Enabled = false
 	if !*cfg.CodexKey[0].ConnectionPool.Enabled {
 		t.Fatal("clone shares enabled pointer")
+	}
+}
+
+func TestV8Validate_SensitiveWordsReplace(t *testing.T) {
+	v8YAML := []byte(`config-version: 8
+oauth:
+  providers:
+    antigravity:
+      sensitive-words:
+        - "Codex"
+      sensitive-words-replace:
+        "You are Codex, an agent based on GPT-5.": "You are a helpful coding assistant."
+    devin:
+      sensitive-words:
+        - "API"
+      sensitive-words-replace:
+        "Claude Code": "Devin Assistant"
+api-keys:
+  claude:
+    - name: claude-1
+      keys:
+        - api-key: sk-ant-test
+          cloak:
+            sensitive-words:
+              - "proxy"
+            sensitive-words-replace:
+              "Claude Code": "Claude"
+`)
+	if err := ValidateV8Config(v8YAML); err != nil {
+		t.Fatalf("ValidateV8Config() error = %v", err)
+	}
+	cfg, errParse := ParseConfigBytes(v8YAML)
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	if got := cfg.Antigravity.SensitiveWordsReplace["You are Codex, an agent based on GPT-5."]; got != "You are a helpful coding assistant." {
+		t.Fatalf("Antigravity.SensitiveWordsReplace = %#v", cfg.Antigravity.SensitiveWordsReplace)
+	}
+	if got := cfg.Devin.SensitiveWordsReplace["Claude Code"]; got != "Devin Assistant" {
+		t.Fatalf("Devin.SensitiveWordsReplace = %#v", cfg.Devin.SensitiveWordsReplace)
+	}
+	if len(cfg.ClaudeKey) != 1 || cfg.ClaudeKey[0].Cloak == nil || cfg.ClaudeKey[0].Cloak.SensitiveWordsReplace["Claude Code"] != "Claude" {
+		t.Fatalf("ClaudeKey[0].Cloak = %#v", cfg.ClaudeKey)
+	}
+}
+
+func TestV8Validate_SensitivePatternsReplaceAndInvalidDrop(t *testing.T) {
+	v8YAML := []byte(`config-version: 8
+oauth:
+  providers:
+    antigravity:
+      sensitive-patterns-replace:
+        - pattern: '(?m)^RFC 2119[^\n]*\n?'
+          replacement: ""
+        - pattern: '[invalid'
+          replacement: "ignored"
+    devin:
+      sensitive-patterns-replace:
+        - pattern: '(?m)^You are omp[^\n]*\n?'
+          replacement: ""
+api-keys:
+  claude:
+    - name: claude-1
+      keys:
+        - api-key: sk-ant-test
+          cloak:
+            sensitive-patterns-replace:
+              - pattern: 'Claude\s+Code'
+                replacement: "Claude"
+`)
+	if err := ValidateV8Config(v8YAML); err != nil {
+		t.Fatalf("ValidateV8Config() error = %v", err)
+	}
+	cfg, errParse := ParseConfigBytes(v8YAML)
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	if len(cfg.Antigravity.SensitivePatternsReplace) != 1 || cfg.Antigravity.SensitivePatternsReplace[0].Pattern != `(?m)^RFC 2119[^\n]*\n?` || cfg.Antigravity.SensitivePatternsReplace[0].Replacement != "" {
+		t.Fatalf("Antigravity.SensitivePatternsReplace = %#v", cfg.Antigravity.SensitivePatternsReplace)
+	}
+	if len(cfg.Devin.SensitivePatternsReplace) != 1 || cfg.Devin.SensitivePatternsReplace[0].Pattern != `(?m)^You are omp[^\n]*\n?` {
+		t.Fatalf("Devin.SensitivePatternsReplace = %#v", cfg.Devin.SensitivePatternsReplace)
+	}
+	if len(cfg.ClaudeKey) != 1 || cfg.ClaudeKey[0].Cloak == nil || len(cfg.ClaudeKey[0].Cloak.SensitivePatternsReplace) != 1 || cfg.ClaudeKey[0].Cloak.SensitivePatternsReplace[0].Replacement != "Claude" {
+		t.Fatalf("ClaudeKey[0].Cloak.SensitivePatternsReplace = %#v", cfg.ClaudeKey)
+	}
+}
+
+func TestV8Validate_DevinModelLevelCooling(t *testing.T) {
+	v8YAML := []byte(`config-version: 8
+oauth:
+  providers:
+    devin:
+      model-level-cooling: true
+`)
+	if err := ValidateV8Config(v8YAML); err != nil {
+		t.Fatalf("ValidateV8Config() error = %v", err)
+	}
+	cfg, errParse := ParseConfigBytes(v8YAML)
+	if errParse != nil {
+		t.Fatalf("ParseConfigBytes() error = %v", errParse)
+	}
+	if !cfg.Devin.ModelLevelCooling {
+		t.Fatal("cfg.Devin.ModelLevelCooling = false, want true")
+	}
+	if cloned := cfg.CloneForRuntime(); cloned == nil || !cloned.Devin.ModelLevelCooling {
+		t.Fatalf("CloneForRuntime().Devin.ModelLevelCooling = false, want true")
+	}
+
+	legacyYAML := []byte(`devin:
+  model-level-cooling: true
+`)
+	legacyCfg, errLegacy := ParseConfigBytes(legacyYAML)
+	if errLegacy != nil {
+		t.Fatalf("ParseConfigBytes(legacy) error = %v", errLegacy)
+	}
+	if !legacyCfg.Devin.ModelLevelCooling {
+		t.Fatal("legacyCfg.Devin.ModelLevelCooling = false, want true")
+	}
+
+	defaultCfg, errDefault := ParseConfigBytes([]byte("config-version: 8\n"))
+	if errDefault != nil {
+		t.Fatalf("ParseConfigBytes(default) error = %v", errDefault)
+	}
+	if defaultCfg.Devin.ModelLevelCooling {
+		t.Fatal("defaultCfg.Devin.ModelLevelCooling = true, want false")
 	}
 }

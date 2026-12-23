@@ -5,7 +5,7 @@ package handlers
 
 import (
 	"bytes"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -14,9 +14,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
@@ -49,6 +51,9 @@ type ErrorDetail struct {
 	// Code is a short code identifying the error, if applicable.
 	Code string `json:"code,omitempty"`
 
+	// AppealURL optionally carries an operator-facing appeal URL for terminal account suspensions.
+	AppealURL string `json:"appeal_url,omitempty"`
+
 	// Retryable optionally indicates whether a retry might fix the issue automatically.
 	Retryable *bool `json:"retryable,omitempty"`
 }
@@ -56,8 +61,9 @@ type ErrorDetail struct {
 const idempotencyKeyMetadataKey = "idempotency_key"
 
 const (
-	defaultStreamingKeepAliveSeconds = 0
-	defaultStreamingBootstrapRetries = 0
+	defaultStreamingKeepAliveSeconds   = 0
+	defaultStreamingBootstrapRetries   = 0
+	defaultContinuityKeepAliveInterval = 10 * time.Second
 	// Stream interceptor history is intentionally bounded and not configurable in the first SDK surface.
 	maxStreamInterceptorHistoryChunks = 64
 	maxStreamInterceptorHistoryBytes  = 1 << 20
@@ -74,11 +80,28 @@ func BuildErrorResponseBody(status int, errText string) []byte {
 // preserving structured classifications (such as terminal upstream auth failures and retryable flags)
 // present in err.
 func BuildErrorResponseBodyWithError(status int, errText string, err error) []byte {
+	return buildErrorResponseBodyWithError(status, errText, err, false)
+}
+
+func extractJSONErrorMessage(raw string) string {
+	if msg := strings.TrimSpace(ojson.Get(raw, "error.message").String()); msg != "" {
+		return msg
+	}
+	if msg := strings.TrimSpace(ojson.Get(raw, "message").String()); msg != "" {
+		return msg
+	}
+	return ""
+}
+
+func buildErrorResponseBodyWithError(status int, errText string, err error, forceRebuildJSON bool) []byte {
 	if status <= 0 {
 		status = http.StatusInternalServerError
 	}
 	if strings.TrimSpace(errText) == "" {
 		errText = http.StatusText(status)
+		if errText == "" {
+			errText = fmt.Sprintf("HTTP %d", status)
+		}
 	}
 
 	trimmed := strings.TrimSpace(errText)
@@ -86,15 +109,8 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	if coreauth.IsTerminalAuthError(err) {
 		message := errText
 		if trimmed != "" && json.Valid([]byte(trimmed)) {
-			var parsed map[string]any
-			if errUnmarshal := json.Unmarshal([]byte(trimmed), &parsed); errUnmarshal == nil {
-				if msg, ok := parsed["message"].(string); ok && msg != "" {
-					message = msg
-				} else if errMap, ok := parsed["error"].(map[string]any); ok {
-					if msg, ok := errMap["message"].(string); ok && msg != "" {
-						message = msg
-					}
-				}
+			if extracted := extractJSONErrorMessage(trimmed); extracted != "" {
+				message = extracted
 			}
 		}
 		r := false
@@ -113,11 +129,68 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	}
 
 	if trimmed != "" && json.Valid([]byte(trimmed)) {
-		var compact bytes.Buffer
-		if errCompact := json.Compact(&compact, []byte(trimmed)); errCompact == nil {
-			return compact.Bytes()
+		if !forceRebuildJSON {
+			var compact bytes.Buffer
+			if errCompact := json.Compact(&compact, []byte(trimmed)); errCompact == nil {
+				return compact.Bytes()
+			}
+			return []byte(trimmed)
 		}
-		return []byte(trimmed)
+		if extracted := extractJSONErrorMessage(trimmed); extracted != "" {
+			errText = extracted
+		} else if err != nil {
+			if fallback := strings.TrimSpace(err.Error()); fallback != "" && !json.Valid([]byte(fallback)) {
+				errText = fallback
+			} else if statusText := http.StatusText(status); statusText != "" {
+				errText = statusText
+			} else {
+				errText = fmt.Sprintf("HTTP %d", status)
+			}
+		} else if statusText := http.StatusText(status); statusText != "" {
+			errText = statusText
+		} else {
+			errText = fmt.Sprintf("HTTP %d", status)
+		}
+	}
+
+	if coreauth.IsTOSViolationError(err) {
+		message := util.RedactCredentialSecrets(errText)
+		appealURL, _ := coreauth.TOSAppealMetadata(err)
+		appealURL = strings.TrimSpace(util.RedactCredentialSecrets(appealURL))
+		if appealURL != "" && !strings.Contains(message, appealURL) {
+			message = message + " (appeal: " + appealURL + ")"
+		}
+		r := false
+		payload, errMarshal := json.Marshal(ErrorResponse{
+			Error: ErrorDetail{
+				Message:   message,
+				Type:      "permission_error",
+				Code:      "tos_violation",
+				AppealURL: appealURL,
+				Retryable: &r,
+			},
+		})
+		if errMarshal != nil {
+			return []byte(fmt.Sprintf(`{"error":{"message":%q,"type":"permission_error","code":"tos_violation","retryable":false}}`, message))
+		}
+		return payload
+	}
+
+	var authErr *coreauth.Error
+	if errors.As(err, &authErr) && authErr != nil && strings.EqualFold(strings.TrimSpace(authErr.Code), "session_auth_unavailable") {
+		r := authErr.Retryable
+		payload, errMarshal := json.Marshal(ErrorResponse{
+			Error: ErrorDetail{
+				Message:   errText,
+				Type:      "server_error",
+				Code:      "session_auth_unavailable",
+				Retryable: &r,
+			},
+		})
+		if errMarshal != nil {
+			return []byte(fmt.Sprintf(`{"error":{"message":%q,"type":"server_error","code":"session_auth_unavailable","retryable":%t}}`, errText, r))
+		}
+		return payload
 	}
 
 	errType := "invalid_request_error"
@@ -128,7 +201,13 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 		code = "invalid_api_key"
 	case http.StatusForbidden:
 		errType = "permission_error"
-		code = "insufficient_quota"
+		if clienterror.IsDevinContentPolicyError(status, err) || clienterror.IsDevinContentPolicyText(errText) ||
+			clienterror.IsCloudflareSignatureBlock(status, err) || clienterror.IsCloudflareSignatureBlockText(errText) ||
+			(authErr != nil && clienterror.IsCloudflareSignatureBlockText(authErr.Message)) {
+			code = "unauthorized_client"
+		} else {
+			code = "insufficient_quota"
+		}
 	case http.StatusTooManyRequests:
 		errType = "rate_limit_error"
 		code = "rate_limit_exceeded"
@@ -158,9 +237,21 @@ func BuildErrorResponseBodyWithError(status int, errText string, err error) []by
 	return payload
 }
 
-var streamingKeepAliveTickerFactory = func(interval time.Duration) (<-chan time.Time, func()) {
+var streamingKeepAliveTickerFactory func(interval time.Duration) (<-chan time.Time, func())
+var streamingKeepAliveTickerWithResetFactory func(interval time.Duration) (<-chan time.Time, func(), func())
+var continuityKeepAliveTickerFactory func(interval time.Duration) (<-chan time.Time, func())
+var continuityKeepAliveIntervalOverride time.Duration
+
+func defaultStreamingKeepAliveTickerWithReset(interval time.Duration) (<-chan time.Time, func(), func()) {
 	ticker := time.NewTicker(interval)
-	return ticker.C, ticker.Stop
+	reset := func() {
+		ticker.Reset(interval)
+		select {
+		case <-ticker.C:
+		default:
+		}
+	}
+	return ticker.C, ticker.Stop, reset
 }
 
 // StreamingKeepAliveInterval returns the streaming keep-alive interval for this server (SSE heartbeats and WebSocket Ping frames).
@@ -182,13 +273,27 @@ func StreamingSendKeepAliveBeforeFT(cfg *config.SDKConfig) bool {
 	return cfg != nil && cfg.Streaming.SendKeepAliveBeforeFT && StreamingKeepAliveInterval(cfg) > 0
 }
 
+// NewStreamingKeepAliveTickerWithReset returns a ticker channel, a stop function, and a reset function
+// for streaming keep-alives. When interval <= 0, it returns a nil channel and no-op functions.
+func NewStreamingKeepAliveTickerWithReset(interval time.Duration) (<-chan time.Time, func(), func()) {
+	if interval <= 0 {
+		return nil, func() {}, func() {}
+	}
+	if streamingKeepAliveTickerWithResetFactory != nil {
+		return streamingKeepAliveTickerWithResetFactory(interval)
+	}
+	if streamingKeepAliveTickerFactory != nil {
+		keepAliveC, stop := streamingKeepAliveTickerFactory(interval)
+		return keepAliveC, stop, func() {}
+	}
+	return defaultStreamingKeepAliveTickerWithReset(interval)
+}
+
 // NewStreamingKeepAliveTicker returns a ticker channel and a stop function for streaming keep-alives.
 // When interval <= 0, it returns a nil channel and a no-op stop function.
 func NewStreamingKeepAliveTicker(interval time.Duration) (<-chan time.Time, func()) {
-	if interval <= 0 {
-		return nil, func() {}
-	}
-	return streamingKeepAliveTickerFactory(interval)
+	keepAliveC, stop, _ := NewStreamingKeepAliveTickerWithReset(interval)
+	return keepAliveC, stop
 }
 
 // NewPreFirstTokenKeepAliveTicker returns a ticker channel and a stop function for pre-first-token SSE keep-alives.
@@ -200,6 +305,48 @@ func NewPreFirstTokenKeepAliveTicker(cfg *config.SDKConfig) (<-chan time.Time, f
 	return NewStreamingKeepAliveTicker(StreamingKeepAliveInterval(cfg))
 }
 
+// ContinuityKeepAliveInterval returns the keep-alive interval used only while a
+// bounded scheduler continuity wait is active.
+func ContinuityKeepAliveInterval(cfg *config.SDKConfig) time.Duration {
+	if continuityKeepAliveIntervalOverride > 0 {
+		return continuityKeepAliveIntervalOverride
+	}
+	if interval := StreamingKeepAliveInterval(cfg); interval > 0 {
+		return interval
+	}
+	return defaultContinuityKeepAliveInterval
+}
+
+// NewContinuityKeepAliveTicker returns a ticker channel and stop function for wait-only continuity keep-alives.
+func NewContinuityKeepAliveTicker(cfg *config.SDKConfig) (<-chan time.Time, func()) {
+	interval := ContinuityKeepAliveInterval(cfg)
+	if interval <= 0 {
+		return nil, func() {}
+	}
+	if continuityKeepAliveTickerFactory != nil {
+		return continuityKeepAliveTickerFactory(interval)
+	}
+	return NewStreamingKeepAliveTicker(interval)
+}
+
+// SetContinuityKeepAliveTickerFactoryForTest overrides the wait-only continuity ticker factory for tests.
+func SetContinuityKeepAliveTickerFactoryForTest(factory func(interval time.Duration) (<-chan time.Time, func())) func() {
+	prev := continuityKeepAliveTickerFactory
+	continuityKeepAliveTickerFactory = factory
+	return func() {
+		continuityKeepAliveTickerFactory = prev
+	}
+}
+
+// SetContinuityKeepAliveIntervalForTest overrides the continuity wait keep-alive interval for tests.
+func SetContinuityKeepAliveIntervalForTest(interval time.Duration) func() {
+	prev := continuityKeepAliveIntervalOverride
+	continuityKeepAliveIntervalOverride = interval
+	return func() {
+		continuityKeepAliveIntervalOverride = prev
+	}
+}
+
 // SetStreamingKeepAliveTickerFactoryForTest overrides the keep-alive ticker factory for deterministic tests
 // and returns a restore function.
 func SetStreamingKeepAliveTickerFactoryForTest(factory func(interval time.Duration) (<-chan time.Time, func())) func() {
@@ -209,6 +356,18 @@ func SetStreamingKeepAliveTickerFactoryForTest(factory func(interval time.Durati
 	}
 	return func() {
 		streamingKeepAliveTickerFactory = prev
+	}
+}
+
+// SetStreamingKeepAliveTickerWithResetFactoryForTest overrides the keep-alive ticker-with-reset factory
+// for deterministic tests and returns a restore function.
+func SetStreamingKeepAliveTickerWithResetFactoryForTest(factory func(interval time.Duration) (<-chan time.Time, func(), func())) func() {
+	prev := streamingKeepAliveTickerWithResetFactory
+	if factory != nil {
+		streamingKeepAliveTickerWithResetFactory = factory
+	}
+	return func() {
+		streamingKeepAliveTickerWithResetFactory = prev
 	}
 }
 
@@ -276,6 +435,9 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	if pinnedAuthID := pinnedAuthIDFromContext(ctx); pinnedAuthID != "" {
 		meta[coreexecutor.PinnedAuthMetadataKey] = pinnedAuthID
 	}
+	if excludedAuthIDs := excludedAuthIDsFromContext(ctx); len(excludedAuthIDs) > 0 {
+		meta[coreexecutor.ExcludedAuthIDsMetadataKey] = excludedAuthIDs
+	}
 	if selectedCallback := selectedAuthIDCallbackFromContext(ctx); selectedCallback != nil {
 		meta[coreexecutor.SelectedAuthCallbackMetadataKey] = selectedCallback
 	}
@@ -295,6 +457,12 @@ func requestExecutionMetadata(ctx context.Context) map[string]any {
 	}
 	if disallowFreeAuthFromContext(ctx) {
 		meta[coreexecutor.DisallowFreeAuthMetadataKey] = true
+	}
+	if requireImageGen, globalDisabledAll := imageGenerationEligibilityFromContext(ctx); requireImageGen {
+		meta[coreexecutor.RequireImageGenerationMetadataKey] = true
+		if globalDisabledAll {
+			meta[coreexecutor.GlobalDisableImageGenerationAllMetadataKey] = true
+		}
 	}
 	return meta
 }
@@ -480,6 +648,15 @@ func (h *BaseAPIHandler) UpdateClients(cfg *config.SDKConfig) {
 	h.runtimeMu.Unlock()
 }
 
+// HasSchedulerContinuity reports whether the configured auth manager has an active
+// plugin scheduler supporting bounded Codex continuity.
+func (h *BaseAPIHandler) HasSchedulerContinuity() bool {
+	if h == nil || h.AuthManager == nil {
+		return false
+	}
+	return h.AuthManager.HasSchedulerContinuity()
+}
+
 // CurrentConfig returns the current application configuration snapshot.
 func (h *BaseAPIHandler) CurrentConfig() *config.SDKConfig {
 	if h == nil {
@@ -599,6 +776,14 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 
 	if requestCtx != nil {
 		parentCtx = httptransport.InheritDecorator(parentCtx, requestCtx)
+		parentCtx = logging.InheritDeferredCapture(parentCtx, requestCtx)
+	}
+	if c != nil && logging.DeferredAPICaptureFromContext(parentCtx) == nil && !logging.DeferredAPIRequestCaptureDisabled(parentCtx) {
+		if value, exists := c.Get(logging.DeferredAPIResponseContextKey); exists {
+			if capture, ok := value.(*logging.DeferredAPICapture); ok && capture != nil {
+				parentCtx = logging.WithDeferredAPICapture(parentCtx, capture)
+			}
+		}
 	}
 	if requestCtx != nil && logging.GetRequestID(parentCtx) == "" {
 		if requestID := logging.GetRequestID(requestCtx); requestID != "" {
@@ -653,6 +838,9 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 	}
 	newCtx = context.WithValue(newCtx, "gin", c)
 	newCtx = coreusage.CaptureIdentity(newCtx)
+	if cfg := h.CurrentConfig(); cfg != nil {
+		newCtx = coreauth.WithCodexExtraUserAgents(newCtx, cfg.Client.Codex.ExtraUserAgents)
+	}
 	newCtx = coreauth.WithCodexClientRequest(newCtx, coreauth.IsCodexClientRequest(newCtx))
 	newCtx = context.WithValue(newCtx, "handler", handler)
 	return newCtx, func(params ...interface{}) {
@@ -752,9 +940,13 @@ func (h *BaseAPIHandler) StartNonStreamingKeepAlive(c *gin.Context, ctx context.
 	}
 }
 
-// appendAPIResponse preserves any previously captured API response and appends new data.
+// appendAPIResponse records handler fallback data only when executor capture is unavailable.
 func appendAPIResponse(c *gin.Context, data []byte) {
 	if c == nil || len(data) == 0 {
+		return
+	}
+	// Handler payloads are translated or synthesized; never append them to executor capture.
+	if captured, _ := c.Get(logging.APIResponseCapturedContextKey); captured == true {
 		return
 	}
 

@@ -31,15 +31,21 @@ import (
 // Returns:
 //   - []byte: The transformed request data in OpenAI Responses API format
 func ConvertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
-	return convertOpenAIRequestToCodex(modelName, inputRawJSON, stream)
-
+	return convertOpenAIRequestToResponses(modelName, inputRawJSON, stream, true)
 }
 
-// convertOpenAIRequestToCodex also reports a file or audio part Responses cannot
-// receive when it leaves a user turn with nothing to send.
-func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+// ConvertOpenAIRequestToResponses converts to standard Responses without Codex defaults.
+func ConvertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stream bool) ([]byte, error) {
+	return convertOpenAIRequestToResponses(modelName, inputRawJSON, stream, false)
+}
+
+// convertOpenAIRequestToResponses also rejects unsupported video_url parts in
+// user turns (even alongside sendable text) and reports a file or audio part
+// Responses cannot receive when it leaves a user turn with nothing to send.
+func convertOpenAIRequestToResponses(modelName string, inputRawJSON []byte, stream, codex bool) ([]byte, error) {
 	rawJSON := inputRawJSON
 	var drops translatorcommon.UserTurnDrops
+	var unsupportedPartErr error
 	root := util.ParseGJSONBytesNoCopy(rawJSON)
 	tools := root.Get("tools")
 	toolResults := tools.Array()
@@ -57,19 +63,24 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 	}
 
 	// Map reasoning effort
-	if v := root.Get("reasoning_effort"); v.Exists() {
-		_ = outDoc.Set("reasoning.effort", v.Value())
-	} else {
+	if v := root.Get("reasoning_effort"); v.Type == ojson.String && strings.TrimSpace(v.String()) != "" {
+		_ = outDoc.Set("reasoning.effort", strings.TrimSpace(v.String()))
+	} else if codex {
 		_ = outDoc.Set("reasoning.effort", "medium")
 	}
-	if serviceTier := normalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
-		_ = outDoc.Set("service_tier", serviceTier)
+	if codex {
+		if serviceTier := translatorcommon.NormalizeCodexServiceTier(root.Get("service_tier")); serviceTier != "" {
+			_ = outDoc.Set("service_tier", serviceTier)
+		}
+		_ = outDoc.Set("parallel_tool_calls", root.Get("parallel_tool_calls").Type != ojson.False)
+		_ = outDoc.Set("include", []string{"reasoning.encrypted_content"})
+	} else {
+		for _, key := range []string{"temperature", "top_p", "service_tier", "parallel_tool_calls", "store"} {
+			if value := root.Get(key); value.Exists() {
+				_ = outDoc.SetRawBytes(key, []byte(value.Raw))
+			}
+		}
 	}
-	_ = outDoc.Set("parallel_tool_calls", root.Get("parallel_tool_calls").Type != ojson.False)
-	// OpenAI documents reasoning summaries as explicit opt-in output. Leave
-	// reasoning.summary to the source request's canonical summary intent instead
-	// of coupling it to reasoning effort.
-	_ = outDoc.Set("include", []string{"reasoning.encrypted_content"})
 
 	// Model
 	_ = outDoc.Set("model", modelName)
@@ -85,7 +96,7 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 				case "function":
 					functionToolNames[tool.Get("function.name").String()] = struct{}{}
 				case "custom":
-					customToolNames[tool.Get("name").String()] = struct{}{}
+					customToolNames[customToolDefinition(tool).Get("name").String()] = struct{}{}
 				}
 			}
 			// A normalized function envelope cannot disambiguate declarations that share a name.
@@ -131,13 +142,70 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 		callType     string
 		consumed     bool
 	}
-	var pendingToolCalls []pendingToolCall
-	ambiguousToolCallIDs := map[string]struct{}{}
+	var batchPendingToolCalls []*pendingToolCall
+	var batchAmbiguousToolCallIDs map[string]struct{}
+	explicitPendingBySourceID := map[string]*pendingToolCall{}
+	explicitPendingByCallID := map[string]*pendingToolCall{}
+	ambiguousExplicitIDs := map[string]struct{}{}
+	usedCallIDs := map[string]struct{}{}
+
+	removeExplicitPending := func(call *pendingToolCall) {
+		if call == nil {
+			return
+		}
+		if call.sourceCallID != "" && explicitPendingBySourceID[call.sourceCallID] == call {
+			delete(explicitPendingBySourceID, call.sourceCallID)
+		}
+		if call.callID != "" && explicitPendingByCallID[call.callID] == call {
+			delete(explicitPendingByCallID, call.callID)
+		}
+	}
+	markExplicitIDAmbiguous := func(sourceID, callID string) {
+		if sourceID != "" {
+			if prev := explicitPendingBySourceID[sourceID]; prev != nil {
+				if prev.callID != "" {
+					ambiguousExplicitIDs[prev.callID] = struct{}{}
+				}
+				removeExplicitPending(prev)
+			}
+			ambiguousExplicitIDs[sourceID] = struct{}{}
+		}
+		if callID != "" {
+			if prev := explicitPendingByCallID[callID]; prev != nil {
+				if prev.sourceCallID != "" {
+					ambiguousExplicitIDs[prev.sourceCallID] = struct{}{}
+				}
+				removeExplicitPending(prev)
+			}
+			ambiguousExplicitIDs[callID] = struct{}{}
+		}
+	}
 
 	// Build input from messages, handling all message types including tool calls
 	inputItems := translatorcommon.NewRawArrayItems(messages.Get("#").Int())
 	if messages.IsArray() {
 		arr := messages.Array()
+		// Reserve all explicit client tool call IDs across the request before
+		// shortening or synthesizing IDs so earlier batches cannot collide with
+		// legal IDs declared in later batches.
+		for _, msg := range arr {
+			if msg.Get("role").String() != "assistant" {
+				continue
+			}
+			toolCalls := msg.Get("tool_calls")
+			if !toolCalls.Exists() || !toolCalls.IsArray() {
+				continue
+			}
+			for _, tc := range toolCalls.Array() {
+				tcType := tc.Get("type").String()
+				if tcType != "function" && tcType != "custom" {
+					continue
+				}
+				if id := tc.Get("id").String(); id != "" {
+					usedCallIDs[id] = struct{}{}
+				}
+			}
+		}
 		for i := 0; i < len(arr); i++ {
 			m := arr[i]
 			role := m.Get("role").String()
@@ -146,27 +214,46 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 			case "tool":
 				// Handle tool response messages as top-level tool call output objects.
 				toolCallID := m.Get("tool_call_id").String()
-				if _, ambiguous := ambiguousToolCallIDs[toolCallID]; toolCallID != "" && ambiguous {
-					continue
-				}
-
-				pendingIndex := -1
-				for index := range pendingToolCalls {
-					pendingCall := &pendingToolCalls[index]
-					if pendingCall.consumed {
+				var pendingCall *pendingToolCall
+				if toolCallID == "" {
+					for _, candidate := range batchPendingToolCalls {
+						if !candidate.consumed {
+							pendingCall = candidate
+							break
+						}
+					}
+				} else {
+					if _, ambiguous := batchAmbiguousToolCallIDs[toolCallID]; ambiguous {
 						continue
 					}
-					if toolCallID == "" || pendingCall.sourceCallID == toolCallID || pendingCall.callID == toolCallID {
-						pendingIndex = index
-						break
+					// Match within the current batch first to preserve batch-local
+					// semantics (including synthesized missing IDs).
+					for _, candidate := range batchPendingToolCalls {
+						if candidate.consumed {
+							continue
+						}
+						if candidate.sourceCallID == toolCallID || candidate.callID == toolCallID {
+							pendingCall = candidate
+							break
+						}
+					}
+					// Fall back to unambiguous unresolved explicit calls from earlier turns.
+					if pendingCall == nil {
+						if _, ambiguous := ambiguousExplicitIDs[toolCallID]; !ambiguous {
+							if candidate := explicitPendingBySourceID[toolCallID]; candidate != nil && !candidate.consumed {
+								pendingCall = candidate
+							} else if candidate := explicitPendingByCallID[toolCallID]; candidate != nil && !candidate.consumed {
+								pendingCall = candidate
+							}
+						}
 					}
 				}
 
-				if pendingIndex < 0 {
+				if pendingCall == nil {
 					continue
 				}
-				pendingCall := &pendingToolCalls[pendingIndex]
 				pendingCall.consumed = true
+				removeExplicitPending(pendingCall)
 				toolCallID = pendingCall.callID
 				outputType := "function_call_output"
 				if pendingCall.callType == "custom" {
@@ -180,9 +267,10 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 				inputItems = append(inputItems, toolOutputDoc.Bytes())
 
 			default:
-				// A new conversational message starts a new tool-call batch.
-				pendingToolCalls = nil
-				ambiguousToolCallIDs = map[string]struct{}{}
+				// A new conversational message closes the batch-scoped fallback window
+				// while preserving unambiguous unresolved explicit tool calls across turns.
+				batchPendingToolCalls = nil
+				batchAmbiguousToolCallIDs = nil
 
 				// Handle regular messages
 				msgDoc := ojson.NewDocString(`{}`)
@@ -253,11 +341,10 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 								audioData := it.Get("input_audio.data").String()
 								audioFormat := it.Get("input_audio.format").String()
 								if audioData != "" {
-									partDoc := ojson.NewDocString(`{}`)
-									_ = partDoc.Set("type", "input_audio")
-									_ = partDoc.Set("data", audioData)
+									partDoc := ojson.NewDocString(`{"type":"input_audio","input_audio":{"data":""}}`)
+									_ = partDoc.Set("input_audio.data", audioData)
 									if audioFormat != "" {
-										_ = partDoc.Set("format", audioFormat)
+										_ = partDoc.Set("input_audio.format", audioFormat)
 									}
 									contentItems = append(contentItems, partDoc.Bytes())
 									turnSendable++
@@ -265,11 +352,18 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 									drops.Drop(t)
 								}
 							}
+						case "video_url":
+							if role == "user" && unsupportedPartErr == nil {
+								unsupportedPartErr = &translatorcommon.UnsupportedPartError{Type: t}
+							}
 						}
 					}
 				}
 				if role == "user" {
 					drops.EndTurn(turnSendable)
+					if unsupportedPartErr == nil {
+						unsupportedPartErr = drops.Err()
+					}
 				}
 
 				// Don't emit empty assistant messages when only tool_calls
@@ -286,7 +380,6 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 					if toolCalls.Exists() && toolCalls.IsArray() {
 						toolCallsArr := toolCalls.Array()
 						callIDCounts := map[string]int{}
-						usedCallIDs := map[string]struct{}{}
 						for _, tc := range toolCallsArr {
 							_, _, _, valid := resolveToolCall(tc)
 							callID := tc.Get("id").String()
@@ -297,7 +390,13 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 						}
 						for callID, count := range callIDCounts {
 							if count > 1 {
-								ambiguousToolCallIDs[callID] = struct{}{}
+								if batchAmbiguousToolCallIDs == nil {
+									batchAmbiguousToolCallIDs = map[string]struct{}{}
+								}
+								batchAmbiguousToolCallIDs[callID] = struct{}{}
+								if explicitPendingBySourceID[callID] != nil || explicitPendingByCallID[callID] != nil {
+									markExplicitIDAmbiguous(callID, callID)
+								}
 							}
 						}
 
@@ -308,7 +407,7 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 								continue
 							}
 							sourceCallID := tc.Get("id").String()
-							if _, ambiguous := ambiguousToolCallIDs[sourceCallID]; sourceCallID != "" && ambiguous {
+							if _, ambiguous := batchAmbiguousToolCallIDs[sourceCallID]; sourceCallID != "" && ambiguous {
 								continue
 							}
 							callID := sourceCallID
@@ -334,11 +433,22 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 								usedCallIDs[shortID] = struct{}{}
 								callID = shortID
 							}
-							pendingToolCalls = append(pendingToolCalls, pendingToolCall{
+							pendingCall := &pendingToolCall{
 								callID:       callID,
 								sourceCallID: sourceCallID,
 								callType:     toolCallType,
-							})
+							}
+							batchPendingToolCalls = append(batchPendingToolCalls, pendingCall)
+							if sourceCallID != "" {
+								_, sourceAmbiguous := ambiguousExplicitIDs[sourceCallID]
+								_, callAmbiguous := ambiguousExplicitIDs[callID]
+								if sourceAmbiguous || callAmbiguous || explicitPendingBySourceID[sourceCallID] != nil || explicitPendingByCallID[callID] != nil {
+									markExplicitIDAmbiguous(sourceCallID, callID)
+								} else {
+									explicitPendingBySourceID[sourceCallID] = pendingCall
+									explicitPendingByCallID[callID] = pendingCall
+								}
+							}
 
 							switch toolCallType {
 							case "function":
@@ -401,19 +511,13 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 				}
 			}
 		}
-
-		// Map verbosity if provided
-		if text.Exists() {
-			if v := text.Get("verbosity"); v.Exists() {
-				_ = outDoc.Set("text.verbosity", v.Value())
-			}
-		}
-	} else if text.Exists() {
-		// If only text.verbosity present (no response_format), map verbosity
-		if v := text.Get("verbosity"); v.Exists() {
-			_ = outDoc.SetRawBytes("text", []byte(`{}`))
-			_ = outDoc.Set("text.verbosity", v.Value())
-		}
+	}
+	verbosity := text.Get("verbosity")
+	if !codex && !verbosity.Exists() {
+		verbosity = root.Get("verbosity")
+	}
+	if verbosity.Exists() {
+		_ = outDoc.SetRaw("text.verbosity", verbosity.Raw)
 	}
 
 	// Map tools (flatten function fields)
@@ -424,15 +528,21 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 			t := arr[i]
 			toolType := t.Get("type").String()
 			if toolType == "custom" {
-				item := []byte(t.Raw)
-				name := t.Get("name").String()
+				definition := customToolDefinition(t)
+				itemDoc := ojson.NewDocString(definition.Raw)
+				_ = itemDoc.Set("type", "custom")
+				if grammar := definition.Get("format.grammar"); definition.Get("format.type").String() == "grammar" && grammar.IsObject() {
+					_ = itemDoc.SetRaw("format", grammar.Raw)
+					_ = itemDoc.Set("format.type", "grammar")
+				}
+				name := definition.Get("name").String()
 				if short, ok := originalToolNameMap[name]; ok {
 					name = short
 				} else {
 					name = shortenNameIfNeeded(name)
 				}
-				item, _ = ojson.SetBytes(item, "name", name)
-				toolItems = append(toolItems, item)
+				_ = itemDoc.Set("name", name)
+				toolItems = append(toolItems, itemDoc.Bytes())
 				continue
 			}
 
@@ -487,7 +597,7 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 		case tc.IsObject():
 			tcType := tc.Get("type").String()
 			if tcType == "function" || tcType == "custom" {
-				name := tc.Get("name").String()
+				name := customToolDefinition(tc).Get("name").String()
 				if tcType == "function" {
 					name = tc.Get("function.name").String()
 					if _, custom := customToolNames[name]; custom {
@@ -514,7 +624,12 @@ func convertOpenAIRequestToCodex(modelName string, inputRawJSON []byte, stream b
 		}
 	}
 
-	_ = outDoc.Set("store", false)
+	if codex {
+		_ = outDoc.Set("store", false)
+	}
+	if unsupportedPartErr != nil {
+		return outDoc.Bytes(), unsupportedPartErr
+	}
 	return outDoc.Bytes(), drops.Err()
 }
 
@@ -682,6 +797,14 @@ func shortenNameIfNeeded(name string) string {
 	return sanitized[:limit]
 }
 
+// customToolDefinition accepts both Chat Completions and Responses declarations.
+func customToolDefinition(tool ojson.Result) ojson.Result {
+	if custom := tool.Get("custom"); custom.IsObject() {
+		return custom
+	}
+	return tool
+}
+
 // collectRequestToolNames extracts unique tool names across tools declarations,
 // tool_choice, and historical assistant tool_calls in a deterministic order.
 func collectRequestToolNames(rawJSON []byte) []string {
@@ -706,7 +829,7 @@ func collectRequestToolNames(rawJSON []byte) []string {
 			case "function":
 				addName(tool.Get("function.name").String())
 			case "custom":
-				addName(tool.Get("name").String())
+				addName(customToolDefinition(tool).Get("name").String())
 			}
 		}
 	}
@@ -722,7 +845,7 @@ func collectRequestToolNames(rawJSON []byte) []string {
 			}
 			addName(fnName)
 		case "custom":
-			addName(tc.Get("name").String())
+			addName(customToolDefinition(tc).Get("name").String())
 		}
 	}
 
@@ -790,21 +913,6 @@ func buildShortNameMap(names []string) map[string]string {
 		m[n] = uniq
 	}
 	return m
-}
-
-func normalizeCodexServiceTier(result ojson.Result) string {
-	if !result.Exists() || result.Type != ojson.String {
-		return ""
-	}
-
-	switch strings.ToLower(strings.TrimSpace(result.String())) {
-	case "fast", "priority":
-		return "priority"
-	case "ultrafast":
-		return "ultrafast"
-	default:
-		return ""
-	}
 }
 
 // shortenCodexCallIDIfNeeded keeps client tool call IDs within the Codex

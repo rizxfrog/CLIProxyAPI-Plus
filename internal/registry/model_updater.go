@@ -3,13 +3,14 @@ package registry
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"reflect"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -28,9 +29,13 @@ var modelsURLs = []string{
 //go:embed models/models.json
 var embeddedModelsJSON []byte
 
+// One lock publishes both catalogs and their resolved Codex plan capabilities.
 type modelStore struct {
-	mu   sync.RWMutex
-	data *staticModelsJSON
+	mu            sync.RWMutex
+	data          *staticModelsJSON
+	codex         modelcatalog.CodexClientModels
+	codexData     []byte
+	codexRevision uint64
 }
 
 var modelsCatalogStore = &modelStore{}
@@ -65,7 +70,7 @@ func SetModelRefreshCallback(cb ModelRefreshCallback) {
 
 func init() {
 	// Load embedded data as fallback on startup.
-	if err := loadModelsFromBytes(embeddedModelsJSON, "embed"); err != nil {
+	if _, err := publishCatalogBytes(embeddedModelsJSON); err != nil {
 		log.Warnf("registry: failed to parse embedded models.json (embedded catalog may be incomplete or invalid; continuing startup and will rely on remote model refresh): %v", err)
 	}
 }
@@ -102,6 +107,7 @@ func detectChangedProviders(oldData, newData *staticModelsJSON) []string {
 		{"codex", oldData.CodexTeam, newData.CodexTeam},
 		{"codex", oldData.CodexPlus, newData.CodexPlus},
 		{"codex", oldData.CodexPro, newData.CodexPro},
+		{"copilot", oldData.Copilot, newData.Copilot},
 		{"kimi", oldData.Kimi, newData.Kimi},
 		{"kimi-ai", oldData.Kimi, newData.Kimi},
 		{"kimi.ai", oldData.Kimi, newData.Kimi},
@@ -121,6 +127,7 @@ func detectChangedProviders(oldData, newData *staticModelsJSON) []string {
 		{"codearts", oldData.CodeArts, newData.CodeArts},
 		{"loomy", oldData.Loomy, newData.Loomy},
 		{"dumate", oldData.Dumate, newData.Dumate},
+		{"google-ultra", oldData.GoogleUltra, newData.GoogleUltra},
 	}
 
 	seen := make(map[string]bool, len(sections))
@@ -148,7 +155,7 @@ func modelSectionChanged(a, b []*ModelInfo) bool {
 	}
 	for i := range a {
 		if a[i] != nil && b[i] != nil {
-			if !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate {
+			if a[i].SupportsDecisions != b[i].SupportsDecisions || a[i].SupportConfigurationUpdate != b[i].SupportConfigurationUpdate || !reflect.DeepEqual(a[i].NativeCapabilities, b[i].NativeCapabilities) {
 				return true
 			}
 		}
@@ -208,19 +215,9 @@ func mergeProviderNames(existing, incoming []string) []string {
 	return merged
 }
 
-func loadModelsFromBytes(data []byte, source string) error {
-	var parsed staticModelsJSON
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return fmt.Errorf("%s: decode models catalog: %w", source, err)
-	}
-	if err := validateModelsCatalog(&parsed); err != nil {
-		return fmt.Errorf("%s: validate models catalog: %w", source, err)
-	}
-
-	modelsCatalogStore.mu.Lock()
-	modelsCatalogStore.data = &parsed
-	modelsCatalogStore.mu.Unlock()
-	return nil
+// CodexEffortFields identifies the upstream model and its configuration-update flag.
+func (model *ModelInfo) CodexEffortFields() (string, *bool) {
+	return model.ID, &model.SupportConfigurationUpdate
 }
 
 func getModels() *staticModelsJSON {
@@ -246,10 +243,12 @@ func validateModelsCatalog(data *staticModelsJSON) error {
 		{name: "codex-team", models: data.CodexTeam},
 		{name: "codex-plus", models: data.CodexPlus},
 		{name: "codex-pro", models: data.CodexPro},
+		{name: "copilot", models: data.Copilot},
 		{name: "kimi", models: data.Kimi},
 		{name: "antigravity", models: data.Antigravity},
 		{name: "xai", models: data.XAI},
 		{name: "meta", models: data.Meta},
+		{name: "google-ultra", models: data.GoogleUltra},
 	}
 
 	for _, section := range requiredSections {

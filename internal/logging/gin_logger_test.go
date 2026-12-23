@@ -70,6 +70,7 @@ func TestIsAIAPIPathIncludesPublicAPIGroups(t *testing.T) {
 		"/v1beta/interactions",
 		"/openai/v1/videos",
 		"/backend-api/codex/responses",
+		"/muse-code/models",
 	} {
 		if !isAIAPIPath(path) {
 			t.Fatalf("expected %s to be treated as AI API path", path)
@@ -80,6 +81,7 @@ func TestIsAIAPIPathIncludesPublicAPIGroups(t *testing.T) {
 		"/v10/models",
 		"/openai/v10/videos",
 		"/backend-api/codex-status",
+		"/muse-code-status",
 	} {
 		if isAIAPIPath(path) {
 			t.Fatalf("expected %s not to be treated as AI API path", path)
@@ -273,5 +275,35 @@ func TestGinLogrusLoggerHealthProbeStatus(t *testing.T) {
 				t.Errorf("access log present = %v, want %v", got, tc.wantLog)
 			}
 		})
+	}
+}
+
+func TestGinLogrusLoggerOmitsGoogleUltraCallbackQuery(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger := log.StandardLogger()
+	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	previousLevel := logger.GetLevel()
+	hook := logtest.NewLocal(logger)
+	logger.SetLevel(log.InfoLevel)
+	t.Cleanup(func() { logger.ReplaceHooks(previousHooks); logger.SetLevel(previousLevel) })
+
+	engine := gin.New()
+	engine.Use(GinLogrusLogger())
+	engine.GET("/google-ultra/callback", func(c *gin.Context) {
+		c.Status(http.StatusOK)
+	})
+
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/google-ultra/callback?code=secret-auth-code&state=secret-state-token", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", recorder.Code)
+	}
+	entries := hook.AllEntries()
+	if len(entries) == 0 {
+		t.Fatal("expected access log entry")
+	}
+	msg := entries[len(entries)-1].Message
+	if strings.Contains(msg, "secret-auth-code") || strings.Contains(msg, "secret-state-token") || strings.Contains(msg, "?") {
+		t.Fatalf("callback access log leaked query parameters: %q", msg)
 	}
 }

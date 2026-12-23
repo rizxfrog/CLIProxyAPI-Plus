@@ -104,7 +104,9 @@ func (c AutoCheckinConfig) Validate() error {
 		if effective.Timezone == "Local" {
 			return fmt.Errorf("automation.checkin.providers.%s: timezone must be an IANA name", provider)
 		}
-		if _, err := time.LoadLocation(effective.Timezone); err != nil {
+		// Case-insensitive filesystems may resolve lowercase paths that fail on Linux.
+		lowercasePath := strings.Contains(effective.Timezone, "/") && effective.Timezone == strings.ToLower(effective.Timezone)
+		if _, err := time.LoadLocation(effective.Timezone); err != nil || lowercasePath {
 			// Name the value: an operator who typed a lowercase or misspelled
 			// zone otherwise only learns that *something* is invalid.
 			return fmt.Errorf("automation.checkin.providers.%s: invalid timezone %q (expected an IANA name such as Asia/Shanghai)", provider, effective.Timezone)

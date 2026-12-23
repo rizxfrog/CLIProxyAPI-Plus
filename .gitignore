@@ -42,6 +42,9 @@ docs/*
 !docs/providers/
 !docs/management-api-v8.md
 !docs/models-refresh
+!docs/codex-persistent.md
+!docs/websocket-tunnel.md
+!docs/websocket-tunnel_CN.md
 AGENTS.md
 CLAUDE.md
 GEMINI.md
@@ -59,13 +62,14 @@ AGENTS.override.md
 .agents
 .pi
 .agents/*
-# Track only the shared Provider integration skill; keep other agent metadata local.
+# Track shared repository skills; keep other agent metadata local.
 !/.agents/
 !/.agents/skills/
 /.agents/skills/*
 !/.agents/skills/add-provider/
 /.agents/skills/add-provider/*
 !/.agents/skills/add-provider/SKILL.md
+!/.agents/skills/upstream-sync/
 .opencode/*
 .idea/*
 .beads/*

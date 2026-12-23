@@ -2,11 +2,11 @@ package redisqueue
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/google/uuid"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -14,7 +14,7 @@ import (
 )
 
 func init() {
-	coreusage.RegisterPlugin(&usageQueuePlugin{})
+	coreusage.DefaultManager().SetQueueSink(&usageQueuePlugin{})
 }
 
 type usageQueuePlugin struct{}
@@ -23,7 +23,12 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 	if p == nil {
 		return
 	}
-	if !Enabled() || !UsageStatisticsEnabled() {
+	selectionID := strings.TrimSpace(record.SelectionID)
+	if selectionID == "" {
+		selectionID = coreusage.SelectionIDFromContext(ctx)
+	}
+	// Home scheduler completion feedback is needed even when local statistics are disabled.
+	if !Enabled() || (!record.Fail.StateOnly && !UsageStatisticsEnabled() && (selectionID == "" || record.HomeSelection == nil)) {
 		return
 	}
 
@@ -167,6 +172,9 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		AccountingVersion:     coreusage.TokenAccountingSchemaVersion,
 		TokenBreakdown:        usageDetail.TokenBreakdown,
 		Provider:              provider,
+		BaseURL:               record.BaseURL,
+		AuthID:                record.AuthID,
+		AccountID:             strings.TrimSpace(record.AccountID),
 		ExecutorType:          executorType,
 		Model:                 modelName,
 		Alias:                 aliasName,
@@ -177,6 +185,8 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		AccessProvider:        accessProvider,
 		RequestID:             requestID,
 		ExecutionID:           executionID,
+		SelectionID:           selectionID,
+		HomeSelection:         record.HomeSelection,
 		TraceID:               traceID,
 		SessionID:             sessionID,
 		ParentSessionID:       parentSessionID,
@@ -200,8 +210,13 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		ToolUsageDetails:      usageDetail.ToolUsageDetails.Clone(),
 		Iterations:            usageDetail.IterationSlice(),
 		CostDetails:           usageDetail.CostDetails.Clone(),
+		Measurements:          usageDetail.MeasurementSlice(),
 	})
 	if err != nil {
+		return
+	}
+	if record.Fail.StateOnly {
+		EnqueueForHome(payload)
 		return
 	}
 	Enqueue(payload)
@@ -212,6 +227,9 @@ type queuedUsageDetail struct {
 	AccountingVersion     int                         `json:"accounting_version"`
 	TokenBreakdown        coreusage.TokenBreakdown    `json:"token_breakdown"`
 	Provider              string                      `json:"provider"`
+	BaseURL               string                      `json:"base_url,omitempty"`
+	AuthID                string                      `json:"auth_id,omitempty"`
+	AccountID             string                      `json:"account_id,omitempty"`
 	ExecutorType          string                      `json:"executor_type"`
 	Model                 string                      `json:"model"`
 	Alias                 string                      `json:"alias"`
@@ -222,6 +240,8 @@ type queuedUsageDetail struct {
 	AccessProvider        string                      `json:"access_provider,omitempty"`
 	RequestID             string                      `json:"request_id"`
 	ExecutionID           string                      `json:"execution_id,omitempty"`
+	SelectionID           string                      `json:"selection_id,omitempty"`
+	HomeSelection         *coreusage.HomeSelection    `json:"home_selection,omitempty"`
 	TraceID               string                      `json:"trace_id,omitempty"`
 	SessionID             string                      `json:"session_id,omitempty"`
 	ParentSessionID       string                      `json:"parent_session_id,omitempty"`
@@ -245,25 +265,26 @@ type queuedUsageDetail struct {
 	ToolUsageDetails      *coreusage.ToolUsageDetails `json:"tool_usage_details,omitempty"`
 	Iterations            []coreusage.IterationUsage  `json:"iterations,omitempty"`
 	CostDetails           *coreusage.CostDetails      `json:"cost_details,omitempty"`
+	Measurements          []coreusage.Measurement     `json:"measurements,omitempty"`
 }
 
 type requestDetail struct {
-	Timestamp        time.Time   `json:"timestamp"`
-	LatencyMs        int64       `json:"latency_ms"`
-	TTFTMs           int64       `json:"ttft_ms"`
-	Source           string      `json:"source"`
-	AuthIndex        string      `json:"auth_index"`
-	AccessTokenHash  string      `json:"access_token_sha256,omitempty"`
-	ClientIP         string      `json:"client_ip"`
-	ResolvedClientIP string      `json:"resolved_client_ip"`
-	XForwardedFor    string      `json:"x_forwarded_for"`
-	UserAgent        string      `json:"user_agent"`
-	Tokens           tokenStats  `json:"tokens"`
-	Failed           bool        `json:"failed"`
-	Generate         bool        `json:"generate"`
-	Stream           bool        `json:"stream"`
-	Fail             failDetail  `json:"fail"`
-	ResponseHeaders  http.Header `json:"response_headers,omitempty"`
+	Timestamp        time.Time         `json:"timestamp"`
+	LatencyMs        int64             `json:"latency_ms"`
+	TTFTMs           int64             `json:"ttft_ms"`
+	Source           string            `json:"source"`
+	AuthIndex        string            `json:"auth_index"`
+	AccessTokenHash  string            `json:"access_token_sha256,omitempty"`
+	ClientIP         string            `json:"client_ip"`
+	ResolvedClientIP string            `json:"resolved_client_ip"`
+	XForwardedFor    string            `json:"x_forwarded_for"`
+	UserAgent        string            `json:"user_agent"`
+	Tokens           tokenStats        `json:"tokens"`
+	Failed           bool              `json:"failed"`
+	Generate         bool              `json:"generate"`
+	Stream           bool              `json:"stream"`
+	Fail             coreusage.Failure `json:"fail"`
+	ResponseHeaders  http.Header       `json:"response_headers,omitempty"`
 }
 
 type tokenStats struct {
@@ -294,21 +315,13 @@ type tokenStats struct {
 	TotalTokens              int64  `json:"total_tokens"`
 }
 
-type failDetail struct {
-	StatusCode int    `json:"status_code"`
-	Body       string `json:"body"`
-	Code       string `json:"code,omitempty"`
-}
-
-func resolveFail(ctx context.Context, record coreusage.Record, failed bool) failDetail {
-	fail := failDetail{
-		StatusCode: record.Fail.StatusCode,
-		Body:       strings.TrimSpace(record.Fail.Body),
-		Code:       strings.TrimSpace(record.Fail.Code),
-	}
+func resolveFail(ctx context.Context, record coreusage.Record, failed bool) coreusage.Failure {
 	if !failed {
-		return failDetail{StatusCode: 200}
+		return coreusage.Failure{StatusCode: 200}
 	}
+	fail := record.Fail
+	fail.Body = strings.TrimSpace(fail.Body)
+	fail.Code = strings.TrimSpace(fail.Code)
 	if fail.StatusCode <= 0 {
 		fail.StatusCode = internallogging.GetResponseStatus(ctx)
 	}

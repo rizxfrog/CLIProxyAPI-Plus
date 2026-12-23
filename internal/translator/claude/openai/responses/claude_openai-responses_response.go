@@ -72,6 +72,8 @@ type claudeToResponsesState struct {
 	WebSearchByToolID map[string]*claudeResponsesWebSearchItem
 	WebSearchItems    []*claudeResponsesWebSearchItem
 	StopReason        string
+	FallbackModel     string
+	Fallbacks         translatorcommon.ClaudeFallbackChain
 	// usage aggregation
 	Usage claudeResponsesUsageTokens
 }
@@ -427,6 +429,39 @@ func (e responsesRequestEcho) applyDoc(doc *ojson.Doc, prefix string) {
 	}
 }
 
+// resolveToolWinner resolves a Claude tool name to its winning Responses
+// tool descriptor, falling back to a unique namespace child match when the
+// upstream model emits an unqualified child name (e.g. "exec" for
+// "functions__exec").
+func (st *claudeToResponsesState) resolveToolWinner(name string) (responsesToolDescriptor, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return responsesToolDescriptor{}, false
+	}
+	identity := st.ToolNames.identity(name)
+	if d, ok := st.ToolWinners[identity]; ok {
+		return d, true
+	}
+	if d, ok := uniqueNamespaceChildWinner(st.ToolWinners, identity); ok {
+		return d, true
+	}
+	return responsesToolDescriptor{}, false
+}
+
+// resolvedToolIdentity returns the canonical Responses tool identity for name,
+// mapping a unique unqualified namespace child name to its winning qualified
+// declaration name so equivalent bare/qualified updates compare equal.
+func (st *claudeToResponsesState) resolvedToolIdentity(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	if d, ok := st.resolveToolWinner(trimmed); ok {
+		return d.name
+	}
+	return st.ToolNames.identity(trimmed)
+}
+
 // applyFunctionCallNamespaceFieldsDoc resolves a function call's (name,
 // namespace) from the winners and tool names built once for this stream,
 // matching splitResponsesQualifiedFunctionCallFromRequest without
@@ -437,7 +472,7 @@ func (st *claudeToResponsesState) applyFunctionCallNamespaceFieldsDoc(doc *ojson
 	if qualifiedName != "" {
 		identity := st.ToolNames.identity(qualifiedName)
 		name = identity
-		if descriptor, ok := st.ToolWinners[identity]; ok && !descriptor.direct {
+		if descriptor, ok := st.resolveToolWinner(qualifiedName); ok && !descriptor.direct {
 			name, namespace = descriptor.childName, descriptor.namespace
 		}
 	}
@@ -512,14 +547,15 @@ func (st *claudeToResponsesState) finalizeWebSearchWithStatus(item *claudeRespon
 // isApplyPatch consults the original request's winning declaration, not the
 // sanitized upstream name or a discarded declaration with the same name.
 func (st *claudeToResponsesState) isApplyPatch(name string) bool {
-	d, ok := st.ToolWinners[st.ToolNames.identity(name)]
+	d, ok := st.resolveToolWinner(name)
 	return ok && d.toolType == "custom" && applypatch.IsCustomTool(d.tool)
 }
 
 // isToolSearch reports whether a Claude tool name maps to the client
 // tool_search declaration.
 func (st *claudeToResponsesState) isToolSearch(name string) bool {
-	return st.ToolWinners[st.ToolNames.identity(name)].clientSearch
+	d, _ := st.resolveToolWinner(name)
+	return d.clientSearch
 }
 
 // validateApplyPatchSnapshots permits equivalent JSON spellings but never
@@ -586,7 +622,7 @@ func (st *claudeToResponsesState) emitFuncItem(idx int, force bool, nextSeq func
 		callID = fmt.Sprintf("call_%s_%d", st.ResponseID, idx)
 		st.FuncCallIDs[idx] = callID
 	}
-	d := st.ToolWinners[st.ToolNames.identity(name)]
+	d, _ := st.resolveToolWinner(name)
 	st.FuncCustom[idx] = d.toolType == "custom"
 	outputIndex := st.functionOutputIndex(idx)
 	if st.isToolSearch(name) {
@@ -814,12 +850,15 @@ func (st *claudeToResponsesState) finalizeReasoningItem(status string, nextSeq f
 }
 
 func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [][]byte {
+	return st.finalizeAssistantMessageWithStatus(claudeResponsesOutputStatus(st.StopReason), nextSeq)
+}
+
+func (st *claudeToResponsesState) finalizeAssistantMessageWithStatus(status string, nextSeq func() int) [][]byte {
 	if !st.MessageOpen {
 		return nil
 	}
 	fullText := st.TextBuf.String()
 	outputIndex := st.messageOutputIndex()
-	status := claudeResponsesOutputStatus(st.StopReason)
 	var out [][]byte
 	doneDoc := ojson.NewDocString(`{"type":"response.output_text.done","sequence_number":0,"item_id":"","output_index":0,"content_index":0,"text":"","logprobs":[]}`)
 	_ = doneDoc.Set("sequence_number", nextSeq())
@@ -867,14 +906,24 @@ func (st *claudeToResponsesState) finalizeAssistantMessage(nextSeq func() int) [
 	return out
 }
 
-func newClaudeToResponsesState(requestJSON []byte, toolSearch bool) *claudeToResponsesState {
+func newClaudeToResponsesState(requestJSON []byte, toolSearch, inlineAdditionalTools bool) *claudeToResponsesState {
 	root := util.ParseGJSONBytesNoCopy(bytes.Clone(requestJSON))
-	winners := responsesToolWinners(root, toolSearch)
+	var winners map[string]responsesToolDescriptor
+	var toolNames claudeToolNames
+	if inlineAdditionalTools {
+		descriptors := responsesToolDescriptors(root, toolSearch)
+		firstConversationIdx := responsesFirstConversationItemIndex(root)
+		winners = responsesActiveToolWinnersForRequest(root, descriptors, firstConversationIdx)
+		toolNames = buildClaudeToolNames(root, toolSearch)
+	} else {
+		winners = responsesToolWinners(root, toolSearch)
+		toolNames = buildClaudeToolNamesWithWinners(root, winners, toolSearch)
+	}
 	return &claudeToResponsesState{
 		ToolSearch:              toolSearch,
 		RequestEcho:             extractResponsesRequestEcho(root),
 		ToolWinners:             winners,
-		ToolNames:               buildClaudeToolNamesWithWinners(root, winners, toolSearch),
+		ToolNames:               toolNames,
 		ApplyPatchCalls:         make(map[string]*translatorcommon.ApplyPatchCallState),
 		FuncItemAdded:           make(map[int]bool),
 		FuncArgsSent:            make(map[int]int),
@@ -897,7 +946,7 @@ func newClaudeToResponsesState(requestJSON []byte, toolSearch bool) *claudeToRes
 // ConvertClaudeResponseToOpenAIResponses converts Claude SSE to OpenAI Responses SSE events.
 func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) [][]byte {
 	if *param == nil {
-		*param = newClaudeToResponsesState(pickRequestJSON(originalRequestRawJSON, requestRawJSON), ClientToolSearchEnabledFor(ctx))
+		*param = newClaudeToResponsesState(pickRequestJSON(originalRequestRawJSON, requestRawJSON), ClientToolSearchEnabledFor(ctx), inlineAdditionalToolsFor(ctx))
 	}
 	st := (*param).(*claudeToResponsesState)
 	if st.ToolInputError() != nil || st.CompletedEmitted {
@@ -941,6 +990,8 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			st.ReasoningIndex = -1
 			st.ReasoningItems = nil
 			st.StopReason = ""
+			st.FallbackModel = ""
+			st.Fallbacks.Reset()
 			st.ApplyPatchCalls = make(map[string]*translatorcommon.ApplyPatchCallState)
 			st.FuncItemAdded = make(map[int]bool)
 			st.FuncArgsSent = make(map[int]int)
@@ -967,8 +1018,18 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			if requestModelName == "" {
 				requestModelName = modelName
 			}
+			upstreamModel := strings.TrimSpace(msg.Get("model").String())
+			if fromModel, toModel, ok := translatorcommon.ClaudePreTokenFallbackModels(originalRequestRawJSON, requestRawJSON, requestModelName, upstreamModel); ok {
+				st.FallbackModel = toModel
+				st.Fallbacks.RecordPreToken(fromModel, toModel, "", nil)
+				requestModelName = toModel
+			}
 			if requestModelName != "" {
 				_ = createdDoc.Set("response.model", requestModelName)
+			}
+			if latestFB := st.Fallbacks.Latest(); len(latestFB) > 0 {
+				_ = createdDoc.SetRawBytes("response.fallback", latestFB)
+				_ = createdDoc.SetRawBytes("response.fallbacks", st.Fallbacks.ArrayBytes())
 			}
 			out = append(out, emitEvent("response.created", createdDoc.Bytes()))
 			// response.in_progress
@@ -978,6 +1039,10 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			_ = inprogDoc.Set("response.created_at", st.CreatedAt)
 			if requestModelName != "" {
 				_ = inprogDoc.Set("response.model", requestModelName)
+			}
+			if latestFB := st.Fallbacks.Latest(); len(latestFB) > 0 {
+				_ = inprogDoc.SetRawBytes("response.fallback", latestFB)
+				_ = inprogDoc.SetRawBytes("response.fallbacks", st.Fallbacks.ArrayBytes())
 			}
 			out = append(out, emitEvent("response.in_progress", inprogDoc.Bytes()))
 		}
@@ -1018,6 +1083,35 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 			}
 		}
 
+		if typ == "fallback" {
+			toModel := strings.TrimSpace(cb.Get("to.model").String())
+			fromModel := strings.TrimSpace(cb.Get("from.model").String())
+			if toModel != "" {
+				st.FallbackModel = strings.Clone(toModel)
+			}
+			defaultFrom := fromModel
+			if defaultFrom == "" {
+				defaultFrom = st.RequestEcho.model
+			}
+			if defaultFrom == "" {
+				defaultFrom = modelName
+			}
+			boundaryIdx := st.NextOutputIndex
+			if fbBytes := st.Fallbacks.RecordBlock(cb, defaultFrom, st.FallbackModel, "output_index", &boundaryIdx); len(fbBytes) > 0 {
+				inprogDoc := ojson.NewDocString(`{"type":"response.in_progress","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"in_progress","output":[]}}`)
+				_ = inprogDoc.Set("sequence_number", nextSeq())
+				_ = inprogDoc.Set("response.id", st.ResponseID)
+				_ = inprogDoc.Set("response.created_at", st.CreatedAt)
+				if st.FallbackModel != "" {
+					_ = inprogDoc.Set("response.model", st.FallbackModel)
+				}
+				_ = inprogDoc.SetRawBytes("response.fallback", fbBytes)
+				_ = inprogDoc.SetRawBytes("response.fallbacks", st.Fallbacks.ArrayBytes())
+				out = append(out, emitEvent("response.in_progress", inprogDoc.Bytes()))
+			}
+			return noSSEOutput(out)
+		}
+
 		if typ == "text" {
 			st.InTextBlock = true
 			outputIndex := st.messageOutputIndex()
@@ -1049,7 +1143,7 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 				st.FuncIdentityConflicts[idx] = true
 			}
 			if st.isApplyPatch(oldName) || st.isApplyPatch(name) {
-				if st.FuncIdentityConflicts[idx] || (name != "" && oldName != "" && st.ToolNames.identity(name) != st.ToolNames.identity(oldName)) {
+				if st.FuncIdentityConflicts[idx] || (name != "" && oldName != "" && st.resolvedToolIdentity(name) != st.resolvedToolIdentity(oldName)) {
 					return append(out, st.failToolInput(fmt.Errorf("conflicting apply_patch call identity"), nextSeq)...)
 				}
 			}
@@ -1218,9 +1312,27 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		}
 		return noSSEOutput(out)
 	case "message_delta":
-		st.Usage.Merge(root.Get("usage"))
+		usage := root.Get("usage")
+		st.Usage.Merge(usage)
 		if stopReason := root.Get("delta.stop_reason"); stopReason.Exists() {
 			st.StopReason = strings.Clone(stopReason.String())
+		}
+		defaultFrom := st.RequestEcho.model
+		if defaultFrom == "" {
+			defaultFrom = modelName
+		}
+		if iterModel, newHops := st.Fallbacks.RecordIterations(usage.Get("iterations"), defaultFrom, "", nil); iterModel != "" {
+			st.FallbackModel = iterModel
+			if len(newHops) > 0 {
+				inprogDoc := ojson.NewDocString(`{"type":"response.in_progress","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"in_progress","output":[]}}`)
+				_ = inprogDoc.Set("sequence_number", nextSeq())
+				_ = inprogDoc.Set("response.id", st.ResponseID)
+				_ = inprogDoc.Set("response.created_at", st.CreatedAt)
+				_ = inprogDoc.Set("response.model", st.FallbackModel)
+				_ = inprogDoc.SetRawBytes("response.fallback", st.Fallbacks.Latest())
+				_ = inprogDoc.SetRawBytes("response.fallbacks", st.Fallbacks.ArrayBytes())
+				return [][]byte{emitEvent("response.in_progress", inprogDoc.Bytes())}
+			}
 		}
 		return [][]byte{}
 	case "message_stop":
@@ -1258,56 +1370,37 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 		}
 		// Inject original request fields into response as per docs/response.completed.json
 		st.RequestEcho.applyDoc(completedDoc, "response.")
+		if st.FallbackModel != "" {
+			_ = completedDoc.Set("response.model", st.FallbackModel)
+		}
+		if latestFB := st.Fallbacks.Latest(); len(latestFB) > 0 {
+			_ = completedDoc.SetRawBytes("response.fallback", latestFB)
+			_ = completedDoc.SetRawBytes("response.fallbacks", st.Fallbacks.ArrayBytes())
+		}
 
-		// Build response.output from aggregated state
-		outputsWrapperDoc := ojson.NewDocString(`{"arr":[]}`)
-		hasOutputs := false
-		// reasoning items
-		for _, reasoning := range st.ReasoningItems {
-			status := reasoning.Status
-			if status == "" {
-				status = "completed"
+		st.applyTerminalOutputsAndUsageDoc(completedDoc)
+		st.CompletedEmitted = true
+		out = append(out, emitEvent(eventType, completedDoc.Bytes()))
+	case "error":
+		if st.ReasoningActive || st.ReasoningItemID != "" {
+			reasoningStatus := "incomplete"
+			if st.ReasoningDeltasDone {
+				reasoningStatus = "completed"
 			}
-			itemDoc := ojson.NewDocString(`{"id":"","type":"reasoning","status":"completed","encrypted_content":"","summary":[]}`)
-			_ = itemDoc.Set("id", reasoning.ID)
-			_ = itemDoc.Set("status", status)
-			_ = itemDoc.Set("encrypted_content", reasoning.Signature)
-			summary := []byte(`{"type":"summary_text","text":""}`)
-			summary, _ = ojson.SetBytes(summary, "text", reasoning.Text)
-			translatorcommon.SetRawArrayItemsDoc(itemDoc, "summary", [][]byte{summary})
-			_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", reasoning.OutputIndex), itemDoc.Bytes())
-			hasOutputs = true
+			out = append(out, st.finalizeReasoningItem(reasoningStatus, nextSeq)...)
 		}
-		// assistant message items
-		for _, message := range st.MessageItems {
-			itemDoc := ojson.NewDocString(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
-			_ = itemDoc.Set("id", message.ID)
-			_ = itemDoc.Set("status", message.Status)
-			_ = itemDoc.Set("content.0.text", message.Text)
-			if len(message.Annotations) > 0 {
-				_ = itemDoc.Set("content.0.annotations", message.Annotations)
+		if st.MessageOpen {
+			msgStatus := "incomplete"
+			if !st.InTextBlock {
+				msgStatus = "completed"
 			}
-			_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", message.OutputIndex), itemDoc.Bytes())
-			hasOutputs = true
+			out = append(out, st.finalizeAssistantMessageWithStatus(msgStatus, nextSeq)...)
 		}
-		// web_search_call items
-		for _, item := range st.WebSearchItems {
-			status := item.Status
-			if status == "" {
-				status = "completed"
-			}
-			item.Status = status
-			_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", item.OutputIndex), item.render())
-			hasOutputs = true
-		}
-		// function_call items (in ascending index order for determinism)
-		if len(st.FuncArgsBuf) > 0 {
-			// collect indices
-			idxs := make([]int, 0, len(st.FuncArgsBuf))
-			for idx := range st.FuncArgsBuf {
+		if len(st.FuncCallIDs) > 0 {
+			idxs := make([]int, 0, len(st.FuncCallIDs))
+			for idx := range st.FuncCallIDs {
 				idxs = append(idxs, idx)
 			}
-			// simple sort (small N), avoid adding new imports
 			for i := 0; i < len(idxs); i++ {
 				for j := i + 1; j < len(idxs); j++ {
 					if idxs[j] < idxs[i] {
@@ -1316,82 +1409,242 @@ func ConvertClaudeResponseToOpenAIResponses(ctx context.Context, modelName strin
 				}
 			}
 			for _, idx := range idxs {
-				status := st.FuncItemStatus[idx]
-				if status == "" {
-					status = "completed"
+				if st.FuncItemDone[idx] {
+					continue
 				}
-				args := ""
-				if !st.FuncCustom[idx] && status == "completed" {
-					args = "{}"
+				callStatus := "incomplete"
+				if st.FuncBlockStopped[idx] {
+					callStatus = "completed"
 				}
-				if b := st.FuncArgsBuf[idx]; b != nil && b.Len() > 0 {
-					args = b.String()
+				if callStatus == "incomplete" && st.isApplyPatch(st.FuncNames[idx]) {
+					out = append(out, st.finalizeInterruptedApplyPatchItem(idx, nextSeq)...)
+					continue
 				}
-				callID := st.FuncCallIDs[idx]
-				name := st.FuncNames[idx]
-				if callID == "" && st.CurrentFCID != "" {
-					callID = st.CurrentFCID
+				out = append(out, st.finalizeFuncItem(idx, callStatus, nextSeq)...)
+				if st.ToolInputError() != nil {
+					return out
 				}
-				if st.isToolSearch(name) {
-					_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), buildResponsesToolSearchCallItem(callID, status, args))
-				} else if st.FuncCustom[idx] {
-					itemDoc := ojson.NewDocString(`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"","name":""}`)
-					_ = itemDoc.Set("id", fmt.Sprintf("ctc_%s", callID))
-					_ = itemDoc.Set("status", status)
-					input := ""
-					if patchCall := st.ApplyPatchCalls[fmt.Sprint(idx)]; patchCall != nil {
-						input = patchCall.Decoder.Input()
-					} else {
-						input = unwrapCustomToolInput(args)
-					}
-					_ = itemDoc.Set("input", input)
-					_ = itemDoc.Set("call_id", callID)
-					st.applyFunctionCallNamespaceFieldsDoc(itemDoc, name, "")
-					_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), itemDoc.Bytes())
-				} else {
-					itemDoc := ojson.NewDocString(`{"id":"","type":"function_call","status":"completed","arguments":"","call_id":"","name":""}`)
-					_ = itemDoc.Set("id", fmt.Sprintf("fc_%s", callID))
-					_ = itemDoc.Set("status", status)
-					_ = translatorcommon.SetStringWithoutHTMLEscapeDoc(itemDoc, "arguments", args)
-					_ = itemDoc.Set("call_id", callID)
-					st.applyFunctionCallNamespaceFieldsDoc(itemDoc, name, "")
-					_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), itemDoc.Bytes())
-				}
-				hasOutputs = true
 			}
 		}
-		if hasOutputs {
-			outputsWrapper := outputsWrapperDoc.Bytes()
-			if ojson.GetBytesNoCopy(outputsWrapper, "arr.#").Int() > 0 {
-				_ = completedDoc.SetRawBytes("response.output", []byte(ojson.GetBytesNoCopy(outputsWrapper, "arr").Raw))
+		for _, item := range st.WebSearchItems {
+			if !item.Emitted {
+				wsStatus := "incomplete"
+				if len(item.Results) > 0 {
+					wsStatus = "completed"
+				}
+				out = append(out, st.finalizeWebSearchWithStatus(item, wsStatus, nextSeq)...)
 			}
 		}
 
-		reasoningLength := 0
-		for _, reasoning := range st.ReasoningItems {
-			reasoningLength += len(reasoning.Text)
+		createdAt := st.CreatedAt
+		if createdAt <= 0 {
+			createdAt = time.Now().Unix()
 		}
-		reasoningTokens := int64(reasoningLength / 4)
-		usagePresent := st.Usage.HasUsage || reasoningTokens > 0
-		if usagePresent {
-			inputTokens, outputTokens, totalTokens, cachedTokens := st.Usage.OpenAIResponsesUsage()
-			_ = completedDoc.Set("response.usage.input_tokens", inputTokens)
-			_ = completedDoc.Set("response.usage.input_tokens_details.cached_tokens", cachedTokens)
-			_ = completedDoc.Set("response.usage.output_tokens", outputTokens)
-			_ = completedDoc.Set("response.usage.output_tokens_details.reasoning_tokens", reasoningTokens)
-			if totalTokens > 0 || st.Usage.HasUsage {
-				_ = completedDoc.Set("response.usage.total_tokens", totalTokens)
-			}
+		failedDoc := ojson.NewDocString(`{"type":"response.failed","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"failed","background":false,"error":null,"incomplete_details":null,"output":[]}}`)
+		_ = failedDoc.Set("sequence_number", nextSeq())
+		_ = failedDoc.Set("response.id", st.ResponseID)
+		_ = failedDoc.Set("response.created_at", createdAt)
+		_ = failedDoc.SetRawBytes("response.error", buildClaudeErrorResponsesObjectDoc(root))
+		st.RequestEcho.applyDoc(failedDoc, "response.")
+		if (!st.RequestEcho.hasModel || st.RequestEcho.model == "") && modelName != "" {
+			_ = failedDoc.Set("response.model", modelName)
 		}
+		if st.FallbackModel != "" {
+			_ = failedDoc.Set("response.model", st.FallbackModel)
+		}
+		if latestFB := st.Fallbacks.Latest(); len(latestFB) > 0 {
+			_ = failedDoc.SetRawBytes("response.fallback", latestFB)
+			_ = failedDoc.SetRawBytes("response.fallbacks", st.Fallbacks.ArrayBytes())
+		}
+		st.applyTerminalOutputsAndUsageDoc(failedDoc)
 		st.CompletedEmitted = true
-		out = append(out, emitEvent(eventType, completedDoc.Bytes()))
+		out = append(out, emitEvent("response.failed", failedDoc.Bytes()))
 	}
 
 	return noSSEOutput(out)
 }
 
+// finalizeInterruptedApplyPatchItem closes an unfinished apply_patch custom tool
+// call as incomplete when an upstream error interrupts the stream before
+// content_block_stop, without replacing the upstream error with invalid_tool_arguments.
+func (st *claudeToResponsesState) finalizeInterruptedApplyPatchItem(idx int, nextSeq func() int) [][]byte {
+	if st.FuncItemDone[idx] {
+		return nil
+	}
+	if st.FuncItemDone == nil {
+		st.FuncItemDone = make(map[int]bool)
+	}
+	st.FuncItemDone[idx] = true
+	if st.FuncItemStatus == nil {
+		st.FuncItemStatus = make(map[int]string)
+	}
+	st.FuncItemStatus[idx] = "incomplete"
+
+	callID := st.FuncCallIDs[idx]
+	if callID == "" {
+		callID = st.CurrentFCID
+	}
+	name := st.FuncNames[idx]
+	outputIndex := st.functionOutputIndex(idx)
+	input := ""
+	if patchCall := st.ApplyPatchCalls[fmt.Sprint(idx)]; patchCall != nil {
+		input = patchCall.Decoder.Input()
+	}
+	itemDoneDoc := ojson.NewDocString(`{"type":"response.output_item.done","sequence_number":0,"output_index":0,"item":{"id":"","type":"custom_tool_call","status":"incomplete","input":"","call_id":"","name":""}}`)
+	_ = itemDoneDoc.Set("sequence_number", nextSeq())
+	_ = itemDoneDoc.Set("output_index", outputIndex)
+	_ = itemDoneDoc.Set("item.id", fmt.Sprintf("ctc_%s", callID))
+	_ = itemDoneDoc.Set("item.input", input)
+	_ = itemDoneDoc.Set("item.call_id", callID)
+	st.applyFunctionCallNamespaceFieldsDoc(itemDoneDoc, name, "item")
+	st.InFuncBlock = false
+	return [][]byte{emitEvent("response.output_item.done", itemDoneDoc.Bytes())}
+}
+
+func (st *claudeToResponsesState) applyTerminalOutputsAndUsageDoc(terminalDoc *ojson.Doc) {
+	// Build response.output from aggregated state
+	outputsWrapperDoc := ojson.NewDocString(`{"arr":[]}`)
+	hasOutputs := false
+	// reasoning items
+	for _, reasoning := range st.ReasoningItems {
+		status := reasoning.Status
+		if status == "" {
+			status = "completed"
+		}
+		itemDoc := ojson.NewDocString(`{"id":"","type":"reasoning","status":"completed","encrypted_content":"","summary":[]}`)
+		_ = itemDoc.Set("id", reasoning.ID)
+		_ = itemDoc.Set("status", status)
+		_ = itemDoc.Set("encrypted_content", reasoning.Signature)
+		summary := []byte(`{"type":"summary_text","text":""}`)
+		summary, _ = ojson.SetBytes(summary, "text", reasoning.Text)
+		translatorcommon.SetRawArrayItemsDoc(itemDoc, "summary", [][]byte{summary})
+		_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", reasoning.OutputIndex), itemDoc.Bytes())
+		hasOutputs = true
+	}
+	// assistant message items
+	for _, message := range st.MessageItems {
+		itemDoc := ojson.NewDocString(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
+		_ = itemDoc.Set("id", message.ID)
+		_ = itemDoc.Set("status", message.Status)
+		_ = itemDoc.Set("content.0.text", message.Text)
+		if len(message.Annotations) > 0 {
+			_ = itemDoc.Set("content.0.annotations", message.Annotations)
+		}
+		_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", message.OutputIndex), itemDoc.Bytes())
+		hasOutputs = true
+	}
+	// web_search_call items
+	for _, item := range st.WebSearchItems {
+		status := item.Status
+		if status == "" {
+			status = "completed"
+		}
+		item.Status = status
+		_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", item.OutputIndex), item.render())
+		hasOutputs = true
+	}
+	// function_call items (in ascending index order for determinism)
+	if len(st.FuncArgsBuf) > 0 {
+		// collect indices
+		idxs := make([]int, 0, len(st.FuncArgsBuf))
+		for idx := range st.FuncArgsBuf {
+			idxs = append(idxs, idx)
+		}
+		// simple sort (small N), avoid adding new imports
+		for i := 0; i < len(idxs); i++ {
+			for j := i + 1; j < len(idxs); j++ {
+				if idxs[j] < idxs[i] {
+					idxs[i], idxs[j] = idxs[j], idxs[i]
+				}
+			}
+		}
+		for _, idx := range idxs {
+			status := st.FuncItemStatus[idx]
+			if status == "" {
+				status = "completed"
+			}
+			args := ""
+			if !st.FuncCustom[idx] && status == "completed" {
+				args = "{}"
+			}
+			if b := st.FuncArgsBuf[idx]; b != nil && b.Len() > 0 {
+				args = b.String()
+			}
+			callID := st.FuncCallIDs[idx]
+			name := st.FuncNames[idx]
+			if callID == "" && st.CurrentFCID != "" {
+				callID = st.CurrentFCID
+			}
+			if st.isToolSearch(name) {
+				_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), buildResponsesToolSearchCallItem(callID, status, args))
+			} else if st.FuncCustom[idx] {
+				itemDoc := ojson.NewDocString(`{"id":"","type":"custom_tool_call","status":"completed","input":"","call_id":"","name":""}`)
+				_ = itemDoc.Set("id", fmt.Sprintf("ctc_%s", callID))
+				_ = itemDoc.Set("status", status)
+				input := ""
+				if patchCall := st.ApplyPatchCalls[fmt.Sprint(idx)]; patchCall != nil {
+					input = patchCall.Decoder.Input()
+				} else {
+					input = unwrapCustomToolInput(args)
+				}
+				_ = itemDoc.Set("input", input)
+				_ = itemDoc.Set("call_id", callID)
+				st.applyFunctionCallNamespaceFieldsDoc(itemDoc, name, "")
+				_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), itemDoc.Bytes())
+			} else {
+				itemDoc := ojson.NewDocString(`{"id":"","type":"function_call","status":"completed","arguments":"","call_id":"","name":""}`)
+				_ = itemDoc.Set("id", fmt.Sprintf("fc_%s", callID))
+				_ = itemDoc.Set("status", status)
+				_ = translatorcommon.SetStringWithoutHTMLEscapeDoc(itemDoc, "arguments", args)
+				_ = itemDoc.Set("call_id", callID)
+				st.applyFunctionCallNamespaceFieldsDoc(itemDoc, name, "")
+				_ = outputsWrapperDoc.SetRawBytes(fmt.Sprintf("arr.%d", st.FuncOutputIndices[idx]), itemDoc.Bytes())
+			}
+			hasOutputs = true
+		}
+	}
+	if hasOutputs {
+		outputsWrapper := outputsWrapperDoc.Bytes()
+		if ojson.GetBytesNoCopy(outputsWrapper, "arr.#").Int() > 0 {
+			_ = terminalDoc.SetRawBytes("response.output", []byte(ojson.GetBytesNoCopy(outputsWrapper, "arr").Raw))
+		}
+	}
+
+	reasoningLength := 0
+	for _, reasoning := range st.ReasoningItems {
+		reasoningLength += len(reasoning.Text)
+	}
+	reasoningTokens := int64(reasoningLength / 4)
+	usagePresent := st.Usage.HasUsage || reasoningTokens > 0
+	if usagePresent {
+		inputTokens, outputTokens, totalTokens, cachedTokens := st.Usage.OpenAIResponsesUsage()
+		_ = terminalDoc.Set("response.usage.input_tokens", inputTokens)
+		_ = terminalDoc.Set("response.usage.input_tokens_details.cached_tokens", cachedTokens)
+		_ = terminalDoc.Set("response.usage.output_tokens", outputTokens)
+		_ = terminalDoc.Set("response.usage.output_tokens_details.reasoning_tokens", reasoningTokens)
+		if totalTokens > 0 || st.Usage.HasUsage {
+			_ = terminalDoc.Set("response.usage.total_tokens", totalTokens)
+		}
+	}
+}
+
+func buildClaudeErrorResponsesObjectDoc(root ojson.Result) []byte {
+	code := strings.TrimSpace(root.Get("error.type").String())
+	if code == "" {
+		code = "api_error"
+	}
+	msg := strings.TrimSpace(root.Get("error.message").String())
+	if msg == "" {
+		msg = "Upstream Claude error"
+	}
+	errDoc := ojson.NewDocString(`{"code":"","message":""}`)
+	_ = errDoc.Set("code", code)
+	_ = errDoc.Set("message", msg)
+	return errDoc.Bytes()
+}
+
 // ConvertClaudeResponseToOpenAIResponsesNonStream aggregates Claude SSE into a single OpenAI Responses JSON.
-func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
+func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, param *any) []byte {
 	rawJSON, nativeModel := translatorcommon.ClaudeMessagesJSONToSSE(rawJSON)
 	// Aggregate Claude SSE lines into a single OpenAI Responses JSON (non-stream)
 	// We follow the same aggregation logic as the streaming variant but produce
@@ -1418,7 +1671,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 	}
 
 	reqBytes := pickRequestJSON(originalRequestRawJSON, requestRawJSON)
-	st := newClaudeToResponsesState(reqBytes, ClientToolSearchEnabledFor(ctx))
+	st := newClaudeToResponsesState(reqBytes, ClientToolSearchEnabledFor(ctx), inlineAdditionalToolsFor(ctx))
 	if param != nil {
 		*param = st
 	}
@@ -1428,11 +1681,23 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 
 	// Aggregation state
 	var (
-		responseID  string
-		createdAt   int64
-		stopReason  string
-		usageTokens claudeResponsesUsageTokens
+		responseID      string
+		createdAt       int64
+		stopReason      string
+		usageTokens     claudeResponsesUsageTokens
+		fallbackModel   string
+		fallbacks       translatorcommon.ClaudeFallbackChain
+		failed          bool
+		failedErrorRoot ojson.Result
 	)
+
+	if len(chunks) == 0 && ojson.ValidBytes(rawJSON) {
+		root := util.ParseGJSONBytesNoCopy(rawJSON)
+		if root.Get("type").String() == "error" {
+			failed = true
+			failedErrorRoot = root
+		}
+	}
 
 	type nonStreamOutputItem struct {
 		outputIndex   int
@@ -1446,6 +1711,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 		args          strings.Builder
 		inputSnapshot string
 		results       []byte
+		stopped       bool
 	}
 
 	blockToItem := make(map[int]*nonStreamOutputItem)
@@ -1486,6 +1752,14 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 				responseID = msg.Get("id").String()
 				createdAt = time.Now().Unix()
 				usageTokens.Merge(msg.Get("usage"))
+				defaultReqModel := st.RequestEcho.model
+				if defaultReqModel == "" {
+					defaultReqModel = modelName
+				}
+				if fromModel, toModel, ok := translatorcommon.ClaudePreTokenFallbackModels(originalRequestRawJSON, requestRawJSON, defaultReqModel, msg.Get("model").String()); ok {
+					fallbackModel = toModel
+					fallbacks.RecordPreToken(fromModel, toModel, "", nil)
+				}
 			}
 
 		case "content_block_start":
@@ -1499,6 +1773,21 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 				activeMessageItem = nil
 			}
 			switch typ {
+			case "fallback":
+				toModel := strings.TrimSpace(cb.Get("to.model").String())
+				fromModel := strings.TrimSpace(cb.Get("from.model").String())
+				if toModel != "" {
+					fallbackModel = strings.Clone(toModel)
+				}
+				defaultFrom := fromModel
+				if defaultFrom == "" {
+					defaultFrom = st.RequestEcho.model
+				}
+				if defaultFrom == "" {
+					defaultFrom = modelName
+				}
+				boundaryIdx := nextOutputIndex
+				fallbacks.RecordBlock(cb, defaultFrom, fallbackModel, "output_index", &boundaryIdx)
 			case "text":
 				item := activeMessageItem
 				if item == nil {
@@ -1517,7 +1806,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 				itemType := "function_call"
 				if st.isToolSearch(cb.Get("name").String()) {
 					itemType = "tool_search_call"
-				} else if st.ToolWinners[st.ToolNames.identity(cb.Get("name").String())].toolType == "custom" {
+				} else if d, ok := st.resolveToolWinner(cb.Get("name").String()); ok && d.toolType == "custom" {
 					itemType = "custom_tool_call"
 				}
 				item := blockToItem[idx]
@@ -1529,7 +1818,7 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 					st.FuncIdentityConflicts[idx] = true
 				}
 				if st.isApplyPatch(item.name) || st.isApplyPatch(name) {
-					if st.FuncIdentityConflicts[idx] || (name != "" && item.name != "" && st.ToolNames.identity(name) != st.ToolNames.identity(item.name)) {
+					if st.FuncIdentityConflicts[idx] || (name != "" && item.name != "" && st.resolvedToolIdentity(name) != st.resolvedToolIdentity(item.name)) {
 						st.SetToolInputError(fmt.Errorf("conflicting apply_patch call identity"))
 						return []byte(ojson.GetBytesNoCopy(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
 					}
@@ -1645,35 +1934,70 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 			}
 
 		case "content_block_stop":
-			// Output items are finalized after all deltas have been aggregated.
+			if item := blockToItem[int(root.Get("index").Int())]; item != nil {
+				item.stopped = true
+			}
 
 		case "message_delta":
-			usageTokens.Merge(root.Get("usage"))
+			usage := root.Get("usage")
+			usageTokens.Merge(usage)
 			if value := root.Get("delta.stop_reason"); value.Exists() {
 				stopReason = value.String()
 			}
+			defaultFrom := st.RequestEcho.model
+			if defaultFrom == "" {
+				defaultFrom = modelName
+			}
+			if iterModel, _ := fallbacks.RecordIterations(usage.Get("iterations"), defaultFrom, "", nil); iterModel != "" {
+				fallbackModel = iterModel
+			}
+
+		case "error":
+			failed = true
+			failedErrorRoot = root
+		}
+		if failed {
+			break
 		}
 	}
 
 	// Populate base fields
 	_, responseStatus, incompleteDetails := claudeResponsesTerminalState(stopReason)
+	if failed {
+		responseStatus = "failed"
+		incompleteDetails = nil
+		if createdAt <= 0 {
+			createdAt = time.Now().Unix()
+		}
+		_ = outDoc.SetRawBytes("error", buildClaudeErrorResponsesObjectDoc(failedErrorRoot))
+	}
 	_ = outDoc.Set("id", responseID)
 	_ = outDoc.Set("created_at", createdAt)
 	_ = outDoc.Set("status", responseStatus)
 	if len(incompleteDetails) > 0 {
 		_ = outDoc.SetRawBytes("incomplete_details", incompleteDetails)
 	}
-	if claudeStopReasonPauseTurn(stopReason) {
+	if !failed && claudeStopReasonPauseTurn(stopReason) {
 		_ = outDoc.Set("end_turn", false)
 	}
 
 	// Inject request echo fields as top-level (similar to streaming variant)
 	st.RequestEcho.applyDoc(outDoc, "")
+	if failed && (!st.RequestEcho.hasModel || st.RequestEcho.model == "") && modelName != "" {
+		_ = outDoc.Set("model", modelName)
+	}
 
 	// A native response's model is authoritative; otherwise retain request echo
 	// behavior, including the existing SSE path.
 	if nativeModel != "" {
 		_ = outDoc.Set("model", nativeModel)
+	}
+	if fallbackModel != "" {
+		_ = outDoc.Set("model", fallbackModel)
+	}
+	if latestFB := fallbacks.Latest(); len(latestFB) > 0 {
+		_ = outDoc.SetRawBytes("fallback", latestFB)
+		_ = outDoc.SetRawBytes("fallbacks", fallbacks.ArrayBytes())
 	}
 
 	// Build output array in the order of the original content blocks.
@@ -1682,6 +2006,14 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 		itemStatus := "completed"
 		if responseStatus == "incomplete" && i == len(outputItems)-1 {
 			itemStatus = "incomplete"
+		} else if failed {
+			if outputItem.itemType == "web_search_call" {
+				if len(outputItem.results) == 0 {
+					itemStatus = "incomplete"
+				}
+			} else if !outputItem.stopped {
+				itemStatus = "incomplete"
+			}
 		}
 		var item []byte
 		switch outputItem.itemType {
@@ -1695,7 +2027,11 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 			_ = itemDoc.SetRawBytes("summary", translatorcommon.JoinRawArray([][]byte{summary}))
 			item = itemDoc.Bytes()
 		case "web_search_call":
-			item = buildResponsesWebSearchCallItemWithStatus(outputItem.callID, claudeWebSearchQuery(outputItem.args.String()), claudeResponsesWebSearchStatus(stopReason, itemStatus, len(outputItem.results) > 0), outputItem.results)
+			wsStatus := itemStatus
+			if !failed {
+				wsStatus = claudeResponsesWebSearchStatus(stopReason, itemStatus, len(outputItem.results) > 0)
+			}
+			item = buildResponsesWebSearchCallItemWithStatus(outputItem.callID, claudeWebSearchQuery(outputItem.args.String()), wsStatus, outputItem.results)
 		case "message":
 			itemDoc := ojson.NewDocString(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
 			_ = itemDoc.Set("id", outputItem.id)
@@ -1716,16 +2052,22 @@ func ConvertClaudeResponseToOpenAIResponsesNonStream(ctx context.Context, _ stri
 				input := ""
 				if st.isApplyPatch(outputItem.name) {
 					patchCall := &translatorcommon.ApplyPatchCallState{}
-					if _, errPushArguments := patchCall.PushArguments(outputItem.args.String()); errPushArguments != nil {
-						st.SetToolInputError(errPushArguments)
-						return []byte(ojson.GetBytesNoCopy(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
+					if failed && itemStatus == "incomplete" {
+						if _, errPushArguments := patchCall.PushArguments(outputItem.args.String()); errPushArguments == nil {
+							input = patchCall.Decoder.Input()
+						}
+					} else {
+						if _, errPushArguments := patchCall.PushArguments(outputItem.args.String()); errPushArguments != nil {
+							st.SetToolInputError(errPushArguments)
+							return []byte(ojson.GetBytesNoCopy(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
+						}
+						_, fullInput, errFinishArguments := finishClaudeApplyPatchArguments(patchCall, outputItem.args.String(), outputItem.inputSnapshot)
+						if errFinishArguments != nil {
+							st.SetToolInputError(errFinishArguments)
+							return []byte(ojson.GetBytesNoCopy(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
+						}
+						input = fullInput
 					}
-					_, fullInput, errFinishArguments := finishClaudeApplyPatchArguments(patchCall, outputItem.args.String(), outputItem.inputSnapshot)
-					if errFinishArguments != nil {
-						st.SetToolInputError(errFinishArguments)
-						return []byte(ojson.GetBytesNoCopy(translatorcommon.ApplyPatchFailure(responseID, 0), "response").Raw)
-					}
-					input = fullInput
 				} else {
 					input = unwrapCustomToolInput(outputItem.args.String())
 				}

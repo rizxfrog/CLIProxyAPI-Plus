@@ -63,7 +63,7 @@ func TestDisabledRefreshOutcomeJobCycle(t *testing.T) {
 				if !m.beginRefreshJob(ctx, job) {
 					t.Fatal("refresh did not begin")
 				}
-				refreshed, err := m.refreshAuthForRequestAtEpoch(ctx, a.ID, "", job.registrationEpoch, refreshUnconditional)
+				refreshed, err := m.refreshAuthForRequestAtEpoch(ctx, a.ID, "", job.registrationEpoch)
 				if err != nil {
 					t.Fatal(err)
 				}

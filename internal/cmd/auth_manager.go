@@ -35,6 +35,8 @@ func newAuthManager() *sdkAuth.Manager {
 		sdkAuth.NewLobsteraiServerAuthenticator(),
 		sdkAuth.NewLoomyAuthenticator(),
 		sdkAuth.NewAirJellyAuthenticator(),
+		sdkAuth.CopilotAuthenticator{},
+		sdkAuth.NewGoogleUltraAuthenticator(),
 	)
 	return manager
 }

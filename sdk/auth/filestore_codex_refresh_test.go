@@ -2,12 +2,12 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -109,6 +109,26 @@ func TestFileTokenStoreCodexRefreshPreservesDiskConfiguration(t *testing.T) {
 					t.Fatalf("saved auth was not synchronized: %#v", updated)
 				}
 			})
+		}
+	}
+}
+
+func TestFileTokenStoreCodexConfigSaveRejectsInvalidSource(t *testing.T) {
+	dir := t.TempDir()
+	store := NewFileTokenStore()
+	store.SetBaseDir(dir)
+	grant := codexRefreshFixture()
+	grant.Disabled = true
+	path := filepath.Join(dir, grant.FileName)
+	for _, source := range []string{"{", "null", ""} {
+		if errWrite := os.WriteFile(path, []byte(source), 0o600); errWrite != nil {
+			t.Fatal(errWrite)
+		}
+		if _, errSave := store.Save(t.Context(), grant.Clone()); errSave == nil {
+			t.Fatal("configuration save accepted invalid credential JSON")
+		}
+		if data, errRead := os.ReadFile(path); errRead != nil || string(data) != source {
+			t.Fatalf("invalid source was not preserved: %v", errRead)
 		}
 	}
 }

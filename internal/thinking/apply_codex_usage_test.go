@@ -151,7 +151,7 @@ func TestExtractCodexReasoningEffortWithConfigurationUpdateTargetRouting(t *test
 			name = "supported"
 		}
 		t.Run(name, func(t *testing.T) {
-			info := &registry.ModelInfo{ID: "opaque-route", Type: "codex", SupportConfigurationUpdate: supported, Thinking: &registry.ThinkingSupport{Levels: []string{"low", "high", "xhigh"}}}
+			info := &registry.ModelInfo{ID: "opaque-route", Type: "codex", SupportConfigurationUpdate: supported, Thinking: &registry.ThinkingSupport{Levels: []string{"low", "medium", "high", "xhigh"}}}
 			body, err := thinking.ApplyThinkingWithModelInfoAndSummary([]byte(source), []byte(source), "opaque-route(high)", "openai-response", "codex", "codex", info, thinking.SummaryConfig{})
 			if err != nil {
 				t.Fatalf("ApplyThinkingWithModelInfoAndSummary() error = %v", err)
@@ -348,6 +348,7 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 	tests := []struct {
 		name         string
 		body         string
+		wantBody     string
 		wantEffort   string
 		wantLevel    thinking.ThinkingLevel
 		wantMode     thinking.ThinkingMode
@@ -379,9 +380,10 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 			wantEffort: "xhigh", wantLevel: thinking.LevelXHigh, wantMode: thinking.ModeLevel,
 		},
 		{
-			name:       "update disables thinking",
+			name:       "unsupported none uses minimum effort",
 			body:       `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}}]}`,
-			wantEffort: "none", wantMode: thinking.ModeNone, wantBaseline: thinking.LevelHigh,
+			wantBody:   `{"model":"gpt-6-sol","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"low"}}]}`,
+			wantEffort: "low", wantLevel: thinking.LevelLow, wantMode: thinking.ModeLevel, wantBaseline: thinking.LevelHigh,
 		},
 	}
 	for _, tc := range tests {
@@ -408,8 +410,12 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 					if err != nil {
 						t.Fatalf("ApplyThinking() error = %v", err)
 					}
-					if !bytes.Equal(applied, body) {
-						t.Fatalf("native Responses body changed: got %s, want %s", applied, body)
+					wantBody := body
+					if tc.wantBody != "" {
+						wantBody = []byte(tc.wantBody)
+					}
+					if !bytes.Equal(applied, wantBody) {
+						t.Fatalf("native Responses body = %s, want %s", applied, wantBody)
 					}
 					if got := thinking.ExtractTranslatedReasoningEffort(applied, "codex"); got != tc.wantEffort {
 						t.Errorf("effective effort = %q, want %q", got, tc.wantEffort)
@@ -439,6 +445,52 @@ func TestApplyThinkingLogsNativeResponsesEffectiveEffort(t *testing.T) {
 						}
 					}
 				})
+			}
+		})
+	}
+}
+
+func TestApplyThinkingLogsExecutionProvider(t *testing.T) {
+	logger := log.StandardLogger()
+	previousLevel := logger.GetLevel()
+	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
+	hook := logtest.NewLocal(logger)
+	logger.SetLevel(log.DebugLevel)
+	t.Cleanup(func() {
+		logger.ReplaceHooks(previousHooks)
+		logger.SetLevel(previousLevel)
+	})
+
+	const bodyLog = "thinking: original config from request |"
+	const suffixLog = "thinking: config from model suffix |"
+	const processedLog = "thinking: processed config to apply |"
+	for _, tc := range []struct {
+		name, provider, modelType, suffix string
+		wantEffort, wantSourceLog         string
+	}{
+		{"Copilot request body", "copilot", "copilot", "", "medium", bodyLog},
+		{"Copilot model suffix", "copilot", "copilot", "(high)", "high", suffixLog},
+		{"configured executor differs from model type", "compat-upstream", "openai-compatibility", "", "medium", bodyLog},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hook.Reset()
+			model := &registry.ModelInfo{ID: "gpt-6-luna", Type: tc.modelType, Thinking: &registry.ThinkingSupport{Levels: []string{"low", "medium", "high"}}}
+			doc := ojson.NewDocString(`{"reasoning":{"effort":"low"}}`)
+			source := []byte(`{"reasoning_effort":"medium"}`)
+			if err := thinking.ApplyThinkingWithModelInfoDoc(doc, source, model.ID+tc.suffix, "openai", "openai-response", tc.provider, model); err != nil {
+				t.Fatal(err)
+			}
+			if got := doc.Get("reasoning.effort").String(); got != tc.wantEffort {
+				t.Errorf("reasoning.effort = %q, want %q", got, tc.wantEffort)
+			}
+			entries := hook.AllEntries()
+			if len(entries) != 2 || entries[0].Message != tc.wantSourceLog || entries[1].Message != processedLog {
+				t.Fatalf("expected %q and %q, got %v", tc.wantSourceLog, processedLog, entries)
+			}
+			for _, entry := range entries {
+				if got := entry.Data["provider"]; got != tc.provider {
+					t.Errorf("%q provider = %v, want %q", entry.Message, got, tc.provider)
+				}
 			}
 		})
 	}
