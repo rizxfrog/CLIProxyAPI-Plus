@@ -2,20 +2,27 @@ package executor
 
 import (
 	"context"
-	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 func TestTraeSSEDoneEmitsRawJSONOnly(t *testing.T) {
 	state := newTraeSSEState("glm-5.2")
-	frames := state.dispatchEvent("done", `{"finish_reason":"tool_calls"}`)
+	state.dispatchEvent("output", `{"response":"ok"}`)
+	frames := state.dispatchEvent("done", `{"finish_reason":"stop"}`)
 	if len(frames) != 1 {
 		t.Fatalf("done frames = %d, want 1", len(frames))
 	}
@@ -33,7 +40,11 @@ func TestTraeSSEDoneEmitsRawJSONOnly(t *testing.T) {
 
 func TestTraeNormalizeMessagesMapsDeveloperToSystem(t *testing.T) {
 	body := []byte(`{"model":"glm-5.2","messages":[{"role":"developer","content":"Use the tool."}]}`)
-	out := traeNormalizeMessages(body)
+	doc, _, errBuild := helps.TraeChatBody(ojson.NewDoc(body), "glm-5.2", "test", nil)
+	if errBuild != nil {
+		t.Fatal(errBuild)
+	}
+	out := doc.Bytes()
 	var payload struct {
 		Messages []struct {
 			Role string `json:"role"`
@@ -50,8 +61,12 @@ func TestTraeNormalizeMessagesMapsDeveloperToSystem(t *testing.T) {
 func TestTraeToolCallFunctionCallMapsToOpenAIFunction(t *testing.T) {
 	state := newTraeSSEState("glm-5.2")
 	frames := state.dispatchEvent("output", `{"response":"","tool_calls":[{"index":0,"id":"call_1","type":"function","function_call":{"name":"bash","arguments":"{\"command\":\"printf hi\"}"}}]}`)
-	if len(frames) != 2 {
-		t.Fatalf("tool output frames = %d, want role + tool call", len(frames))
+	if len(frames) != 0 {
+		t.Fatal("tool calls must be validated before emission")
+	}
+	frames = state.dispatchEvent("done", `{}`)
+	if len(frames) != 3 {
+		t.Fatalf("tool output frames = %d, want role + tool call + finish", len(frames))
 	}
 	var chunk struct {
 		Choices []struct {
@@ -146,5 +161,189 @@ func TestTraeExecuteStreamSurfacesUpstreamErrorEvent(t *testing.T) {
 	statusExec, okExec := errExecute.(interface{ StatusCode() int })
 	if !okExec || statusExec.StatusCode() != http.StatusTooManyRequests {
 		t.Fatalf("Execute() error status = %v, want 429", errExecute)
+	}
+}
+
+func runTraeMock(t *testing.T, cfg *config.Config, model, payload string, format sdktranslator.Format, stream bool, handler http.HandlerFunc) (string, error) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	auth := &cliproxyauth.Auth{ID: "test", Provider: "trae", Attributes: map[string]string{"api_key": "token", "base_url": server.URL}}
+	e := NewTraeExecutor(cfg)
+	input := ojson.NewDocString(payload)
+	if err := input.Set("stream", stream); err != nil {
+		t.Fatal(err)
+	}
+	req := cliproxyexecutor.Request{Model: model, Payload: input.Bytes()}
+	opts := cliproxyexecutor.Options{SourceFormat: format, Stream: stream, OriginalRequest: req.Payload}
+	if !stream {
+		res, err := e.Execute(t.Context(), auth, req, opts)
+		return string(res.Payload), err
+	}
+	res, err := e.ExecuteStream(t.Context(), auth, req, opts)
+	if err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	for c := range res.Chunks {
+		if c.Err != nil {
+			return out.String(), c.Err
+		}
+		out.Write(c.Payload)
+		out.WriteByte('\n')
+	}
+	return out.String(), nil
+}
+
+const traeTestPrompt = `{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}]}`
+
+func TestTraeClientFormats(t *testing.T) {
+	for _, tc := range []struct {
+		format     sdktranslator.Format
+		input, end string
+	}{
+		{sdktranslator.FormatOpenAI, traeTestPrompt, "finish_reason"},
+		{sdktranslator.FormatClaude, `{"model":"glm-5.3","max_tokens":256,"messages":[{"role":"user","content":"hi"}]}`, "message_stop"},
+		{sdktranslator.FormatOpenAIResponse, `{"model":"glm-5.3","input":"hi"}`, "response.completed"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprint(tc.format, stream), func(t *testing.T) {
+				out, err := runTraeMock(t, &config.Config{}, "glm-5.3", tc.input, tc.format, stream, func(w http.ResponseWriter, r *http.Request) {
+					raw, _ := io.ReadAll(r.Body)
+					doc := ojson.NewDoc(raw)
+					if r.URL.Path != TraeChatPath || doc.Get("function").String() != "solo_work_lite" || doc.Get("messages.0.content.0.text").String() != "hi" || len(r.Header.Get("X-Device-Id")) != 15 {
+						t.Errorf("bad request %s", raw)
+					}
+					_, _ = io.WriteString(w, `data: {"response":"world"}
+
+data: {"prompt_tokens":5,"completion_tokens":2,"cached_tokens":"3","reasoning_tokens":1}
+
+data: [DONE]
+
+`)
+				})
+				if err != nil || !strings.Contains(out, "world") || stream && !strings.Contains(out, tc.end) {
+					t.Fatalf("response %s err %v", out, err)
+				}
+				if !stream && tc.format == sdktranslator.FormatOpenAI {
+					usage := ojson.NewDocString(out).Get("usage")
+					if usage.Get("total_tokens").Int() != 7 || usage.Get("prompt_tokens_details.cached_tokens").Int() != 3 || usage.Get("completion_tokens_details.reasoning_tokens").Int() != 1 {
+						t.Fatal(out)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestTraePayloadBoundaryAndTools(t *testing.T) {
+	for _, model := range []string{"deepseek-v4.1-flash-1214", "glm-5.4"} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprint(model, stream), func(t *testing.T) {
+				override, filter := "max_tokens", "request_id"
+				if model == "glm-5.4" {
+					override, filter = "run_context.agent.config_name", "turn.agent_run_id"
+				}
+				match := []config.PayloadModelRule{{Name: "*"}}
+				cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: match, Params: map[string]any{override: "override"}}}, Filter: []config.PayloadFilterRule{{Models: match, Params: []string{filter}}}}}
+				before := helps.PayloadConfigEvaluationCount()
+				input := `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"prev","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"prev","content":"result"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`
+				out, err := runTraeMock(t, cfg, model, input, sdktranslator.FormatOpenAI, stream, func(w http.ResponseWriter, r *http.Request) {
+					raw, _ := io.ReadAll(r.Body)
+					doc := ojson.NewDoc(raw)
+					if doc.Get(override).String() != "override" || doc.Get(filter).Exists() {
+						t.Errorf("payload rules lost %s", raw)
+					}
+					if model == "glm-5.4" {
+						if r.URL.Path != "/api/agent/v5/generate" || doc.Get("run_context.capabilities.available_tool_list.0").String() != "mcp_codex_lookup" || !strings.Contains(doc.Get("input.user_message.messages.0.text_content").String(), "result") {
+							t.Errorf("V5 request %s", raw)
+						}
+						_, _ = io.WriteString(w, `event: tool_call_delta
+data: {"tool_call_id":"abc","tool_name":"mcp_codex_lookup","arguments_delta":"{"}
+
+event: tool_call_delta
+data: {"tool_call_id":"abc","arguments_delta":"}"}
+
+event: request_completion
+data: {}
+
+`)
+					} else {
+						if doc.Get("function").String() != "solo_agent_remote" || doc.Get("config_name").Exists() || doc.Get("messages.2.name").String() != "lookup" || doc.Get("tools.0.function.parameters").IsObject() {
+							t.Errorf("agent request %s", raw)
+						}
+						_, _ = io.WriteString(w, `data: {"tool_calls":[{"index":0,"id":"abc","function_call":{"name":"lookup","arguments":"{"}}]}
+data: {"tool_calls":[{"index":0,"function_call":{"arguments":"}"}}]}
+data: [DONE]
+`)
+					}
+				})
+				if err != nil || helps.PayloadConfigEvaluationCount()-before != 1 || !strings.Contains(out, `"name":"lookup"`) || !strings.Contains(out, `"arguments":"{}"`) || !strings.Contains(out, `"finish_reason":"tool_calls"`) {
+					t.Fatalf("result %s err %v", out, err)
+				}
+			})
+		}
+	}
+}
+
+func TestTraeIncompleteAndRejected(t *testing.T) {
+	for data, status := range map[string]int{`[DONE]`: 502, `{"code":4008}`: 429, `{"error":{"code":"4015"}}`: 403, `{"code":4026}`: 400, `{"response":"partial"}`: 502, `{"tool_calls":[{"function_call":{"name":"foo","arguments":"{"}}]}
+data: [DONE]`: 502} {
+		_, err := runTraeMock(t, &config.Config{}, "glm-5.3", traeTestPrompt, sdktranslator.FormatOpenAI, false, func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, "data: "+data+"\n") })
+		if e, ok := err.(traeStatusError); !ok || e.StatusCode() != status {
+			t.Errorf("%s: %v", data, err)
+		}
+	}
+}
+
+func TestTraeRefreshUsesOAuthHost(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != TraeExchangePath {
+			t.Error(r.URL.Path)
+		}
+		_, _ = io.WriteString(w, `{"Result":{"Token":"new","TokenExpireAt":1900000000000}}`)
+	}))
+	defer server.Close()
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{"base_url": "http://invalid.invalid"}, Metadata: map[string]any{"refresh_token": "retain", "api_host": server.URL, "access_token": "old"}}
+	next, err := NewTraeExecutor(&config.Config{}).Refresh(t.Context(), auth)
+	if err != nil || next.Metadata["refresh_token"] != "retain" || next.Metadata["expires_at"] != int64(1900000000) || next.Attributes["api_key"] != "new" || auth.Metadata["access_token"] != "old" {
+		t.Fatalf("incorrect refresh: %v", err)
+	}
+}
+
+func TestTraeSessionAndInlineImages(t *testing.T) {
+	src := ojson.NewDocString(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]}]}`)
+	build := func(account string) *ojson.Doc {
+		doc, _, err := helps.TraeChatBody(src, "glm-5.3", account, http.Header{"Session-Id": []string{"shared"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	first, second, other := build("a"), build("a"), build("b")
+	if first.Get("session_id").String() != second.Get("session_id").String() || first.Get("request_id").String() == second.Get("request_id").String() || first.Get("session_id").String() == other.Get("session_id").String() {
+		t.Fatal("invalid request or session isolation")
+	}
+	if first.Get("messages.0.content.0.image_url.url").String() != "data:image/png;base64,YWJj" {
+		t.Fatal("missing image")
+	}
+	if _, _, err := helps.TraeChatBody(src, "glm-5.4", "a", nil); err == nil {
+		t.Fatal("V5 image silently accepted")
+	}
+	_ = src.Set("messages.0.content.0.image_url.url", "https://example.invalid/image.png")
+	if _, _, err := helps.TraeChatBody(src, "glm-5.3", "a", nil); err == nil {
+		t.Fatal("remote image accepted")
+	}
+}
+
+func TestTraeRetryAfter(t *testing.T) {
+	_, err := runTraeMock(t, &config.Config{}, "glm-5.3", traeTestPrompt, sdktranslator.FormatOpenAI, true, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "30")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"code":4011}`)
+	})
+	e, ok := err.(traeStatusError)
+	if !ok || e.StatusCode() != 429 || e.RetryAfter() == nil || e.RetryAfter().Seconds() != 30 {
+		t.Fatalf("missing scheduler hint %v", err)
 	}
 }

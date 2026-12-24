@@ -5,41 +5,40 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	traeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/trae"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
-// TraeWork 桌面客户端（TRAE SOLO CN）上游常量。
-// 逆向自 https://github.com/router-for-me/traework2api，对应 SOLO 中国版
-// solo_work_lite 免费对话通道。
 // The gateway host, app id and IDE version live in internal/auth/trae so the
 // catalogue probe and the executor authenticate with one definition.
 const (
 	// TraeAgentHost is the SOLO CN agent gateway used by the desktop IDE.
 	TraeAgentHost = traeauth.AgentHost
 	// TraeOAuthHost hosts ExchangeToken / GetUserInfo.
-	TraeOAuthHost = "https://api.trae.com.cn"
+	TraeOAuthHost = traeauth.OAuthHost
 
 	// TraeClientID is the public OAuth client id shipped with the SOLO desktop client.
-	TraeClientID = "en1oxy7wnw8j9n"
+	TraeClientID = traeauth.ClientID
 	// TraeFunction is the SOLO work-lite free chat function.
 	TraeFunction = "solo_work_lite"
 
@@ -47,7 +46,7 @@ const (
 	// The upstream gates newer config_names (e.g. glm-5.3, kimi-k3) on the reported
 	// client build: an outdated version makes the model list omit them and chat
 	// requests answer 4001 "param is invalid". Keep in sync with the shipped
-	// desktop client (reverse-engineered: app 1.107.1 -> X-Ide-Version 0.1.52).
+	// desktop client.
 	TraeIdeVersion = traeauth.IdeVersion
 
 	// TraeChatPath is the llm_utils_chat endpoint path.
@@ -85,14 +84,7 @@ func (c traeAuthCredentials) agentHeaders() traeauth.AgentHeaders {
 	}
 }
 
-// TraeExecutor translates OpenAI chat requests to the TRAE SOLO CN desktop
-// channel (solo_work_lite / llm_utils_chat) and converts the upstream SSE
-// event stream back into OpenAI-compatible responses.
-//
-// The upstream protocol is a single POST returning a text/event-stream with
-// event types: metadata, timing_cost, output, extra_info, token_usage, done,
-// and error. The output event carries content / reasoning_content / tool_calls
-// deltas which are accumulated and emitted as OpenAI chat.completion chunks.
+// TraeExecutor bridges the CN SOLO chat and V5 generate streams through OpenAI format.
 type TraeExecutor struct {
 	cfg *config.Config
 }
@@ -141,116 +133,202 @@ func (e *TraeExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth,
 	return helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0).Do(httpReq)
 }
 
-// Execute performs a non-streaming chat completion against Trae SOLO CN.
-// The upstream only supports streaming, so the executor drives a streamed
-// request and aggregates the SOLO SSE events into a chat.completion.
-func (e *TraeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	streamResult, errStream := e.ExecuteStream(ctx, auth, req, opts)
-	if errStream != nil {
-		return resp, errStream
+// Execute aggregates the same validated events as ExecuteStream before
+// translating the complete OpenAI response to the caller's wire format.
+func (e *TraeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	run, err := e.start(ctx, auth, req, opts, false)
+	if err != nil {
+		return cliproxyexecutor.Response{}, err
 	}
-	if streamResult == nil {
-		return resp, nil
+	if err = run.read(ctx, nil); err != nil {
+		return cliproxyexecutor.Response{}, err
 	}
-
-	agg := newTraeSSEState(req.Model)
-	for chunk := range streamResult.Chunks {
-		if chunk.Err != nil {
-			return resp, chunk.Err
-		}
-		agg.consumePayload(chunk.Payload)
-	}
-
-	return cliproxyexecutor.Response{
-		Payload: agg.nonStreamResponse(),
-		Headers: streamResult.Headers,
-	}, nil
+	var param any
+	body := sdktranslator.TranslateNonStream(ctx, sdktranslator.FormatOpenAI, run.format, req.Model, helps.ApplyPatchOriginalRequest(req, opts), run.body, run.state.nonStreamResponse(), &param)
+	return cliproxyexecutor.Response{Payload: body, Headers: run.response.Header.Clone()}, nil
 }
 
-// ExecuteStream performs the llm_utils_chat POST and translates the upstream
-// SOLO SSE stream into OpenAI chat.completion.chunk frames.
 func (e *TraeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	creds := traeCredentialsFromAuth(auth)
-	if strings.TrimSpace(creds.accessToken) == "" {
-		return nil, traeStatusError{code: http.StatusUnauthorized, msg: "trae executor: missing access token"}
+	run, err := e.start(ctx, auth, req, opts, true)
+	if err != nil {
+		return nil, err
 	}
-
-	body, errBody := e.prepareTraeBody(req, opts)
-	if errBody != nil {
-		return nil, errBody
-	}
-
-	request, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, e.agentEndpoint(auth, TraeChatPath), bytes.NewReader(body))
-	if errRequest != nil {
-		return nil, errRequest
-	}
-	applyTraeChatHeaders(request, auth, creds, true)
-
-	httpResp, errDo := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0).Do(request)
-	if errDo != nil {
-		return nil, errDo
-	}
-	if errStatus := traeResponseError(httpResp); errStatus != nil {
-		_ = httpResp.Body.Close()
-		return nil, errStatus
-	}
-
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
 		defer close(out)
-		defer func() {
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("trae executor: close stream body error: %v", errClose)
-			}
-		}()
-
-		state := newTraeSSEState(req.Model)
-		emit := func(frame []byte) bool {
+		var param any
+		send := func(chunk cliproxyexecutor.StreamChunk) error {
 			select {
-			case out <- cliproxyexecutor.StreamChunk{Payload: frame}:
-				return true
+			case out <- chunk:
+				return nil
 			case <-ctx.Done():
-				return false
+				return ctx.Err()
 			}
 		}
-		emitErr := func(err error) {
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: err}:
-			case <-ctx.Done():
+		emit := func(frame []byte) error {
+			if run.format == sdktranslator.FormatOpenAI {
+				if string(frame) == "[DONE]" {
+					return nil
+				}
+				return send(cliproxyexecutor.StreamChunk{Payload: frame})
 			}
-		}
-
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, 1_048_576)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			frames := state.consumeSSELine(line)
-			for _, frame := range frames {
-				if !emit(frame) {
-					return
+			chunks := sdktranslator.TranslateStream(ctx, sdktranslator.FormatOpenAI, run.format, req.Model, helps.ApplyPatchOriginalRequest(req, opts), run.body, append([]byte("data: "), frame...), &param)
+			for _, p := range chunks {
+				if len(p) > 0 {
+					if errSend := send(cliproxyexecutor.StreamChunk{Payload: p}); errSend != nil {
+						return errSend
+					}
 				}
 			}
-			if state.err != nil {
-				emitErr(state.err)
-				return
-			}
+			return nil
 		}
-		if errScan := scanner.Err(); errScan != nil {
-			emitErr(fmt.Errorf("trae executor: read stream: %w", errScan))
+		if errRead := run.read(ctx, emit); errRead != nil {
+			_ = send(cliproxyexecutor.StreamChunk{Err: errRead})
 			return
 		}
-		if state.err != nil {
-			emitErr(state.err)
-			return
+		_ = emit([]byte("[DONE]"))
+	}()
+	return &cliproxyexecutor.StreamResult{Headers: run.response.Header.Clone(), Chunks: out}, nil
+}
+
+type traeRun struct {
+	response *http.Response
+	state    *traeSSEState
+	body     []byte
+	format   sdktranslator.Format
+	reporter *helps.UsageReporter
+}
+
+func (e *TraeExecutor) start(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool) (run *traeRun, err error) {
+	model := thinking.ParseSuffix(req.Model).ModelName
+	if model == "" {
+		model = TraeDefaultModel
+	}
+	reporter := helps.NewExecutorUsageReporter(ctx, e, model, auth)
+	reporter.SetStream(stream)
+	defer reporter.TrackFailure(ctx, &err)
+	creds := traeCredentialsFromAuth(auth)
+	if creds.accessToken == "" {
+		return nil, traeStatusError{code: 401, msg: "trae: missing access token"}
+	}
+	if opts.SourceFormat == "" {
+		opts.SourceFormat = sdktranslator.FormatOpenAI
+	}
+	from, to := opts.SourceFormat, sdktranslator.FormatOpenAI
+	original := opts.OriginalRequest
+	if len(original) == 0 {
+		original = req.Payload
+	}
+	original, translated, changed, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, opts.Headers, e.cfg, from, to, model, original, req.Payload, stream, helps.APIKeyModelIsCompat(req))
+	if err != nil {
+		return nil, err
+	}
+	src := ojson.NewDoc(translated)
+	if err = helps.ApplyRequestThinkingDoc(src, req, opts, from.String(), to.String(), e.Identifier(), changed); err != nil {
+		return nil, err
+	}
+	scope, _ := opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
+	if session, _ := opts.Metadata[cliproxyexecutor.DerivedSessionIDMetadataKey].(string); session != "" && !src.Get("prompt_cache_key").Exists() {
+		_ = src.Set("prompt_cache_key", session)
+	}
+	doc, names, err := helps.TraeChatBody(src, model, scope+"\x00"+auth.ID+"\x00"+creds.uid, opts.Headers)
+	if err != nil {
+		return nil, traeStatusError{code: 400, msg: err.Error()}
+	}
+	path := TraeChatPath
+	if traeauth.ChatRoute(model) == "v5" {
+		path = "/api/agent/v5/generate"
+	}
+	helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), model, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
+	body := doc.Bytes()
+	reporter.SetTranslatedReasoningEffort(translated, to.String())
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, e.agentEndpoint(auth, path), bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	applyTraeChatHeaders(request, auth, creds, true)
+	client := *reporter.TrackHTTPClientRoundTripOnly(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	response, err := client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	if err = traeResponseError(response); err != nil {
+		_ = response.Body.Close()
+		return nil, err
+	}
+	state := newTraeSSEState(model)
+	state.names = names
+	state.aggregate = !stream
+	return &traeRun{response, state, translated, cliproxyexecutor.ResponseFormatOrSource(opts), reporter}, nil
+}
+
+func (r *traeRun) read(ctx context.Context, emit func([]byte) error) (err error) {
+	defer func() {
+		if closeErr := r.response.Body.Close(); closeErr != nil {
+			log.WithError(closeErr).Debug("trae: close response body")
 		}
-		for _, frame := range state.finishFrames() {
-			if !emit(frame) {
-				return
-			}
+		usage := helps.ParseOpenAIUsage(r.state.usageFrame())
+		if err != nil {
+			r.reporter.PublishFailureWithDetail(ctx, usage, err)
+		} else {
+			r.reporter.Publish(ctx, usage)
 		}
 	}()
-
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+	scanner := bufio.NewScanner(r.response.Body)
+	scanner.Buffer(nil, 16<<20)
+	state := r.state
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "event:") {
+			state.event = strings.TrimSpace(line[6:])
+			continue
+		}
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			line = strings.TrimSpace(line[5:])
+		} else if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		frames := state.dispatchEvent(state.event, line)
+		state.event = ""
+		if state.err != nil {
+			return state.err
+		}
+		if emit != nil {
+			for _, frame := range frames {
+				if err = emit(frame); err != nil {
+					return err
+				}
+			}
+		}
+		if state.finished {
+			return nil
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err = scanner.Err(); err != nil {
+		return fmt.Errorf("trae: read stream: %w", err)
+	}
+	if state.finish != "" {
+		frames := state.complete()
+		if state.err != nil {
+			return state.err
+		}
+		if emit != nil {
+			for _, f := range frames {
+				if err = emit(f); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	return traeStatusError{code: 502, msg: "trae: stream ended without a terminal event"}
 }
 
 // Refresh rotates the Trae access token via ExchangeToken. The desktop client
@@ -269,13 +347,17 @@ func (e *TraeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 	if strings.TrimSpace(host) == "" {
 		host = TraeOAuthHost
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"ClientID":     TraeClientID,
-		"RefreshToken": creds.refreshToken,
-		"ClientSecret": "-",
-		"UserID":       "",
-	})
-	request, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(host, "/")+TraeExchangePath, bytes.NewReader(payload))
+	path := TraeExchangePath
+	payload, err := traeauth.BoundRefresh(auth.Metadata, creds.agentHeaders(), creds.refreshToken)
+	if err != nil {
+		return nil, err
+	}
+	if payload != nil {
+		path = traeauth.ExchangeV3Path
+	} else {
+		payload, _ = json.Marshal(map[string]string{"ClientID": TraeClientID, "RefreshToken": creds.refreshToken, "ClientSecret": "-", "UserID": creds.uid})
+	}
+	request, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(host, "/")+path, bytes.NewReader(payload))
 	if errRequest != nil {
 		return nil, errRequest
 	}
@@ -283,7 +365,12 @@ func (e *TraeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("User-Agent", "Trae/"+TraeIdeVersion)
 
-	httpResp, errDo := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0).Do(request)
+	if path == traeauth.ExchangeV3Path && creds.accessToken != "" {
+		request.Header.Set("Authorization", "Cloud-IDE-JWT "+creds.accessToken)
+	}
+	client := *helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	httpResp, errDo := client.Do(request)
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -292,50 +379,37 @@ func (e *TraeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 			log.Errorf("trae executor: close exchange body error: %v", errClose)
 		}
 	}()
-	respBody, errRead := io.ReadAll(httpResp.Body)
+	respBody, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 1<<20))
 	if errRead != nil {
 		return nil, errRead
 	}
 	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		return nil, traeStatusError{code: httpResp.StatusCode, msg: string(respBody)}
+		return nil, traeStatusError{code: httpResp.StatusCode, msg: fmt.Sprintf("trae: token exchange HTTP %d", httpResp.StatusCode)}
 	}
-	var envelope struct {
-		Result struct {
-			Token               string `json:"Token"`
-			RefreshToken        string `json:"RefreshToken"`
-			TokenExpireAt       int64  `json:"TokenExpireAt"`
-			TokenExpireDuration int64  `json:"TokenExpireDuration"`
-		} `json:"Result"`
+	token, err := traeauth.ParseExchange(respBody)
+	if err != nil {
+		return nil, err
 	}
-	if errUnmarshal := json.Unmarshal(respBody, &envelope); errUnmarshal != nil {
-		return nil, fmt.Errorf("trae executor: exchange parse: %w", errUnmarshal)
+	if token.UID != "" && creds.uid != "" && token.UID != creds.uid {
+		return nil, fmt.Errorf("trae: refreshed account identity mismatch")
 	}
-	if strings.TrimSpace(envelope.Result.Token) == "" {
-		return nil, fmt.Errorf("trae executor: exchange returned no token — re-login required")
-	}
-
 	prepared := auth.Clone()
 	if prepared.Metadata == nil {
 		prepared.Metadata = make(map[string]any)
 	}
-	prepared.Metadata["access_token"] = envelope.Result.Token
-	if strings.TrimSpace(envelope.Result.RefreshToken) != "" {
-		prepared.Metadata["refresh_token"] = envelope.Result.RefreshToken
+	prepared.Metadata["access_token"] = token.AccessToken
+	if strings.TrimSpace(token.RefreshToken) != "" {
+		prepared.Metadata["refresh_token"] = token.RefreshToken
 	}
-	expiresAt := envelope.Result.TokenExpireAt
-	if expiresAt > 1e12 {
-		expiresAt /= 1000
-	}
-	if expiresAt <= 0 && envelope.Result.TokenExpireDuration > 0 {
-		expiresAt = time.Now().Add(time.Duration(envelope.Result.TokenExpireDuration) * time.Second).Unix()
-	}
+	expiresAt := token.ExpiresAt
 	if expiresAt > 0 {
 		prepared.Metadata["expires_at"] = expiresAt
+		prepared.Metadata["expired"] = time.Unix(expiresAt, 0).UTC().Format(time.RFC3339)
 	}
 	if prepared.Attributes == nil {
 		prepared.Attributes = make(map[string]string)
 	}
-	prepared.Attributes["api_key"] = envelope.Result.Token
+	prepared.Attributes["api_key"] = token.AccessToken
 	return prepared, nil
 }
 
@@ -356,202 +430,6 @@ func (e *TraeExecutor) agentEndpoint(auth *cliproxyauth.Auth, path string) strin
 	return strings.TrimRight(base, "/") + path
 }
 
-// prepareTraeBody rewrites an OpenAI-shaped payload into the SOLO
-// llm_utils_chat request format:
-//
-//	{function:"solo_work_lite", stream:true, config_name:<model>, model:<model>}
-func (e *TraeExecutor) prepareTraeBody(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) ([]byte, error) {
-	body := bytes.Clone(req.Payload)
-	if len(body) == 0 {
-		return nil, traeStatusError{code: http.StatusBadRequest, msg: "trae executor: empty request payload"}
-	}
-
-	body, _ = sjson.SetBytes(body, "stream", true)
-	body, _ = sjson.SetBytes(body, "function", TraeFunction)
-
-	model := strings.TrimSpace(req.Model)
-	if model == "" {
-		model = TraeDefaultModel
-	}
-	body, _ = sjson.SetBytes(body, "config_name", model)
-	body, _ = sjson.SetBytes(body, "model", model)
-
-	body = traeNormalizeMessages(body)
-	body = traeNormalizeToolChoice(body)
-	body = traeNormalizeTools(body)
-	return body, nil
-}
-
-// traeNormalizeMessages converts OpenAI message content to the SOLO shape:
-// string content becomes [{type:"text",text:...}], and assistant tool_calls
-// are rewritten from function to function_call.
-func traeNormalizeMessages(body []byte) []byte {
-	messages := gjson.GetBytes(body, "messages")
-	if !messages.IsArray() {
-		return body
-	}
-	changed := false
-	var out []any
-	messages.ForEach(func(_, mi gjson.Result) bool {
-		msg := mi.Value()
-		m, _ := msg.(map[string]any)
-		if m == nil {
-			out = append(out, msg)
-			return true
-		}
-
-		role, _ := m["role"].(string)
-		// Pi and newer OpenAI clients may send developer messages. The SOLO
-		// native agent accepts system/assistant/user/tool/function, so preserve
-		// the instruction semantics by mapping developer to system.
-		if role == "developer" {
-			m["role"] = "system"
-			changed = true
-			role = "system"
-		}
-		if role == "assistant" {
-			if tcs, ok := m["tool_calls"].([]any); ok {
-				kept := make([]any, 0, len(tcs))
-				for _, tci := range tcs {
-					tc, _ := tci.(map[string]any)
-					if tc == nil {
-						continue
-					}
-					if fn, ok := tc["function"].(map[string]any); ok {
-						tc["function_call"] = fn
-						delete(tc, "function")
-						changed = true
-					}
-					if fc, ok := tc["function_call"].(map[string]any); ok {
-						name, _ := fc["name"].(string)
-						if strings.TrimSpace(name) == "" {
-							continue
-						}
-					}
-					kept = append(kept, tc)
-				}
-				if len(kept) == 0 {
-					delete(m, "tool_calls")
-					changed = true
-				} else {
-					m["tool_calls"] = kept
-				}
-			}
-		}
-
-		if content, present := m["content"]; present && content != nil {
-			switch c := content.(type) {
-			case string:
-				m["content"] = []any{map[string]any{"type": "text", "text": c}}
-				changed = true
-			default:
-				// Already an array: pass through (multimodal).
-			}
-		}
-		out = append(out, m)
-		return true
-	})
-	if !changed {
-		return body
-	}
-	marshaled, errMarshal := json.Marshal(out)
-	if errMarshal != nil {
-		return body
-	}
-	body, _ = sjson.SetRawBytes(body, "messages", marshaled)
-	return body
-}
-
-// traeNormalizeToolChoice rewrites OpenAI tool_choice into the upstream
-// string form ("none" suppresses tools entirely).
-func traeNormalizeToolChoice(body []byte) []byte {
-	raw := gjson.GetBytes(body, "tool_choice")
-	if !raw.Exists() {
-		return body
-	}
-	switch v := raw.Value().(type) {
-	case string:
-		if strings.EqualFold(strings.TrimSpace(v), "none") {
-			body, _ = sjson.DeleteBytes(body, "tool_choice")
-			body, _ = sjson.DeleteBytes(body, "tools")
-			body, _ = sjson.DeleteBytes(body, "functions")
-		}
-	case map[string]any:
-		typ := strings.ToLower(strings.TrimSpace(fmt.Sprint(v["type"])))
-		switch typ {
-		case "none":
-			body, _ = sjson.DeleteBytes(body, "tool_choice")
-			body, _ = sjson.DeleteBytes(body, "tools")
-			body, _ = sjson.DeleteBytes(body, "functions")
-		case "auto", "required":
-			body, _ = sjson.SetBytes(body, "tool_choice", typ)
-		case "function":
-			name := ""
-			if fn, ok := v["function"].(map[string]any); ok {
-				name, _ = fn["name"].(string)
-			}
-			if name == "" {
-				name, _ = v["name"].(string)
-			}
-			if name = strings.TrimSpace(name); name != "" {
-				body, _ = sjson.SetBytes(body, "tool_choice", name)
-			} else {
-				body, _ = sjson.SetBytes(body, "tool_choice", "auto")
-			}
-		default:
-			body, _ = sjson.DeleteBytes(body, "tool_choice")
-		}
-	default:
-		body, _ = sjson.DeleteBytes(body, "tool_choice")
-	}
-	return body
-}
-
-// traeNormalizeTools serializes tools[].function.parameters from object to
-// JSON string, as required by the upstream Go struct, and drops malformed
-// tool entries.
-func traeNormalizeTools(body []byte) []byte {
-	raw := gjson.GetBytes(body, "tools")
-	if !raw.IsArray() {
-		return body
-	}
-	changed := false
-	out := make([]any, 0, len(raw.Array()))
-	raw.ForEach(func(_, t gjson.Result) bool {
-		m, ok := t.Value().(map[string]any)
-		if !ok {
-			return true
-		}
-		fn, ok := m["function"].(map[string]any)
-		if !ok {
-			return true
-		}
-		if params, ok := fn["parameters"]; ok {
-			if paramsMap, isMap := params.(map[string]any); isMap {
-				if s, errMarshal := json.Marshal(paramsMap); errMarshal == nil {
-					fn["parameters"] = string(s)
-					changed = true
-				}
-			}
-		}
-		out = append(out, m)
-		return true
-	})
-	if !changed {
-		return body
-	}
-	if len(out) == 0 {
-		body, _ = sjson.DeleteBytes(body, "tools")
-		return body
-	}
-	marshaled, errMarshal := json.Marshal(out)
-	if errMarshal != nil {
-		return body
-	}
-	body, _ = sjson.SetRawBytes(body, "tools", marshaled)
-	return body
-}
-
 // traeCredentialsFromAuth resolves Trae credential fields from auth attributes
 // (immutable) and metadata (mutable runtime state).
 func traeCredentialsFromAuth(auth *cliproxyauth.Auth) traeAuthCredentials {
@@ -561,7 +439,7 @@ func traeCredentialsFromAuth(auth *cliproxyauth.Auth) traeAuthCredentials {
 	}
 	if auth.Attributes != nil {
 		creds.accessToken = strings.TrimSpace(auth.Attributes["api_key"])
-		creds.apiHost = strings.TrimSpace(auth.Attributes["base_url"])
+		creds.apiHost = strings.TrimSpace(auth.Attributes["api_host"])
 		creds.uid = strings.TrimSpace(auth.Attributes["uid"])
 		creds.machineID = strings.TrimSpace(auth.Attributes["machine_id"])
 		creds.deviceID = strings.TrimSpace(auth.Attributes["device_id"])
@@ -587,7 +465,7 @@ func traeCredentialsFromAuth(auth *cliproxyauth.Auth) traeAuthCredentials {
 		}
 	}
 	if creds.apiHost == "" {
-		creds.apiHost = TraeAgentHost
+		creds.apiHost = TraeOAuthHost
 	}
 	return creds
 }
@@ -599,6 +477,15 @@ func applyTraeChatHeaders(req *http.Request, auth *cliproxyauth.Auth, creds trae
 	identity := creds.agentHeaders()
 	traeauth.ApplyAgentHeaders(req, identity, stream)
 	traeauth.ApplyDesktopHeaders(req, identity)
+	if strings.HasSuffix(req.URL.Path, "/api/agent/v5/generate") {
+		req.Header.Set("User-Agent", "Trae/3.4.38")
+		req.Header.Set("X-App-Version", "3.4.38")
+		req.Header.Set("X-Ide-Version", "3.4.38")
+		req.Header.Set("X-Ide-Version-Code", "20261216")
+		req.Header.Set("X-App-Version-Code", "20261216")
+		req.Header.Set("X-Harness", "true")
+		req.Header.Set("X-Trae-Request-ID", uuid.NewString())
+	}
 	if auth != nil {
 		util.ApplyCustomHeadersFromAttrs(req, auth.Attributes)
 	}
@@ -614,14 +501,24 @@ func traeResponseError(response *http.Response) error {
 		return nil
 	}
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
-	return traeStatusError{code: response.StatusCode, msg: string(body)}
+	var detail map[string]any
+	if json.Unmarshal(body, &detail) == nil && detail["code"] != nil {
+		if upstream, ok := traeUpstreamError(detail).(traeStatusError); ok && upstream.code != 502 {
+			upstream.retry = parseRetryAfterHeader(response.Header, time.Now())
+			return upstream
+		}
+	}
+	return traeStatusError{code: response.StatusCode, msg: fmt.Sprintf("trae: upstream HTTP %d", response.StatusCode), retry: parseRetryAfterHeader(response.Header, time.Now())}
 }
 
 // traeStatusError carries an HTTP-like status code.
 type traeStatusError struct {
-	code int
-	msg  string
+	code  int
+	msg   string
+	retry *time.Duration
 }
+
+func (e traeStatusError) RetryAfter() *time.Duration { return e.retry }
 
 func (e traeStatusError) Error() string   { return e.msg }
 func (e traeStatusError) StatusCode() int { return e.code }
@@ -656,9 +553,11 @@ func traeUpstreamError(raw map[string]any) error {
 // unrecognised is treated as an upstream gateway failure.
 func traeUpstreamStatusCode(code int64, msg string) int {
 	switch code {
-	case 4011:
+	case 4008, 4011:
 		return http.StatusTooManyRequests
-	case 4001:
+	case 4015, 4019:
+		return http.StatusForbidden
+	case 4001, 4023, 4026, 4000104:
 		return http.StatusBadRequest
 	}
 	lower := strings.ToLower(msg)
@@ -668,229 +567,288 @@ func traeUpstreamStatusCode(code int64, msg string) int {
 	return http.StatusBadGateway
 }
 
-// traeSSEState parses SOLO SSE lines and emits OpenAI chat.completion chunks.
+// traeSSEState only buffers text for non-stream callers. Both modes validate
+// complete tool arguments before exposing calls to a downstream executor.
 type traeSSEState struct {
-	id       string
-	model    string
-	created  int64
-	event    string
-	data     strings.Builder
-	content  strings.Builder
-	reason   strings.Builder
-	usageRaw string
+	id, model, event, finish         string
+	created                          int64
+	content, reason                  strings.Builder
+	usage                            map[string]any
+	names                            map[string]string
+	slots                            map[int]*traeToolSlot
+	calls                            []any
+	aggregate, roleEmitted, finished bool
+	hasText                          bool
+	err                              error
+}
 
-	roleEmitted bool
-	finished    bool
-	// err holds a terminal upstream error event (e.g. rate limit). It must be
-	// surfaced as a StreamChunk error, never rendered as assistant content.
-	err       error
-	toolCalls map[int]map[string]any
-	toolOrder []int
+type traeToolSlot struct {
+	id, name string
+	args     strings.Builder
 }
 
 func newTraeSSEState(model string) *traeSSEState {
-	return &traeSSEState{
-		id:        fmt.Sprintf("chatcmpl-trae-%d", time.Now().UnixNano()),
-		model:     model,
-		created:   time.Now().Unix(),
-		toolCalls: map[int]map[string]any{},
-	}
+	return &traeSSEState{id: "chatcmpl-" + uuid.NewString(), model: model, created: time.Now().Unix(), slots: make(map[int]*traeToolSlot)}
 }
 
-// consumeSSELine feeds one SSE text line into the parser and returns any
-// completed OpenAI frames triggered by an event boundary.
-func (s *traeSSEState) consumeSSELine(line string) [][]byte {
-	switch {
-	case line == "":
-		if s.event == "" {
-			return nil
-		}
-		frames := s.dispatchEvent(s.event, s.data.String())
-		s.event = ""
-		s.data.Reset()
-		return frames
-	case strings.HasPrefix(line, "event:"):
-		s.event = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-	case strings.HasPrefix(line, "data:"):
-		if s.data.Len() > 0 {
-			s.data.WriteByte('\n')
-		}
-		s.data.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+func (s *traeSSEState) dispatchEvent(event, data string) [][]byte {
+	if data == "[DONE]" {
+		return s.complete()
 	}
-	return nil
-}
-
-// consumePayload feeds a raw payload (for aggregated non-streaming path).
-func (s *traeSSEState) consumePayload(payload []byte) {
-	if len(payload) == 0 {
-		return
-	}
-	// Non-streaming path receives OpenAI chunks already emitted by the
-	// streaming translator; parse and accumulate content / reasoning deltas.
-	if !json.Valid(payload) {
-		return
-	}
-	root := gjson.ParseBytes(payload)
-	root.Get("choices").ForEach(func(_, choice gjson.Result) bool {
-		delta := choice.Get("delta")
-		if c := delta.Get("content").String(); c != "" {
-			s.content.WriteString(c)
-		}
-		if r := delta.Get("reasoning_content").String(); r != "" {
-			s.reason.WriteString(r)
-		}
-		if u := root.Get("usage"); u.Exists() && u.Raw != "null" {
-			s.usageRaw = u.Raw
-		}
-		return true
-	})
-}
-
-// dispatchEvent handles a complete SOLO SSE event and returns OpenAI frames.
-func (s *traeSSEState) dispatchEvent(event, dataLine string) [][]byte {
-	ev := strings.TrimSpace(event)
-	if dataLine == "" {
+	if data == "" {
 		return nil
 	}
 	var raw map[string]any
-	if errUnmarshal := json.Unmarshal([]byte(dataLine), &raw); errUnmarshal != nil {
+	if json.Unmarshal([]byte(data), &raw) != nil || raw == nil {
+		s.err = traeStatusError{code: 502, msg: "trae: malformed stream event"}
 		return nil
 	}
-	switch ev {
-	case "output":
-		return s.handleOutput(raw)
-	case "token_usage":
-		s.usageRaw = dataLine
-	case "done":
-		finish := "stop"
-		if v, ok := raw["finish_reason"].(string); ok && strings.TrimSpace(v) != "" {
-			finish = v
+	if detail, ok := raw["error"].(map[string]any); ok {
+		if detail["code"] == nil {
+			detail["code"] = raw["code"]
 		}
-		s.finished = true
-		return [][]byte{s.streamFrame(map[string]any{}, finish)}
-	case "error":
-		s.finished = true
+		s.err = traeUpstreamError(detail)
+		return nil
+	}
+	code := raw["code"]
+	if event == "error" || (code != nil && fmt.Sprint(code) != "0") || (raw["error"] != nil && raw["error"] != false && raw["error"] != "") {
 		s.err = traeUpstreamError(raw)
 		return nil
 	}
-	return nil
-}
-
-// handleOutput converts an SOLO output event into an OpenAI chunk.
-func (s *traeSSEState) handleOutput(raw map[string]any) [][]byte {
-	delta := map[string]any{}
-	if v, ok := raw["response"].(string); ok && v != "" {
-		delta["content"] = v
+	if f, ok := raw["finish_reason"].(string); ok && f != "" {
+		s.finish = f
 	}
-	if v, ok := raw["reasoning_content"].(string); ok && v != "" {
-		delta["reasoning_content"] = v
+	s.observeUsage(raw)
+	if event == "done" || event == "request_completion" {
+		return s.complete()
 	}
-	if v, ok := raw["tool_calls"]; ok && v != nil {
-		s.mergeToolCalls(v, delta)
+	text, _ := raw["response"].(string)
+	reasoning, _ := raw["reasoning_content"].(string)
+	switch event {
+	case "output_text_delta":
+		text, _ = raw["delta"].(string)
+	case "reasoning_delta":
+		reasoning, _ = raw["delta"].(string)
+	case "tool_call_delta":
+		s.addCall(raw, true)
 	}
-	if len(delta) == 0 {
-		return nil
-	}
-	frames := make([][]byte, 0, 2)
-	if !s.roleEmitted {
-		s.roleEmitted = true
-		frames = append(frames, s.streamFrame(map[string]any{"role": "assistant", "content": ""}, nil))
-	}
-	frames = append(frames, s.streamFrame(delta, nil))
-	return frames
-}
-
-// mergeToolCalls merges SOLO tool_calls (which use function_call) into
-// OpenAI tool_calls (which use function).
-func (s *traeSSEState) mergeToolCalls(value any, delta map[string]any) {
-	var arr []map[string]any
-	switch v := value.(type) {
+	switch calls := raw["tool_calls"].(type) {
 	case []any:
-		for _, item := range v {
-			if m, ok := item.(map[string]any); ok {
-				arr = append(arr, m)
+		for _, item := range calls {
+			if call, ok := item.(map[string]any); ok {
+				s.addCall(call, false)
 			}
 		}
 	case map[string]any:
-		arr = append(arr, v)
-	default:
-		return
+		s.addCall(calls, false)
 	}
-	if len(arr) == 0 {
-		return
+	s.hasText = s.hasText || text != ""
+	if text == "" && reasoning == "" {
+		return nil
 	}
-	calls := make([]any, 0, len(arr))
-	for _, call := range arr {
-		if fc, ok := call["function_call"].(map[string]any); ok {
-			call["function"] = fc
-			delete(call, "function_call")
-		}
-		if fn, ok := call["function"].(map[string]any); ok {
-			delete(fn, "namespace")
-			delete(fn, "partial_arguments")
-		}
-		calls = append(calls, call)
+	if s.aggregate {
+		s.content.WriteString(text)
+		s.reason.WriteString(reasoning)
+		return nil
 	}
-	delta["tool_calls"] = calls
+	delta := map[string]any{}
+	if text != "" {
+		delta["content"] = text
+	}
+	if reasoning != "" {
+		delta["reasoning_content"] = reasoning
+	}
+	return s.delta(delta)
 }
 
-// streamFrame builds one OpenAI chat.completion.chunk frame.
-func (s *traeSSEState) streamFrame(delta map[string]any, finish any) []byte {
-	choice := map[string]any{"index": 0, "delta": delta}
-	if finish != nil {
-		choice["finish_reason"] = finish
+func (s *traeSSEState) addCall(c map[string]any, v5 bool) {
+	id, _ := c["id"].(string)
+	fn, _ := c["function_call"].(map[string]any)
+	if fn == nil {
+		fn, _ = c["function"].(map[string]any)
 	}
-	body, _ := json.Marshal(map[string]any{
-		"id":      s.id,
-		"object":  "chat.completion.chunk",
-		"created": s.created,
-		"model":   s.model,
-		"choices": []any{choice},
-	})
-	return body
+	name, _ := fn["name"].(string)
+	arg := fn["arguments"]
+	if v5 {
+		if tid, _ := c["tool_call_id"].(string); tid != "" {
+			id = tid
+		}
+		name, _ = c["tool_name"].(string)
+		arg = c["arguments_delta"]
+		if arg == nil {
+			arg = c["arguments"]
+		}
+	}
+	idx, _ := strconv.Atoi(fmt.Sprint(c["index"]))
+	if c["index"] == nil && id != "" {
+		idx = len(s.slots)
+		for k, slot := range s.slots {
+			if slot.id == id {
+				idx = k
+				break
+			}
+		}
+	}
+	slot := s.slots[idx]
+	if slot == nil {
+		slot = &traeToolSlot{}
+		s.slots[idx] = slot
+	}
+	if id != "" {
+		if slot.id != "" && slot.id != id {
+			s.err = traeStatusError{code: 502, msg: "trae: conflicting tool call IDs"}
+			return
+		}
+		slot.id = id
+	}
+	if name != "" {
+		slot.name = name
+	}
+	switch a := arg.(type) {
+	case string:
+		slot.args.WriteString(a)
+	case map[string]any:
+		b, _ := json.Marshal(a)
+		slot.args.Write(b)
+	}
 }
 
-// finishFrames emits terminal frames when the upstream stream ended without a
-// done event.
-func (s *traeSSEState) finishFrames() [][]byte {
+func (s *traeSSEState) observeUsage(raw map[string]any) {
+	if u, ok := raw["usage"].(map[string]any); ok {
+		raw = u
+	}
+	if s.usage == nil {
+		s.usage = map[string]any{}
+	}
+	read := func(src map[string]any, keys ...string) (int64, bool) {
+		var best int64
+		found := false
+		for _, k := range keys {
+			if v := src[k]; v != nil {
+				if n, err := strconv.ParseInt(fmt.Sprint(v), 10, 64); err == nil && n >= best {
+					best = n
+					found = true
+				}
+			}
+		}
+		return best, found
+	}
+	for _, k := range []string{"prompt_tokens", "completion_tokens", "total_tokens"} {
+		if n, ok := read(raw, k); ok {
+			s.usage[k] = n
+		}
+	}
+	details := func(field, key string, aliases ...string) {
+		nested, _ := raw[field].(map[string]any)
+		n, ok := read(raw, aliases...)
+		if v, exists := read(nested, aliases...); exists && v >= n {
+			n, ok = v, true
+		}
+		if ok {
+			s.usage[field] = map[string]int64{key: n}
+		}
+	}
+	details("prompt_tokens_details", "cached_tokens", "cached_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens", "cache_read_input_tokens_total")
+	details("completion_tokens_details", "reasoning_tokens", "reasoning_tokens", "reasoning_tokens_total")
+}
+
+func (s *traeSSEState) usageFrame() []byte {
+	if len(s.usage) == 0 {
+		return nil
+	}
+	b, _ := json.Marshal(map[string]any{"usage": s.usage})
+	return b
+}
+
+func (s *traeSSEState) complete() [][]byte {
 	if s.finished {
 		return nil
 	}
-	frames := make([][]byte, 0, 3)
-	if !s.roleEmitted {
-		s.roleEmitted = true
-		frames = append(frames, s.streamFrame(map[string]any{"role": "assistant", "content": ""}, nil))
-	}
-	frames = append(frames, s.streamFrame(map[string]any{}, "stop"))
 	s.finished = true
-	return frames
+	if !s.hasText && len(s.slots) == 0 {
+		s.err = traeStatusError{code: 502, msg: "trae: stream completed without content or tool calls"}
+		return nil
+	}
+	if len(s.usage) > 0 && s.usage["total_tokens"] == nil {
+		prompt, _ := s.usage["prompt_tokens"].(int64)
+		completion, _ := s.usage["completion_tokens"].(int64)
+		s.usage["total_tokens"] = prompt + completion
+	}
+	if s.finish == "" {
+		s.finish = "stop"
+	}
+	var frames [][]byte
+	if len(s.slots) > 0 {
+		if s.finish != "stop" && s.finish != "tool_calls" {
+			s.err = traeStatusError{code: 502, msg: "trae: incomplete tool calls"}
+			return nil
+		}
+		indices := make([]int, 0, len(s.slots))
+		for idx := range s.slots {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		for i, idx := range indices {
+			slot := s.slots[idx]
+			name := slot.name
+			if s.names != nil {
+				name = s.names[name]
+			}
+			args := slot.args.String()
+			if name == "" || !json.Valid([]byte(args)) || !strings.HasPrefix(strings.TrimSpace(args), "{") {
+				s.err = traeStatusError{code: 502, msg: "trae: invalid or undeclared tool call"}
+				return nil
+			}
+			if slot.id == "" {
+				slot.id = "call_" + uuid.NewString()
+			}
+			call := map[string]any{"id": slot.id, "type": "function", "function": map[string]any{"name": name, "arguments": args}}
+			if !s.aggregate {
+				call["index"] = i
+			}
+			s.calls = append(s.calls, call)
+		}
+		s.finish = "tool_calls"
+		if !s.aggregate {
+			frames = s.delta(map[string]any{"tool_calls": s.calls})
+		}
+	}
+	if s.aggregate {
+		return nil
+	}
+	return append(frames, s.frame(map[string]any{}, s.finish))
 }
 
-// nonStreamResponse aggregates the accumulated deltas into a chat.completion.
+func (s *traeSSEState) delta(d map[string]any) [][]byte {
+	var frames [][]byte
+	if !s.roleEmitted {
+		frames = append(frames, s.frame(map[string]any{"role": "assistant", "content": ""}, nil))
+		s.roleEmitted = true
+	}
+	return append(frames, s.frame(d, nil))
+}
+
+func (s *traeSSEState) frame(delta map[string]any, finish any) []byte {
+	obj := map[string]any{"id": s.id, "object": "chat.completion.chunk", "created": s.created, "model": s.model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
+	if finish != nil && len(s.usage) > 0 {
+		obj["usage"] = s.usage
+	}
+	b, _ := json.Marshal(obj)
+	return b
+}
+
 func (s *traeSSEState) nonStreamResponse() []byte {
-	message := map[string]any{"role": "assistant", "content": s.content.String()}
+	msg := map[string]any{"role": "assistant", "content": s.content.String()}
 	if s.reason.Len() > 0 {
-		message["reasoning_content"] = s.reason.String()
+		msg["reasoning_content"] = s.reason.String()
 	}
-	if len(s.toolOrder) > 0 {
-		// Not fully wired for aggregation; keep content-only for now.
+	if len(s.calls) > 0 {
+		msg["tool_calls"] = s.calls
 	}
-	resp := map[string]any{
-		"id":      s.id,
-		"object":  "chat.completion",
-		"created": s.created,
-		"model":   s.model,
-		"choices": []any{
-			map[string]any{"index": 0, "message": message, "finish_reason": "stop"},
-		},
+	obj := map[string]any{"id": s.id, "object": "chat.completion", "created": s.created, "model": s.model, "choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": s.finish}}}
+	if len(s.usage) > 0 {
+		obj["usage"] = s.usage
 	}
-	if s.usageRaw != "" && json.Valid([]byte(s.usageRaw)) {
-		resp["usage"] = json.RawMessage(s.usageRaw)
-	}
-	body, _ := json.Marshal(resp)
-	return body
+	b, _ := json.Marshal(obj)
+	return b
 }
-
-// Ensure the unused import guard is satisfied for strconv (kept for future
-// model parsing). It is referenced to avoid accidental removal.
-var _ = strconv.Itoa

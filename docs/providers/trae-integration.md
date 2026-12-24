@@ -1,4 +1,52 @@
-# TRAE SOLO CN — live model list
+# TRAE CN adapter update — 2026-12-23
+
+Baseline CLIProxyAPI-Plus feature/dev f0a4083c9. Protocol evidence comes from the user-supplied sibling trae2api-hub b62a9f3, v1.14.1, MIT, copyright 2026 Trae2API-Hub contributors. The Go integration uses the existing proxy runtime.
+
+- Source-confirmed in trae_fingerprint.cn_chat_device, trae_oauth.OAuthManager and trae_proxy._open_solo_chat: CN personal accounts use stable desktop identifiers. Older local records may have two 32-character fields. Keep persisted identities intact during inference.
+- Source-confirmed in trae_proxy._solo_body, _solo_messages and solo_function_for: work and agent groups use different functions. Session identity, request identity and tool result names matter. Some streams have only data lines. A terminal error can arrive inside HTTP 200.
+- Source-confirmed in trae_proxy.V5_MODELS and trae_v5.build_v5_headers, build_mcp_capabilities and iter_v5_deltas: selected CN models use /api/agent/v5/generate with turn, input and run_context. Availability depends on the account.
+
+## Current implementation
+
+Use a personal TRAE CN account. Existing credentials keep their stored identifiers. Older refresh tokens continue to use the legacy exchange. If a credential needs a new binding, sign in again through management v8 or run the following command from the repository root.
+
+```sh
+go run ./cmd/server --trae-login --no-browser
+```
+
+Paste the complete loopback callback into the same session. Keep the callback private. A PKCE authorization code login stores a device signing key alongside the tokens in the credential record. Keep that record private and move it as a unit. The verifier is never persisted. The v8 callback uses the identity held by the server.
+
+The account's Work catalogue is supplemented by known routes from the advisory remote directory. Explicit model configuration and exclusions still apply. The fork's static catalog and panel sources are unchanged.
+
+| Model family | Transport | Scope |
+| --- | --- | --- |
+| Work models such as glm-5.3 | llm_utils_chat with solo_work_lite | Text, inline user images and tool round trips |
+| Doubao-Seed-Code and qwen3.8-flash | llm_utils_chat with solo_agent_remote | Agent group |
+| deepseek-v4.1-flash-1214 | solo_agent_remote without config_name | Compatibility route only. No Agent V3 Max task creation |
+| Known V5 models including glm-5.4 | /api/agent/v5/generate | Text transcript and MCP tool definitions. A fresh context is created for each request |
+
+Clients must include previous turns and tool results for V5. Native context resumption, enterprise and international accounts, standalone token counting and proactive quota polling are outside the current implementation. Stream and HTTP throttling errors use the shared scheduler. Reported token usage goes to the existing usage pipeline.
+
+## Verification
+
+Local tests use synthetic credentials and HTTP fixtures. They cover PKCE, signature verification, session cleanup, legacy identity normalization and refresh, directory fallback, Chat Completions, Responses, Claude Messages, tool fragments, payload ordering, retry hints, model cooldowns and truncated streams. Current live account behavior and model entitlements remain unverified.
+
+```sh
+go test ./internal/auth/trae ./internal/api/handlers/management ./internal/runtime/executor ./sdk/cliproxy ./test -run 'Trae|DesktopIdentity|FetchCatalogue'
+```
+
+For a live smoke test, choose a model ID exposed by the TRAE account and include any configured prefix. Set PROXY_API_KEY to the local proxy key. A successful response should include assistant text and a terminal event. Check the selected provider in local usage records, especially if other providers offer the same model.
+
+```sh
+curl -N http://localhost:8317/v1/chat/completions \
+  -H "Authorization: Bearer $PROXY_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"glm-5.3","messages":[{"role":"user","content":"Reply with OK"}],"stream":true}'
+```
+
+---
+
+
+# Historical TRAE SOLO CN checks — 2026-11-27
 
 Provider key: `trae`
 状态: **已在真实账号上 live 验证**（凭据 `trae-3273661518457721.json`，

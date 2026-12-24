@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MoeForge/moego/json"
+	traeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/trae"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 	log "github.com/sirupsen/logrus"
@@ -51,6 +52,7 @@ type oauthRecoveryTarget struct {
 }
 
 type oauthSession struct {
+	traeLogin       *traeauth.LoginSession
 	Provider        string
 	Status          string
 	Source          string
@@ -114,6 +116,10 @@ func (s *oauthSessionStore) Register(state, provider string) {
 }
 
 func (s *oauthSessionStore) RegisterWithProxy(state, provider, proxyURL string) {
+	s.registerBuiltin(state, provider, proxyURL, nil)
+}
+
+func (s *oauthSessionStore) registerBuiltin(state, provider, proxyURL string, login *traeauth.LoginSession) {
 	state = strings.TrimSpace(state)
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	proxyURL = strings.TrimSpace(proxyURL)
@@ -127,6 +133,7 @@ func (s *oauthSessionStore) RegisterWithProxy(state, provider, proxyURL string) 
 
 	s.purgeExpiredLocked(now)
 	s.sessions[state] = oauthSession{
+		traeLogin: login,
 		Provider:  provider,
 		Status:    "",
 		Source:    oauthSessionSourceBuiltin,
@@ -190,6 +197,7 @@ func (s *oauthSessionStore) SetError(state, message string) {
 	if !ok || session.Completed || session.Committing {
 		return
 	}
+	session.traeLogin = nil
 	session.Status = redactSessionProxyInString(message, session.ProxyURL)
 	session.ProxyURL = ""
 	session.SIWCCommitting = false
@@ -216,6 +224,7 @@ func (s *oauthSessionStore) FailCommit(state, message string) {
 	if !ok || session.Completed {
 		return
 	}
+	session.traeLogin = nil
 	session.Status = redactSessionProxyInString(message, session.ProxyURL)
 	session.ProxyURL = ""
 	session.Committing = false
@@ -286,6 +295,7 @@ func (s *oauthSessionStore) CompleteWithOutcome(state, authID, savedGrantHash st
 	session.Status = ""
 	session.ProxyURL = ""
 	session.Metadata = nil
+	session.traeLogin = nil
 	session.AuthID = authID
 	session.SavedGrantHash = strings.TrimSpace(savedGrantHash)
 	session.Saved = saved
@@ -368,6 +378,7 @@ func (s *oauthSessionStore) CompleteProvider(provider string, source string) int
 			session.Status = ""
 			session.ProxyURL = ""
 			session.Metadata = nil
+			session.traeLogin = nil
 			session.Committing = false
 			session.SIWCCommitting = false
 			session.Completed = true

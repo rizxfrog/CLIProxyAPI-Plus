@@ -196,7 +196,7 @@ func (s *Service) fetchTraeCatalogue(ctx context.Context, auth *coreauth.Auth) (
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
 	client := traeauth.NewModelClient(cfg, traeModelFetchProxyURL(s, auth))
-	return client.FetchCatalogue(ctx, traeAttribute(auth, "base_url"), headers)
+	return client.FetchChatCatalogue(ctx, traeAttribute(auth, "base_url"), headers)
 }
 
 // traeAgentHeaders resolves the desktop identity used to authenticate the
@@ -254,7 +254,17 @@ func (s *Service) traeModelsForCatalogue(auth *coreauth.Auth, catalogue []traeau
 	if value := strings.TrimSpace(auth.Attributes["excluded_models"]); value != "" {
 		excluded = strings.Split(value, ",")
 	}
-	models = applyExcludedModels(models, excluded)
+	allowAdd := true
+	if entry := matchTraeConfigKey(auth, cfg.TraeKey); entry != nil {
+		if len(entry.Models) > 0 {
+			models = buildTraeConfigModels(entry)
+			allowAdd = false
+		}
+		if auth.AuthKind() == "apikey" {
+			excluded = entry.ExcludedModels
+		}
+	}
+	models = s.applyProviderModelOverlay(constant.Trae, models, allowAdd, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, constant.Trae, auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels(constant.Trae, models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, constant.Trae, auth.AuthKind(), models)
@@ -296,7 +306,9 @@ func traeCatalogueModelInfo(entry traeauth.Model) *ModelInfo {
 	if entry.MaxTokens > 0 {
 		clone.MaxCompletionTokens = entry.MaxTokens
 	}
-	if entry.Multimodal && len(clone.SupportedInputModalities) == 0 {
+	if traeauth.ChatRoute(entry.ID) == "v5" {
+		clone.SupportedInputModalities = []string{"text"}
+	} else if entry.Multimodal && len(clone.SupportedInputModalities) == 0 {
 		clone.SupportedInputModalities = []string{"text", "image"}
 	}
 	return &clone

@@ -3,13 +3,12 @@ package trae
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -23,7 +22,7 @@ const (
 	AppID = "6eefa01c-1036-4c7e-9ca5-d891f63bfcd8"
 
 	// IdeVersionCode is the desktop IDE build code sent as X-Ide-Version-Code.
-	IdeVersionCode = "20260901"
+	IdeVersionCode = "20260820"
 
 	// DetailParamPath lists the models a chat function may call. This is the
 	// only endpoint that returns the config_name values the SOLO chat channel
@@ -38,10 +37,6 @@ const (
 	// provider serves.
 	FunctionSoloWorkLite = "solo_work_lite"
 )
-
-// modelRequestTimeout bounds credential-authenticated catalogue reads. It is
-// not applied to inference.
-const modelRequestTimeout = 30 * time.Second
 
 // AgentHeaders carries the desktop identity the SOLO gateway authenticates.
 type AgentHeaders struct {
@@ -83,6 +78,7 @@ func ApplyDesktopHeaders(req *http.Request, id AgentHeaders) {
 	req.Header.Set("X-OS-Version", "Windows 11 Pro")
 	req.Header.Set("X-Device-Brand", "83DG")
 	req.Header.Set("Request-Traffic-Type", "prod")
+	id.MachineID, id.DeviceID = DesktopIdentity(id.UID, id.MachineID, id.DeviceID)
 	if machineID := strings.TrimSpace(id.MachineID); machineID != "" {
 		req.Header.Set("X-Machine-Id", machineID)
 	}
@@ -108,7 +104,7 @@ type ModelClient struct {
 
 // NewModelClient creates a proxy-aware catalogue client.
 func NewModelClient(cfg *config.Config, proxyURL string) *ModelClient {
-	httpClient := &http.Client{Timeout: modelRequestTimeout}
+	httpClient := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var sdkCfg config.SDKConfig
 	if cfg != nil {
 		sdkCfg = cfg.SDKConfig
@@ -310,4 +306,69 @@ func summarizeBody(raw []byte) string {
 		text = text[:512]
 	}
 	return text
+}
+
+// FetchChatCatalogue supplements the Work catalogue with known agent routes.
+// An unavailable advisory directory must not discard valid Work models.
+func (c *ModelClient) FetchChatCatalogue(ctx context.Context, baseURL string, id AgentHeaders) (*FetchResult, error) {
+	result, err := c.FetchCatalogue(ctx, baseURL, id)
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = AgentHost
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/remote/v1/models?functions=solo_agent_remote,solo_work_remote,solo_design_remote", nil)
+	if err != nil {
+		return result, nil
+	}
+	ApplyAgentHeaders(req, id, false)
+	ApplyDesktopHeaders(req, id)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return result, ctx.Err()
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("trae: close remote catalogue: %v", errClose)
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return result, nil
+	}
+	var directory struct {
+		Code int `json:"code"`
+		Data struct {
+			List []struct {
+				Function string `json:"function"`
+				Models   []struct {
+					Name string `json:"name"`
+				} `json:"models"`
+			} `json:"list"`
+		} `json:"data"`
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil || json.Unmarshal(raw, &directory) != nil || directory.Code != 0 {
+		return result, ctx.Err()
+	}
+	seen := make(map[string]bool)
+	for _, m := range result.Models {
+		seen[strings.ToLower(m.ID)] = true
+	}
+	for _, group := range directory.Data.List {
+		if group.Function != "solo_agent_remote" && group.Function != "solo_work_remote" {
+			continue
+		}
+		for _, m := range group.Models {
+			name := strings.ToLower(strings.TrimSpace(m.Name))
+			route := ChatRoute(name)
+			if seen[name] || (route != "v5" && (route != "solo_agent_remote" || group.Function != route)) {
+				continue
+			}
+			seen[name] = true
+			result.Models = append(result.Models, Model{ID: strings.TrimSpace(m.Name)})
+		}
+	}
+	return result, nil
 }

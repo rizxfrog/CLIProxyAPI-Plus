@@ -131,6 +131,7 @@ func run() (exitStatus int) {
 	var devinLogin bool
 	var metaLogin bool
 	var clineLogin bool
+	var traeLogin bool
 	var floatboatLogin bool
 	var lobsteraiServerLogin bool
 	var loomyLogin bool
@@ -161,6 +162,7 @@ func run() (exitStatus int) {
 		lobsteraiServerLogin:        &lobsteraiServerLogin,
 		floatboatLogin:              &floatboatLogin,
 		clineLogin:                  &clineLogin,
+		traeLogin:                   &traeLogin,
 		qoderAILogin:                &qoderAILogin,
 		qoderCNLogin:                &qoderCNLogin,
 		minimaxCNLogin:              &minimaxCNLogin,
@@ -677,7 +679,7 @@ func run() (exitStatus int) {
 		ProxyURL:     loginProxyURL,
 	}
 
-	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || codeBuddyCNLogin || codeBuddyAILogin || minimaxLogin || minimaxCNLogin || qoderCNLogin || qoderAILogin || xaiLogin || devinLogin || metaLogin || clineLogin || floatboatLogin || lobsteraiServerLogin || loomyLogin || googleUltraLogin || copilotLogin
+	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || codeBuddyCNLogin || codeBuddyAILogin || minimaxLogin || minimaxCNLogin || qoderCNLogin || qoderAILogin || xaiLogin || devinLogin || metaLogin || clineLogin || traeLogin || floatboatLogin || lobsteraiServerLogin || loomyLogin || googleUltraLogin || copilotLogin
 	cloudConfigMissing := isCloudDeploy && !configFileExists
 	homeMode := configLoadedFromHome || (cfg != nil && cfg.Home.Enabled)
 	exampleAPIKeySafeMode := shouldEnableExampleAPIKeySafeMode(cfg, commandMode, tuiMode, standalone, cloudConfigMissing, homeMode)
@@ -771,6 +773,11 @@ func run() (exitStatus int) {
 		cmd.DoDevinLogin(cfg, options)
 	} else if metaLogin {
 		cmd.DoMetaLogin(cfg, options)
+	} else if traeLogin {
+		if errLogin := cmd.DoTraeLogin(cfg, options); errLogin != nil {
+			logStartupErrorf("%v", errLogin)
+			return 1
+		}
 	} else if clineLogin {
 		cmd.DoClineLogin(cfg, options)
 	} else if floatboatLogin {
@@ -991,6 +998,7 @@ type serverFlagPointers struct {
 	lobsteraiServerLogin        *bool
 	floatboatLogin              *bool
 	clineLogin                  *bool
+	traeLogin                   *bool
 	qoderAILogin                *bool
 	qoderCNLogin                *bool
 	minimaxCNLogin              *bool
@@ -1037,6 +1045,7 @@ func newDiscardServerFlagPointers() *serverFlagPointers {
 		lobsteraiServerLogin:        new(bool),
 		floatboatLogin:              new(bool),
 		clineLogin:                  new(bool),
+		traeLogin:                   new(bool),
 		qoderAILogin:                new(bool),
 		qoderCNLogin:                new(bool),
 		minimaxCNLogin:              new(bool),
@@ -1086,6 +1095,7 @@ func registerServerFlags(fs *flag.FlagSet, opts *serverFlagPointers) {
 	fs.BoolVar(opts.qoderCNLogin, "qoder-cn-login", false, "Login to Qoder CN using OAuth")
 	fs.BoolVar(opts.qoderAILogin, "qoder-ai-login", false, "Login to Qoder AI (international) using OAuth")
 	fs.BoolVar(opts.clineLogin, "cline-login", false, "Login to Cline (cline.bot) using OAuth")
+	fs.BoolVar(opts.traeLogin, "trae-login", false, "Login to TRAE CN using OAuth")
 	fs.BoolVar(opts.floatboatLogin, "floatboat-login", false, "Login to FloatBoat (aoe.chat) using the desktop deep-link flow")
 	fs.BoolVar(opts.lobsteraiServerLogin, "lobsterai-server-login", false, "Login to LobsterAI (NetEase/Youdao) using OAuth")
 	fs.BoolVar(opts.loomyLogin, "loomy-login", false, "Login to Loomy (iFlytek) using a phone SMS code")

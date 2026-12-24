@@ -80,8 +80,8 @@ func TestFetchCatalogueSendsDesktopIdentity(t *testing.T) {
 	fetched, errFetch := client.FetchCatalogue(context.Background(), server.URL, AgentHeaders{
 		AccessToken: "jwt-token",
 		UID:         "3273661518457721",
-		MachineID:   "machine-1",
-		DeviceID:    "device-1",
+		MachineID:   strings.Repeat("a", 64),
+		DeviceID:    "123456789012345",
 	})
 	if errFetch != nil {
 		t.Fatalf("FetchCatalogue: %v", errFetch)
@@ -105,8 +105,8 @@ func TestFetchCatalogueSendsDesktopIdentity(t *testing.T) {
 		"X-App-Id":             AppID,
 		"X-Ide-Version":        IdeVersion,
 		"X-Ide-Version-Code":   IdeVersionCode,
-		"X-Machine-Id":         "machine-1",
-		"X-Device-Id":          "device-1",
+		"X-Machine-Id":         strings.Repeat("a", 64),
+		"X-Device-Id":          "123456789012345",
 		"Request-Traffic-Type": "prod",
 	} {
 		if got := gotHeader.Get(header); got != want {
@@ -147,5 +147,23 @@ func TestParseDetailParamAcceptsFlatContextWindow(t *testing.T) {
 	}
 	if models[1].ContextLimit != 150000 {
 		t.Fatalf("max_tokens fallback = %d, want 150000", models[1].ContextLimit)
+	}
+}
+
+func TestTraeAdvisoryDirectoryOptional(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == DetailParamPath {
+			_, _ = io.WriteString(w, `{"code":0,"config_info_list":[{"config_name":"glm-5.3","config_switch":true}]}`)
+			return
+		}
+		if r.URL.Path != "/api/remote/v1/models" {
+			t.Error("followed redirect")
+		}
+		http.Redirect(w, r, "/other", http.StatusFound)
+	}))
+	defer server.Close()
+	result, err := NewModelClient(nil, "").FetchChatCatalogue(t.Context(), server.URL, AgentHeaders{AccessToken: "test"})
+	if err != nil || len(result.Models) != 1 || result.Models[0].ID != "glm-5.3" {
+		t.Fatalf("lost Work models %v %v", result, err)
 	}
 }

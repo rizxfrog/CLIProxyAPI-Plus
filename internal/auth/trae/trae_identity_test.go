@@ -58,16 +58,29 @@ func TestBuildLoginURLWithIdentityUsesProvidedValues(t *testing.T) {
 	}
 }
 
-func TestBuildLoginURLGeneratesHexIdentity(t *testing.T) {
+func TestBuildLoginURLGeneratesDesktopIdentity(t *testing.T) {
 	client := NewClient(nil)
 	login, errBuild := client.BuildLoginURL()
 	if errBuild != nil {
 		t.Fatalf("BuildLoginURL error: %v", errBuild)
 	}
-	if len(login.MachineID) != 32 || len(login.DeviceID) != 32 {
-		t.Fatalf("generated identity should be hex32, got machine=%q device=%q", login.MachineID, login.DeviceID)
+	if len(login.MachineID) != 64 || len(login.DeviceID) != 15 || strings.Trim(login.DeviceID, "0123456789") != "" {
+		t.Fatalf("generated identity should match CN desktop format, got machine=%q device=%q", login.MachineID, login.DeviceID)
 	}
 	if strings.TrimSpace(login.State) == "" {
 		t.Fatal("state should not be empty")
+	}
+}
+
+func TestTraeLegacyDesktopIdentity(t *testing.T) {
+	machine, device := DesktopIdentity("uid", "old-machine", "legacy")
+	if len(machine) != 64 || device != "733820279183140" {
+		t.Fatalf("identity %s %s", machine, device)
+	}
+	if m, d := DesktopIdentity("uid", machine, device); m != machine || d != device {
+		t.Fatal("rotated valid identity")
+	}
+	if m, d := DesktopIdentity("other", "old-machine", "legacy"); m == machine || d == device {
+		t.Fatal("shared identity")
 	}
 }

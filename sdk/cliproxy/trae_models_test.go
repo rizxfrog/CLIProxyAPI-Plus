@@ -18,6 +18,13 @@ import (
 // chat endpoint expects.
 func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/remote/v1/models" {
+			if r.Method != "GET" || r.Header.Get("Authorization") != "Cloud-IDE-JWT live-token" || r.URL.Query().Get("functions") == "" {
+				t.Error("invalid remote directory request")
+			}
+			_, _ = w.Write([]byte(`{"code":0,"data":{"list":[{"function":"solo_agent_remote","models":[{"name":"glm-5.4"},{"name":"glm-5.4"},{"name":"unknown"},{"name":"Doubao-Seed-Code"}]}]}}`))
+			return
+		}
 		if r.URL.Path != "/api/ide/v1/get_detail_param" {
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
@@ -53,11 +60,11 @@ func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
 	if errFetch != nil {
 		t.Fatalf("fetchTraeCatalogue: %v", errFetch)
 	}
-	if len(catalogue.Models) != 2 {
+	if len(catalogue.Models) != 4 {
 		t.Fatalf("catalogue = %+v", catalogue.Models)
 	}
 	models := s.traeModelsForCatalogue(auth, catalogue.Models)
-	if len(models) != 2 {
+	if len(models) != 4 {
 		t.Fatalf("models = %+v", models)
 	}
 	byID := map[string]*ModelInfo{}
@@ -80,7 +87,7 @@ func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
 
 	// Publishing must reach the registry so the model list and routing agree.
 	s.registerResolvedModelsForAuth(auth, "trae", models)
-	for _, id := range []string{"glm-5.3", "kimi-k3"} {
+	for _, id := range []string{"glm-5.3", "kimi-k3", "glm-5.4", "Doubao-Seed-Code"} {
 		if !registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, id) {
 			t.Fatalf("registry does not route live model %q", id)
 		}

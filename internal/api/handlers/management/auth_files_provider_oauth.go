@@ -1699,9 +1699,23 @@ func watchOAuthSessionCancel(pollCtx context.Context, cancel context.CancelFunc,
 // shows the login URL and then submits the full browser callback URL via
 // PostTraeAuthCallback.
 func (h *Handler) RequestTraeToken(c *gin.Context) {
+	h.requestTraeToken(c, false)
+}
+
+func (h *Handler) requestTraeToken(c *gin.Context, pkce bool) {
 	client := traeauth.NewClient(h.cfg)
 	machineID, deviceID := traeauth.ConfigIdentity(h.cfg)
-	loginURL, errBuild := client.BuildLoginURLWithIdentity(machineID, deviceID)
+	var loginURL *traeauth.LoginURL
+	var login *traeauth.LoginSession
+	var errBuild error
+	if pkce {
+		login, errBuild = client.StartLogin(machineID, deviceID)
+		if login != nil {
+			loginURL = login.LoginURL
+		}
+	} else {
+		loginURL, errBuild = client.BuildLoginURLWithIdentity(machineID, deviceID)
+	}
 	if errBuild != nil {
 		log.Errorf("Failed to start TRAE authorization: %v", errBuild)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start TRAE authorization"})
@@ -1713,7 +1727,11 @@ func (h *Handler) RequestTraeToken(c *gin.Context) {
 		c.JSON(http.StatusBadGateway, gin.H{"error": "invalid login trace id"})
 		return
 	}
-	RegisterOAuthSession(state, "trae")
+	if pkce {
+		oauthSessions.registerBuiltin(state, "trae", oauthSessionProxyURLFromContext(c), login)
+	} else {
+		RegisterOAuthSession(state, "trae")
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"status":  "ok",
 		"url":     loginURL.URL,
@@ -1757,8 +1775,16 @@ func (h *Handler) PostTraeAuthCallback(c *gin.Context) {
 	}
 
 	ctx := PopulateAuthContext(context.Background(), c)
-	client := traeauth.NewClient(h.cfg)
-	token, errParse := client.ParseCallback(redirectURL)
+	session, _ := oauthSessions.Get(state)
+	var token *traeauth.TokenData
+	var errParse error
+	if session.traeLogin != nil {
+		client := traeauth.NewClientWithProxyURL(h.cfg, session.ProxyURL)
+		token, errParse = client.CompleteLogin(ctx, session.traeLogin, redirectURL)
+		req.MachineID, req.DeviceID = session.traeLogin.MachineID, session.traeLogin.DeviceID
+	} else {
+		token, errParse = traeauth.NewClient(h.cfg).ParseCallback(redirectURL)
+	}
 	if errParse != nil {
 		log.Errorf("TRAE callback parse failed: %v", errParse)
 		SetOAuthSessionError(state, oauthSessionErrorWithCause("Authentication failed", errParse))
@@ -1782,6 +1808,9 @@ func (h *Handler) PostTraeAuthCallback(c *gin.Context) {
 		"device_id":     deviceID,
 		"timestamp":     time.Now().UnixMilli(),
 	}
+	if session.traeLogin != nil {
+		token.StoreBinding(metadata)
+	}
 	if strings.TrimSpace(token.RefreshToken) == "" {
 		delete(metadata, "refresh_token")
 	}
@@ -1790,6 +1819,7 @@ func (h *Handler) PostTraeAuthCallback(c *gin.Context) {
 	}
 	record := &coreauth.Auth{
 		ID:       fileName,
+		ProxyURL: session.ProxyURL,
 		Provider: "trae",
 		FileName: fileName,
 		Label:    "TRAE SOLO CN",
@@ -1803,10 +1833,20 @@ func (h *Handler) PostTraeAuthCallback(c *gin.Context) {
 			"base_url":                 traeauth.AgentHost,
 		},
 	}
+	if session.traeLogin != nil {
+		if errClaim := claimOAuthSessionCommit(state, "trae"); errClaim != nil {
+			c.JSON(http.StatusConflict, gin.H{"status": "error", "error": errClaim.Error()})
+			return
+		}
+	}
 	savedPath, errSave := h.saveTokenRecord(ctx, record)
 	if errSave != nil {
 		log.Errorf("Failed to save TRAE token: %v", errSave)
-		SetOAuthSessionError(state, "Failed to save authentication tokens")
+		if session.traeLogin != nil {
+			oauthSessions.FailCommit(state, "Failed to save authentication tokens")
+		} else {
+			SetOAuthSessionError(state, "Failed to save authentication tokens")
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "failed to save authentication tokens"})
 		return
 	}

@@ -48,14 +48,10 @@ func (a TraeAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *
 
 	client := trae.NewClient(cfg)
 	machineID, deviceID := trae.ConfigIdentity(cfg)
-	loginURL, errBuild := client.BuildLoginURLWithIdentity(machineID, deviceID)
+	loginURL, errBuild := client.StartLogin(machineID, deviceID)
 	if errBuild != nil {
 		return nil, errBuild
 	}
-	if machineID != "" || deviceID != "" {
-		log.Debugf("cliproxy auth: reusing configured trae identity machine_id=%s device_id=%s", machineID, deviceID)
-	}
-
 	fmt.Println("Starting TRAE SOLO CN authentication...")
 	if !opts.NoBrowser && browser.IsAvailable() {
 		if errOpen := browser.OpenURL(loginURL.URL); errOpen != nil {
@@ -81,7 +77,7 @@ func (a TraeAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *
 		return nil, fmt.Errorf("cliproxy auth: trae login cancelled")
 	}
 
-	token, errParse := client.ParseCallback(callbackURL)
+	token, errParse := client.CompleteLogin(ctx, loginURL, callbackURL)
 	if errParse != nil {
 		return nil, errParse
 	}
@@ -99,6 +95,7 @@ func (a TraeAuthenticator) Login(ctx context.Context, cfg *config.Config, opts *
 		"device_id":     loginURL.DeviceID,
 		"timestamp":     time.Now().UnixMilli(),
 	}
+	token.StoreBinding(metadata)
 	if strings.TrimSpace(token.RefreshToken) == "" {
 		delete(metadata, "refresh_token")
 	}

@@ -428,7 +428,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	case "xai":
 		h.RequestXAIToken(c)
 	case "trae":
-		h.RequestTraeToken(c)
+		h.requestTraeToken(c, true)
 	case "cline":
 		h.RequestClineToken(c)
 	case "xiaohuanxiong":
