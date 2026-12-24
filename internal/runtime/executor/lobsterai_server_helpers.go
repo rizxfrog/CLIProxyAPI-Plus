@@ -2,14 +2,14 @@ package executor
 
 import (
 	"bytes"
-	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
+
 	lobsteraiserverauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/lobsteraiserver"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // lobsteraiServerProxyBaseURL resolves the gateway base URL for the credential
@@ -35,9 +35,7 @@ func lobsteraiServerBackendURL(auth *cliproxyauth.Auth) string {
 	return lobsteraiserverauth.DefaultBackendURL
 }
 
-// lobsteraiServerChatURL is the only inference surface the gateway implements.
-// /messages answers every model with code 40300 ("不支持的模型") and /responses is
-// 404, so Anthropic- and Responses-shaped upstream calls cannot work here.
+// lobsteraiServerChatURL is the default OpenAI inference surface.
 func lobsteraiServerChatURL(auth *cliproxyauth.Auth) string {
 	return lobsteraiServerProxyBaseURL(auth) + "/chat/completions"
 }
@@ -62,10 +60,7 @@ func lobsteraiServerCredential(auth *cliproxyauth.Auth) string {
 // The upstream treats an empty version as a legacy client, so the pinned client
 // version is always sent.
 func lobsteraiServerClientVersion(auth *cliproxyauth.Auth) string {
-	if version := lobsteraiServerAttributeString(auth, "client_version"); version != "" {
-		return version
-	}
-	return lobsteraiserverauth.ClientVersion
+	return lobsteraiserverauth.InferenceVersion(lobsteraiServerAttributeString(auth, "client_version"))
 }
 
 // lobsteraiServerAttributeString reads a trimmed string value from attributes,
@@ -115,59 +110,53 @@ func lobsteraiServerUpstreamError(statusCode int, headers http.Header, body []by
 	return newOpenAICompatStatusError(statusCode, headers, body)
 }
 
-// lobsteraiServerStreamErrorPayload reports the in-band error the gateway sends
-// as an SSE "event:error" frame inside an HTTP 200 response. The gateway signals
-// an unsupported model (40300) and an inaccessible model (40301) this way, so
-// treating the 200 as success would silently return an empty completion.
-//
-// It accepts either the bare JSON payload or a full SSE frame ("event:error"
-// followed by a "data:" line), because callers observe both shapes.
-func lobsteraiServerStreamErrorPayload(body []byte) (int, string, bool) {
-	payload := lobsteraiServerErrorJSON(body)
-	if payload == nil {
-		return 0, "", false
-	}
-	message := strings.TrimSpace(gjson.GetBytes(payload, "error.message").String())
-	if message == "" {
-		return 0, "", false
-	}
-	// The gateway reports application-level rejections with its own five-digit
-	// code (40300 unsupported model, 40301 inaccessible model), not an HTTP
-	// status. Derive the HTTP status from it so the manager's cooldown/retry
-	// policy sees a class it understands; anything unparsable is a bad gateway.
-	status := http.StatusBadGateway
-	switch code := gjson.GetBytes(payload, "error.code").Int(); {
-	case code >= 400 && code < 600:
-		status = int(code)
-	case code >= 40000 && code < 60000:
-		status = int(code / 100)
-	}
-	return status, message, true
-}
-
-// lobsteraiServerErrorJSON extracts the JSON payload from a bare object or an
-// SSE frame, returning nil when no error payload is present.
-func lobsteraiServerErrorJSON(body []byte) []byte {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !bytes.Contains(trimmed, []byte(`"error"`)) {
+// Keep the business code and trace in the diagnostic while exposing an HTTP
+// status and Retry-After to the shared scheduler.
+func lobsteraiServerFailure(line []byte, headers http.Header) error {
+	status, message, ok := lobsteraiServerStreamErrorPayload(line)
+	if !ok {
 		return nil
 	}
-	// A bare JSON object (the non-stream shape).
-	if bytes.HasPrefix(trimmed, []byte("{")) && json.Valid(trimmed) {
-		return trimmed
+	if trace := headers.Get("X-Lobster-Trace-Id"); trace != "" {
+		message += fmt.Sprintf(" (trace %q)", trace)
 	}
-	// An SSE frame: pick the JSON out of the "data:" line.
-	for _, line := range bytes.Split(trimmed, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
+	return newOpenAICompatStatusError(status, headers, []byte(message))
+}
+
+func lobsteraiServerStreamErrorPayload(body []byte) (int, string, bool) {
+	for line := range bytes.SplitSeq(bytes.TrimSpace(body), []byte("\n")) {
+		data := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(line), []byte("data:")))
+		if !bytes.HasPrefix(data, []byte("{")) || (!bytes.Contains(data, []byte(`"error"`)) && !bytes.Contains(data, []byte(`"code"`))) {
 			continue
 		}
-		candidate := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-		if json.Valid(candidate) && bytes.Contains(candidate, []byte(`"error"`)) {
-			return candidate
+		root := ojson.ParseBytes(data)
+		code := root.Get("error.code")
+		if !code.Exists() {
+			code = root.Get("code")
 		}
+		if root.Get("type").String() != "error" && !root.Get("error").IsObject() && (code.String() == "" || code.String() == "0") {
+			continue
+		}
+		msg := strings.TrimSpace(root.Get("error.message").String())
+		if msg == "" {
+			msg = root.Get("message").String()
+		}
+		if msg == "" {
+			msg = "upstream error"
+		}
+		status := http.StatusBadGateway
+		switch n := code.Int(); {
+		case n >= 400 && n < 600:
+			status = int(n)
+		case n >= 40000 && n < 60000:
+			status = int(n / 100)
+		}
+		if code.Exists() {
+			msg = fmt.Sprintf("lobsterai-server [%s]: %s", code.String(), msg)
+		}
+		return status, msg, true
 	}
-	return nil
+	return 0, "", false
 }
 
 // lobsteraiServerSSEToCompletion extracts the JSON objects from an SSE body and
@@ -184,7 +173,7 @@ func lobsteraiServerSSEToCompletion(sse []byte) []byte {
 		if len(candidate) == 0 || bytes.Equal(candidate, []byte("[DONE]")) {
 			continue
 		}
-		if !json.Valid(candidate) {
+		if !ojson.ValidBytes(candidate) {
 			continue
 		}
 		lines.Write(candidate)
@@ -206,8 +195,8 @@ func lobsteraiServerAggregateStream(raw []byte) []byte {
 	}
 	// A raw non-stream body (a gateway change, or an ad-hoc call) is already a
 	// chat.completion and passes through untouched.
-	if trimmed := bytes.TrimSpace(raw); bytes.HasPrefix(trimmed, []byte("{")) && json.Valid(trimmed) {
-		if gjson.GetBytes(trimmed, "object").String() == "chat.completion" {
+	if trimmed := bytes.TrimSpace(raw); bytes.HasPrefix(trimmed, []byte("{")) && ojson.ValidBytes(trimmed) {
+		if ojson.GetBytes(trimmed, "object").String() == "chat.completion" {
 			return trimmed
 		}
 	}
@@ -215,22 +204,8 @@ func lobsteraiServerAggregateStream(raw []byte) []byte {
 	// for OpenAI chat.completion.chunk objects, including streamed tool-call
 	// argument fragments and reasoning_content.
 	aggregated := aggregateCodeBuddyCNChunks(raw)
-	if !gjson.ValidBytes(aggregated) || len(gjson.GetBytes(aggregated, "choices").Array()) == 0 {
+	if !ojson.ValidBytes(aggregated) || len(ojson.GetBytes(aggregated, "choices").Array()) == 0 {
 		return raw
 	}
 	return aggregated
-}
-
-// lobsteraiServerForceStream pins the upstream stream flag. The gateway ignores
-// a false value (it always answers with SSE), but sending true keeps the wire
-// shape aligned with the response for logging and diagnostics.
-func lobsteraiServerForceStream(body []byte) []byte {
-	if len(body) == 0 {
-		return body
-	}
-	updated, errSet := sjson.SetBytes(body, "stream", true)
-	if errSet != nil {
-		return body
-	}
-	return updated
 }

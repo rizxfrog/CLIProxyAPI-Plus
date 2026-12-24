@@ -1,46 +1,22 @@
 // Package executor provides per-provider runtime executors.
-//
-// This file implements the LobsterAI (NetEase/Youdao) managed-account executor.
-// LobsterAI authenticates a user's subscription against its own backend
-// (https://lobsterai-server.youdao.com) and forwards inference to that origin's
-// managed gateway
-//
-//	{base}/api/proxy/v1/chat/completions
-//
-// with `Authorization: Bearer <access_token>` plus the client-identification
-// headers the desktop app always sends.
-//
-// Three measured upstream behaviours shape this executor (all confirmed against
-// the live gateway):
-//
-//   - Only the OpenAI Chat Completions surface exists. /messages answers every
-//     model with code 40300 ("不支持的模型") and /responses is 404, so the
-//     Anthropic- and Responses-shaped frontends are served by translating to and
-//     from OpenAI rather than by a passthrough.
-//   - The gateway always answers with SSE, even for stream:false. Execute drives
-//     the streaming path and folds the chunks back into a chat.completion.
-//   - Application-level failures (unsupported model 40300, inaccessible model
-//     40301) arrive as an SSE `event:error` frame inside an HTTP 200, so the
-//     stream is inspected for an in-band error before it is published.
-//
-// The provider identity ("lobsterai-server") stays separate from the wire
-// format, so CLIProxyAPI reuses the existing OpenAI translators.
 package executor
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
+
 	lobsteraiserverauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/lobsteraiserver"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -67,10 +43,14 @@ func NewLobsteraiServerExecutor(cfg *config.Config) *LobsteraiServerExecutor {
 // Identifier returns the executor/provider identifier.
 func (e *LobsteraiServerExecutor) Identifier() string { return constant.LobsteraiServer }
 
-// RequestToFormat reports the upstream wire format. The gateway implements only
-// OpenAI Chat Completions, so every request is translated to OpenAI regardless
-// of the model.
-func (e *LobsteraiServerExecutor) RequestToFormat(_ cliproxyexecutor.Request, _ cliproxyexecutor.Options) sdktranslator.Format {
+// RequestToFormat reports the known protocol before account-specific resolution.
+func (e *LobsteraiServerExecutor) RequestToFormat(req cliproxyexecutor.Request, _ cliproxyexecutor.Options) sdktranslator.Format {
+	if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && info.UpstreamAPIFormat != "" {
+		return helps.LobsterFormat(info.UpstreamAPIFormat)
+	}
+	if info := registry.GetGlobalRegistry().GetModelInfo(thinking.ParseSuffix(req.Model).ModelName, e.Identifier()); info != nil && info.Type == e.Identifier() {
+		return helps.LobsterFormat(info.UpstreamAPIFormat)
+	}
 	return sdktranslator.FormatOpenAI
 }
 
@@ -112,132 +92,199 @@ func (e *LobsteraiServerExecutor) HttpRequest(ctx context.Context, auth *cliprox
 	return httpClient.Do(httpReq)
 }
 
-// Execute performs a non-streaming request.
-//
-// The gateway only implements SSE, so a non-streaming answer is produced from
-// the streamed body. How depends on the client's shape: an OpenAI client gets
-// the chunks folded into a chat.completion, while a client that speaks another
-// protocol (Anthropic Messages, OpenAI Responses) gets the whole SSE body
-// translated into its own non-stream payload.
-func (e *LobsteraiServerExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	if responseFormat == sdktranslator.FormatOpenAI {
-		return e.executeFoldOpenAI(ctx, auth, req, opts)
+// resolvePreset binds a virtual selection to the caller's session on the
+// authenticated backend. Never send a virtual ID to the inference gateway.
+func (e *LobsteraiServerExecutor) resolvePreset(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model, session string) (string, string, error) {
+	if session == "" {
+		return "", "", statusErr{code: 400, requestScoped: true, msg: "lobsterai-server: a stable X-Lobster-Session-Id is required for a virtual model"}
 	}
-	return e.executeNonStream(ctx, auth, req, opts, responseFormat)
+	doc := ojson.NewDocString("{}")
+	_ = doc.Set("sessionId", session)
+	_ = doc.Set("requiresImage", helps.LobsterRequiresImage(req.Payload))
+	endpoint := lobsteraiServerBackendURL(auth) + "/api/models/" + model + "/resolve"
+	call, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(doc.Bytes()))
+	if err != nil {
+		return "", "", err
+	}
+	if errHeaders := e.applyHeaders(call, auth, false); errHeaders != nil {
+		return "", "", errHeaders
+	}
+	helps.LobsterTrace(call.Header, opts.Headers, session, "")
+	resp, errDo := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0).Do(call)
+	if errDo != nil {
+		return "", "", fmt.Errorf("lobsterai-server: resolve preset: %w", errDo)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.WithError(errClose).Warn("lobsterai-server: closing preset response")
+		}
+	}()
+	data, errRead := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if errRead != nil {
+		return "", "", errRead
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", lobsteraiServerUpstreamError(resp.StatusCode, resp.Header, data)
+	}
+	if failure := lobsteraiServerFailure(data, resp.Header); failure != nil {
+		return "", "", failure
+	}
+	root := ojson.ParseBytes(data)
+	resolved := root.Get("data")
+	id := strings.TrimSpace(resolved.Get("modelId").String())
+	format := strings.ToLower(strings.TrimSpace(resolved.Get("apiFormat").String()))
+	if !ojson.ValidBytes(data) || root.Get("code").String() != "0" || id == "" || helps.LobsterPreset(id) != "" || (format != "anthropic" && format != "openai") {
+		return "", "", statusErr{code: 502, msg: "lobsterai-server: invalid model resolution"}
+	}
+	if resolved.Get("busy").Bool() {
+		return "", "", statusErr{code: 503, msg: "lobsterai-server: resolved model is busy"}
+	}
+	if allowed := resolved.Get("accessible"); allowed.Exists() && !allowed.Bool() {
+		return "", "", statusErr{code: 403, msg: "lobsterai-server: resolved model is inaccessible"}
+	}
+	return id, format, nil
 }
 
-// executeFoldOpenAI streams and folds the OpenAI chunks into a chat.completion.
-func (e *LobsteraiServerExecutor) executeFoldOpenAI(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	opts.Stream = true
-	streamResult, errStream := e.ExecuteStream(ctx, auth, req, opts)
-	if errStream != nil {
-		return cliproxyexecutor.Response{}, errStream
+// request shares routing and final payload processing between both output modes.
+func (e *LobsteraiServerExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, reporter *helps.UsageReporter) (*http.Response, sdktranslator.Format, []byte, error) {
+	if opts.Alt == "responses/compact" {
+		return nil, "", nil, statusErr{code: 501, msg: "/responses/compact not supported"}
 	}
-	if streamResult == nil {
-		return cliproxyexecutor.Response{}, nil
-	}
-	var buffer bytes.Buffer
-	for chunk := range streamResult.Chunks {
-		if chunk.Err != nil {
-			return cliproxyexecutor.Response{}, chunk.Err
-		}
-		if len(chunk.Payload) > 0 {
-			_, _ = buffer.Write(chunk.Payload)
-			_, _ = buffer.Write([]byte("\n"))
-		}
-	}
-	payload := lobsteraiServerAggregateStream(buffer.Bytes())
-	if len(bytes.TrimSpace(payload)) == 0 {
-		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: "lobsterai-server: empty upstream response"}
-	}
-	return cliproxyexecutor.Response{Payload: payload, Headers: streamResult.Headers}, nil
-}
-
-// executeNonStream translates the gateway's streamed body into the client's
-// non-stream format.
-//
-// The body is folded into an OpenAI chat.completion first, then the shared
-// non-stream translator converts it into the client's shape (Anthropic Messages,
-// OpenAI Responses, or a passthrough for OpenAI). Feeding the raw SSE frames to
-// the translator is not possible: its non-stream entry point expects a bare JSON
-// object, while the stream entry point only accepts a single "data:" line.
-func (e *LobsteraiServerExecutor) executeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, responseFormat sdktranslator.Format) (resp cliproxyexecutor.Response, err error) {
-	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	parsed := thinking.ParseSuffix(req.Model)
+	model := parsed.ModelName
+	session := helps.LobsterSession(ctx, opts.Headers)
+	preset := helps.LobsterPreset(model)
 	to := sdktranslator.FormatOpenAI
-
-	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
-	defer reporter.TrackFailure(ctx, &err)
-
-	from := opts.SourceFormat
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
+	if preset != "" {
+		id, format, err := e.resolvePreset(ctx, auth, req, opts, model, session)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		model = id
+		req.Model = id
+		to = helps.LobsterFormat(format)
+		reporter.SetUpstreamModel(id)
+	} else {
+		to = e.RequestToFormat(req, opts)
+		if auth != nil && auth.ID != "" {
+			requested := thinking.ParseSuffix(helps.PayloadRequestedModel(opts, req.Model)).ModelName
+			route := registry.GetGlobalRegistry().LookupClientModelRoute(auth.ID, requested, model, auth.Prefix+"/"+model)
+			if route.UpstreamAPIFormat != "" {
+				to = helps.LobsterFormat(route.UpstreamAPIFormat)
+			}
+		}
 	}
-	originalPayload := originalPayloadSource
+	from := opts.SourceFormat
+	original := opts.OriginalRequest
+	if len(original) == 0 {
+		original = req.Payload
+	}
+	baseline, translated, changed, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, opts.Headers, e.cfg, from, to, model, original, req.Payload, true, helps.APIKeyModelIsCompat(req))
+	if err != nil {
+		return nil, "", nil, err
+	}
+	doc := ojson.NewDoc(translated)
+	_ = doc.Set("model", model)
+	_ = doc.Set("stream", true)
+	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), changed); errThinking != nil {
+		return nil, "", nil, errThinking
+	}
+	url := lobsteraiServerChatURL(auth)
+	if to == sdktranslator.FormatClaude {
+		url = lobsteraiServerProxyBaseURL(auth) + "/messages"
+	} else if strings.Contains(strings.ToLower(model), "gemini") {
+		helps.LobsterGeminiTools(doc)
+	}
+	helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), model, to.String(), from.String(), "", doc, baseline, helps.PayloadRequestedModel(opts, parsed.ModelName), helps.PayloadRequestPath(opts), opts.Headers, parsed.ModelName)
+	body := doc.Bytes()
+	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if errReq != nil {
+		return nil, "", nil, errReq
+	}
+	if errHeaders := e.applyHeaders(httpReq, auth, doc.Get("stream").Bool()); errHeaders != nil {
+		return nil, "", nil, errHeaders
+	}
+	if doc.Get("model").String() != model {
+		preset = ""
+	}
+	helps.LobsterTrace(httpReq.Header, opts.Headers, session, preset)
+	e.recordRequest(ctx, url, httpReq.Header.Clone(), body, auth)
+	client := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	resp, errDo := client.Do(httpReq)
+	if errDo != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
+		return nil, "", nil, errDo
+	}
+	helps.RecordAPIResponseMetadata(ctx, e.cfg, resp.StatusCode, resp.Header.Clone())
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.WithError(errClose).Warn("lobsterai-server: closing error response")
+		}
+		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+		return nil, "", nil, lobsteraiServerUpstreamError(resp.StatusCode, resp.Header, data)
+	}
+	return resp, to, body, nil
+}
 
-	isCompat := helps.APIKeyModelIsCompat(req)
-	originalTranslated, body := helps.TranslateRequestPairWithAPIKeyModelCompatibility(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false, isCompat)
-	body = helps.SetStringIfDifferent(body, "model", baseModel)
-	body, err = helps.ApplyRequestThinking(body, req, opts, from.String(), to.String(), e.Identifier())
+// Execute accepts both native JSON and stream-only gateway responses.
+func (e *LobsteraiServerExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
+	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
+	defer reporter.TrackFailure(ctx, &err)
+	httpResp, to, body, err := e.request(ctx, auth, req, opts, reporter)
 	if err != nil {
 		return resp, err
 	}
-	body = helps.ApplyPayloadConfigWithRequest(e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
-	body = lobsteraiServerForceStream(body)
-
-	url := lobsteraiServerChatURL(auth)
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if errReq != nil {
-		return resp, errReq
-	}
-	if errHeaders := e.applyHeaders(httpReq, auth, true); errHeaders != nil {
-		return resp, errHeaders
-	}
-	e.recordRequest(ctx, url, httpReq.Header.Clone(), body, auth)
-
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, errDo := httpClient.Do(httpReq)
-	if errDo != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
-		return resp, errDo
-	}
 	defer func() {
 		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("lobsterai-server executor: close response body error: %v", errClose)
+			log.WithError(errClose).Warn("lobsterai-server: closing inference response")
 		}
 	}()
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 64<<20))
+	data, errRead := io.ReadAll(io.LimitReader(httpResp.Body, (64<<20)+1))
 	if errRead != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		return resp, errRead
 	}
+	if len(data) > 64<<20 {
+		return resp, statusErr{code: 502, msg: "lobsterai-server: response exceeds limit"}
+	}
 	helps.AppendAPIResponseChunk(ctx, e.cfg, data)
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		return resp, lobsteraiServerUpstreamError(httpResp.StatusCode, httpResp.Header, data)
-	}
-	// The gateway reports an unsupported/inaccessible model inside HTTP 200.
-	if status, message, isError := lobsteraiServerStreamErrorPayload(data); isError {
-		return resp, statusErr{code: status, msg: message}
-	}
-
-	completion := lobsteraiServerSSEToCompletion(data)
-	if len(completion) == 0 {
-		// A plain JSON body (an ad-hoc or future non-stream response) is already
-		// a chat.completion and passes through.
-		if trimmed := bytes.TrimSpace(data); bytes.HasPrefix(trimmed, []byte("{")) && json.Valid(trimmed) {
-			completion = trimmed
+	completion := bytes.TrimSpace(data)
+	if ojson.ValidBytes(completion) {
+		if failure := lobsteraiServerFailure(completion, httpResp.Header); failure != nil {
+			return resp, failure
+		}
+	} else {
+		terminal := false
+		for line := range bytes.SplitSeq(data, []byte("\n")) {
+			if failure := lobsteraiServerFailure(line, httpResp.Header); failure != nil {
+				return resp, failure
+			}
+			terminal = terminal || helps.LobsterTerminal(line)
+		}
+		if !terminal {
+			return resp, statusErr{code: 502, msg: "lobsterai-server: incomplete upstream stream"}
+		}
+		if to == sdktranslator.FormatClaude {
+			var errFold error
+			completion, errFold = helps.LobsterClaudeMessage(data)
+			if errFold != nil {
+				return resp, statusErr{code: 502, msg: "lobsterai-server: " + errFold.Error()}
+			}
+		} else {
+			completion = lobsteraiServerSSEToCompletion(data)
 		}
 	}
-	if len(completion) == 0 {
-		return resp, statusErr{code: http.StatusBadGateway, msg: "lobsterai-server: empty upstream response"}
+	if !ojson.ValidBytes(completion) || (to == sdktranslator.FormatOpenAI && !ojson.GetBytes(completion, "choices").IsArray()) || (to == sdktranslator.FormatClaude && !ojson.GetBytes(completion, "content").IsArray()) {
+		return resp, statusErr{code: 502, msg: "lobsterai-server: invalid upstream response"}
 	}
 	reporter.ObserveResponseModel(completion)
-	reporter.Publish(ctx, helps.ParseOpenAIUsage(completion))
-
+	if to == sdktranslator.FormatClaude {
+		reporter.Publish(ctx, helps.ParseClaudeUsage(completion))
+	} else {
+		reporter.Publish(ctx, helps.ParseOpenAIUsage(completion))
+	}
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, opts.OriginalRequest, body, completion, &param)
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
@@ -249,66 +296,13 @@ func (e *LobsteraiServerExecutor) executeNonStream(ctx context.Context, auth *cl
 // ExecuteStream performs a streaming request against the managed gateway.
 func (e *LobsteraiServerExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
-	}
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	// The gateway only speaks OpenAI Chat Completions, so every frontend is
-	// translated to that format and the upstream call is always streamed.
-	to := sdktranslator.FormatOpenAI
-
-	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
-
-	from := opts.SourceFormat
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-
-	originalPayloadSource := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayloadSource = opts.OriginalRequest
-	}
-	originalPayload := originalPayloadSource
-
-	isCompat := helps.APIKeyModelIsCompat(req)
-	originalTranslated, body := helps.TranslateRequestPairWithAPIKeyModelCompatibility(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, true, isCompat)
-	body = helps.SetStringIfDifferent(body, "model", baseModel)
-	body, err = helps.ApplyRequestThinking(body, req, opts, from.String(), to.String(), e.Identifier())
+	httpResp, to, body, err := e.request(ctx, auth, req, opts, reporter)
 	if err != nil {
 		return nil, err
 	}
-	requestedModel := helps.PayloadRequestedModel(opts, req.Model)
-	requestPath := helps.PayloadRequestPath(opts)
-	body = helps.ApplyPayloadConfigWithRequest(e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated, requestedModel, requestPath, opts.Headers)
-	body = lobsteraiServerForceStream(body)
-
-	url := lobsteraiServerChatURL(auth)
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if errReq != nil {
-		return nil, errReq
-	}
-	if errHeaders := e.applyHeaders(httpReq, auth, true); errHeaders != nil {
-		return nil, errHeaders
-	}
-	e.recordRequest(ctx, url, httpReq.Header.Clone(), body, auth)
-
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, errDo := httpClient.Do(httpReq)
-	if errDo != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
-		return nil, errDo
-	}
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(httpResp.Body, 8<<20))
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("lobsterai-server executor: close response body error: %v", errClose)
-		}
-		helps.AppendAPIResponseChunk(ctx, e.cfg, b)
-		helps.LogWithRequestID(ctx).Debugf("request error, error status: %d, error message: %s", httpResp.StatusCode, helps.SummarizeErrorBody(httpResp.Header.Get("Content-Type"), b))
-		return nil, lobsteraiServerUpstreamError(httpResp.StatusCode, httpResp.Header, b)
-	}
-
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	go func() {
 		defer close(out)
@@ -322,21 +316,27 @@ func (e *LobsteraiServerExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		var param any
 		var streamUsage helps.StreamUsageBuffer
 		defer streamUsage.Publish(ctx, reporter)
+		terminal := false
 		for scanner.Scan() {
 			line := scanner.Bytes()
+			if bytes.Equal(bytes.TrimSpace(line), []byte("event:error")) || bytes.Equal(bytes.TrimSpace(line), []byte("event: error")) {
+				continue
+			}
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 			reporter.ObserveResponseModel(line)
-			streamUsage.ObserveOpenAIStream(line)
-			// The gateway reports an unsupported (40300) or inaccessible (40301)
-			// model as an event:error frame inside HTTP 200. Publishing that as a
-			// normal chunk would surface an empty completion, so the error wins.
-			if status, message, isError := lobsteraiServerStreamErrorPayload(line); isError {
-				streamUsage.PublishFailure(ctx, reporter, statusErr{code: status, msg: message})
+			if failure := lobsteraiServerFailure(line, httpResp.Header); failure != nil {
+				streamUsage.PublishFailure(ctx, reporter, failure)
 				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: statusErr{code: status, msg: message}}:
+				case out <- cliproxyexecutor.StreamChunk{Err: failure}:
 				case <-ctx.Done():
 				}
 				return
+			}
+			terminal = terminal || helps.LobsterTerminal(line)
+			if to == sdktranslator.FormatClaude {
+				streamUsage.ObserveClaudeStream(line)
+			} else {
+				streamUsage.ObserveOpenAIStream(line)
 			}
 			chunks := sdktranslator.TranslateStream(ctx, to, responseFormat, req.Model, opts.OriginalRequest, body, bytes.Clone(line), &param)
 			if responseFormat == sdktranslator.FormatOpenAIResponse {
@@ -352,7 +352,11 @@ func (e *LobsteraiServerExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 			}
 		}
-		if errScan := scanner.Err(); errScan != nil {
+		errScan := scanner.Err()
+		if errScan == nil && !terminal {
+			errScan = statusErr{code: 502, msg: "lobsterai-server: incomplete upstream stream"}
+		}
+		if errScan != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
 			streamUsage.PublishFailure(ctx, reporter, errScan)
 			select {
@@ -408,6 +412,7 @@ func (e *LobsteraiServerExecutor) Refresh(ctx context.Context, auth *cliproxyaut
 		return auth, nil
 	}
 	client := lobsteraiserverauth.NewClientWithProxyURL(e.cfg, auth.ProxyURL, lobsteraiServerBackendURL(auth))
+	client.SetKeyfromIdentity("", "", lobsteraiServerClientVersion(auth), "")
 	token, errRefresh := client.Refresh(ctx, refreshToken)
 	if errRefresh != nil {
 		return nil, errRefresh
@@ -420,6 +425,9 @@ func (e *LobsteraiServerExecutor) Refresh(ctx context.Context, auth *cliproxyaut
 	auth.Metadata["access_token"] = token.AccessToken
 	if strings.TrimSpace(token.RefreshToken) != "" {
 		auth.Metadata["refresh_token"] = token.RefreshToken
+		if auth.Attributes["refresh_token"] != "" {
+			auth.Attributes["refresh_token"] = token.RefreshToken
+		}
 	}
 	if token.ExpiresIn > 0 {
 		auth.Metadata["expires_in"] = token.ExpiresIn
@@ -444,27 +452,12 @@ func (e *LobsteraiServerExecutor) applyHeaders(httpReq *http.Request, auth *clip
 	if httpReq == nil {
 		return nil
 	}
-	token := lobsteraiServerCredential(auth)
-	if strings.TrimSpace(token) != "" {
-		httpReq.Header.Del("x-api-key")
-		httpReq.Header.Set("Authorization", "Bearer "+token)
-	}
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("X-LobsterAI-Client-Capabilities", lobsteraiserverauth.ClientCapabilities)
-	httpReq.Header.Set("X-LobsterAI-Client-Version", lobsteraiServerClientVersion(auth))
-	httpReq.Header.Set("User-Agent", lobsteraiserverauth.UserAgent)
-	lobsteraiServerApplyEnterpriseHeaders(httpReq, auth)
-	accept := "application/json"
+	httpReq.Header.Set("Accept", "application/json")
 	if stream {
-		accept = "text/event-stream"
+		httpReq.Header.Set("Accept", "text/event-stream")
 	}
-	httpReq.Header.Set("Accept", accept)
-	var attrs map[string]string
-	if auth != nil {
-		attrs = auth.Attributes
-	}
-	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
-	return nil
+	return e.PrepareRequest(httpReq, auth)
 }
 
 func (e *LobsteraiServerExecutor) recordRequest(ctx context.Context, url string, headers http.Header, body []byte, auth *cliproxyauth.Auth) {

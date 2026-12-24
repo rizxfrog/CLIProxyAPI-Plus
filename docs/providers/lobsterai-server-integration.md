@@ -3,6 +3,24 @@
 Provider key: `lobsterai-server`
 状态: 协议已恢复 (source-confirmed，静态分析)；实现见本仓库 `internal/auth/lobsteraiserver`、`sdk/auth/lobsterai_server.go`、`internal/runtime/executor/lobsterai_server_executor.go`。**尚未 live 验证**（无真实账号登录）。
 
+## 2026-12-24 inference update
+
+Source-confirmed against the local NetEase Youdao LobsterAI checkout at
+`87c83fba5` (2026.12.22, MIT). CLIProxyAPI baseline `feature/dev` at
+`e4b4a8a49` had unrelated AGENTS, frontend and local tooling changes.
+This update implements the protocol independently. The older packaged-client
+observations below describe the October snapshot only.
+
+- `src/main/libs/openclawTokenProxy.ts` (forwardRequest, buildUpstreamRequestHeaders,
+  classifyTerminalProxySSEPacket) and `src/shared/providers/modelRuntimeProfiles.ts`
+  define authenticated inference, capabilities and in-band failures.
+- `docs/server-integration/2026-10-16-virtual-model-routing.md` requires
+  session-bound resolution of yd-fast and yd-ultra before selecting the real
+  OpenAI or Anthropic endpoint. The model-busy and conversation-usage documents
+  cover availability and optional turn attribution.
+- Existing OAuth, rotation and quota flows remain separate from inference.
+  Live server policies and account entitlements remain unverified.
+
 ## 0. 快照 (Snapshot)
 
 | 项 | 值 |
@@ -89,9 +107,9 @@ const withKeyfromBody = (body) => ({ ...body, ...buildKeyfromPayload() });
 
 `POST /api/auth/refresh` body `{refreshToken, firstKeyfrom, latestKeyfrom, version[, uuid]}`，响应 `{code:0,data:{accessToken,refreshToken?}}`；**未返回 `refreshToken` 时保留旧的**（`authSessionManager.js`）。终止失败：HTTP 401 或错误码 `40100`/`40101`/`NotMember`；其余为瞬态。实现按此语义处理（保留旧 refresh token）。
 
-## 4. 推理 (Inference) — 已 live 实测
+## 4. 推理 (Inference)
 
-**唯一可用 surface 是 OpenAI Chat Completions**（实测，2026-10-15，免费账号）：
+2026-10-15 的免费账号实测中，所有已测模型都使用 OpenAI Chat Completions。该结果仅适用于当时的账号和模型。
 
 | 端面 | 实测结果 |
 | --- | --- |
@@ -99,17 +117,23 @@ const withKeyfromBody = (body) => ({ ...body, ...buildKeyfromPayload() });
 | `POST {base}/api/proxy/v1/messages` | HTTP 200 + `event:error`：`不支持的模型: <m> (allowed providers: LobsterAI)` `code=40300` —— **所有模型都不可用** |
 | `POST {base}/api/proxy/v1/responses` | **404 Not Found** |
 
-实现据此设计：
+当前适配器按账号目录的 `apiFormat` 选择接口。普通模型缺少格式时沿用 Chat Completions。Anthropic 模型使用 Messages。下游 Responses 由现有翻译器处理。
 
-- `RequestToFormat` 恒为 `openai`；Anthropic / Responses 前端由**翻译**到 OpenAI 完成，不做直通。
-- `Execute`（非流式）分两条路：OpenAI 客户端 → 驱动流式并把 chunk 折叠成 `chat.completion`；其它前端 → 折叠成 OpenAI completion 后再翻译回客户端格式。
-- `ExecuteStream` 强制 `stream:true`，并**逐行检测 in-band 错误**：`40300`（不支持模型）/`40301`（模型不可见或无访问权限）以 `event:error` 形式藏在 HTTP 200 里，直接透传会返回空回答。映射为 HTTP 状态（`40300→403`）后交给共享冷却策略。
+- 快速和旗舰模式先向 `POST /api/models/{modelId}/resolve` 提交 `sessionId` 和 `requiresImage`，使用返回的真实模型与协议。调用方可以通过 `X-Lobster-Session-Id` 明确指定稳定的会话 ID，否则使用代理识别到的会话。解析失败时不会把虚拟 ID 直接发给推理接口。
+- 仅在 `traceparent` 与 `X-Lobster-Turn-Id` 匹配且存在会话时传递轮次归属。未提供追踪信息时生成单次请求 trace，不从提示词提取用户消息写入请求头。
+- 通过 Bearer 和账号的企业上下文鉴权，使用 CLIProxyAPI 自身的 User-Agent。历史自动写入的 `2026.10.13` 版本在推理和目录查询中升级至 `2026.12.22`，其他自定义版本保留。
+- 默认向网关请求 SSE，用户 payload 规则最后执行。非流式响应可接收原生 JSON 或聚合完整 SSE。流内业务错误保留原始错误码、服务端 trace 和可用的重试间隔。缺少终止标记视为不完整响应。
+- 模拟测试使用 `internal/runtime/executor/lobsterai_server_executor_test.go` 的合成响应。真实账号的额度、权限和风控取决于服务端。
 
-鉴权与客户端标识头（`buildUpstreamRequestHeaders`，source-confirmed）：
+当 `/v1/models` 包含 `yd-fast` 时，可使用代理的下游 API Key 测试。实际使用中，同一个会话复用相同 ID，不同会话使用不同 ID。
 
-- `Authorization: Bearer <accessToken>`
-- `X-LobsterAI-Client-Capabilities: kimi-k3-agentic-v1,thinking-level-control-v1`
-- `X-LobsterAI-Client-Version: <appVersion>`
+```bash
+curl -N "$PROXY_URL/v1/chat/completions" \
+  -H "Authorization: Bearer $PROXY_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -H 'X-Lobster-Session-Id: example-session-1' \
+  -d '{"model":"yd-fast","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
 
 ### 4a. 模型目录（实测）
 
@@ -117,7 +141,7 @@ const withKeyfromBody = (body) => ({ ...body, ...buildKeyfromPayload() });
 
 - 本账号 30 条中 **7 条 `accessible=true`**，其余 `accessible=false` 且 `restrictionHint:"订阅套餐/购买加油包可用"`。
 - 请求不可见模型 → `40301`；请求不存在模型 → `40300`。
-- 因此**只注册 `accessible=true` 的模型**；`apiFormat` 目前全为 `openai`，仅作记录（`ModelInfo` 不再携带 per-model format 载体）。
+- 当前过滤 `accessible=false` 或 `busy=true` 的条目。有效空目录撤销旧路由。格式保存在账号对应的 `ModelInfo.UpstreamAPIFormat`。
 
 实测：目录探测注册 7 个模型，`GET /v1/models` 返回这 7 个；请求未注册模型得到 `400 model_not_found`。
 

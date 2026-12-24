@@ -40,6 +40,8 @@ type NativeCapabilities struct {
 
 // ModelInfo represents information about an available model
 type ModelInfo struct {
+	// UpstreamAPIFormat is the credential catalogue's wire protocol, independent of provider identity.
+	UpstreamAPIFormat string `json:"-"`
 	// ID is the unique identifier for the model
 	ID string `json:"id"`
 	// SourceModelID identifies the provider model behind this published route.
@@ -1596,6 +1598,7 @@ func (r *ModelRegistry) ClientModelRoute(clientID string, modelIDs ...string) (m
 
 // ClientModelRouteInfo describes the source, alias and protocol capabilities of a registered route.
 type ClientModelRouteInfo struct {
+	UpstreamAPIFormat string
 	ID                string
 	SourceModelID     string
 	MetadataModelID   string
@@ -1628,6 +1631,7 @@ func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...stri
 		}
 		if info != nil {
 			return ClientModelRouteInfo{
+				UpstreamAPIFormat: info.UpstreamAPIFormat,
 				ID:                info.ID,
 				SourceModelID:     info.SourceModelID,
 				MetadataModelID:   info.MetadataModelID,

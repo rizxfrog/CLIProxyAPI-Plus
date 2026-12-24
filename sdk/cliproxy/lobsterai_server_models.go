@@ -62,7 +62,7 @@ func lobsteraiServerCatalogueKey(auth *coreauth.Auth) string {
 	if credential == "" {
 		credential = lobsteraiServerAttribute(auth, "access_token")
 	}
-	return fmt.Sprintf("%s|%s|%x", auth.ID, baseURL, sha256.Sum256([]byte(credential)))
+	return fmt.Sprintf("%s|%s|%s|%s|%s|%x", auth.ID, baseURL, lobsteraiServerAttribute(auth, "backend_url"), lobsteraiServerAttribute(auth, "account_mode"), lobsteraiServerAttribute(auth, "enterprise_id"), sha256.Sum256([]byte(credential)))
 }
 
 // asyncProbeLobsteraiServerCatalogue launches a bounded, detached fetch for one
@@ -119,14 +119,6 @@ func (s *Service) executeLobsteraiServerCatalogueProbe(ctx context.Context, auth
 		s.deferLobsteraiServerCatalogueRetry(snapshotKey)
 		return
 	}
-	if len(catalogue) == 0 {
-		// An empty catalogue is authoritative for the account, but revoking every
-		// model would leave the credential unusable. Keep the fallback catalogue
-		// and retry later instead.
-		log.Debugf("lobsterai-server: catalogue for %s is empty; keeping fallback models", auth.ID)
-		s.deferLobsteraiServerCatalogueRetry(snapshotKey)
-		return
-	}
 	// The snapshot must still describe the live credential before publication.
 	if s.coreManager != nil {
 		current, exists := s.coreManager.GetByID(auth.ID)
@@ -135,10 +127,10 @@ func (s *Service) executeLobsteraiServerCatalogueProbe(ctx context.Context, auth
 		}
 	}
 	models := s.lobsteraiServerModelsForCatalogue(auth, catalogue)
-	if len(models) == 0 {
+	// A valid empty result revokes stale routes, including newly busy models.
+	if !s.registerResolvedModelsForAuth(auth, providerKey, models) {
 		return
 	}
-	s.registerResolvedModelsForAuth(auth, providerKey, models)
 	lobsteraiServerCatalogueMu.Lock()
 	lobsteraiServerCatalogue[snapshotKey] = lobsteraiServerCatalogueEntry{
 		expiresAt: lobsteraiServerNowFunc().Add(lobsteraiServerModelRefreshInterval),
@@ -174,6 +166,8 @@ func (s *Service) fetchLobsteraiServerCatalogue(ctx context.Context, auth *corea
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
 	client := lobsteraiserverauth.NewClientWithProxyURL(cfg, lobsteraiServerModelFetchProxyURL(s, auth), backendURL)
+	client.SetEnterpriseContext(lobsteraiServerAttribute(auth, "account_mode"), lobsteraiServerAttribute(auth, "enterprise_id"))
+	client.SetKeyfromIdentity("", "", lobsteraiserverauth.InferenceVersion(lobsteraiServerAttribute(auth, "client_version")), "")
 	return client.FetchModels(ctx, accessToken)
 }
 
@@ -226,6 +220,7 @@ func lobsteraiServerCatalogueModelInfo(auth *coreauth.Auth, entry lobsteraiserve
 	clone := *info
 	clone.ID = id
 	clone.Type = constant.LobsteraiServer
+	clone.UpstreamAPIFormat = strings.ToLower(strings.TrimSpace(entry.APIFormat))
 	if clone.Object == "" {
 		clone.Object = "model"
 	}

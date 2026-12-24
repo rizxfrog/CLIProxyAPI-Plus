@@ -2,11 +2,11 @@ package cliproxy
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	lobsteraiserverauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/lobsteraiserver"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -80,7 +80,7 @@ func TestLobsteraiServerModelsForCatalogueCarriesFormat(t *testing.T) {
 	service.registerResolvedModelsForAuth(auth, constant.LobsteraiServer, models)
 	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
 
-	if info := registry.LookupModelInfo("deepseek-v4-pro", constant.LobsteraiServer); info == nil || info.Type != constant.LobsteraiServer {
+	if info := registry.LookupModelInfo("deepseek-v4-pro", constant.LobsteraiServer); info == nil || info.Type != constant.LobsteraiServer || info.UpstreamAPIFormat != "openai" {
 		t.Fatalf("registered deepseek-v4-pro lost: %+v", info)
 	}
 }
@@ -215,5 +215,24 @@ func TestLobsteraiServerCatalogueProbePublishesFetchedModels(t *testing.T) {
 	// An inaccessible model is filtered upstream (40301), so it must not register.
 	if registered["kimi-k3"] {
 		t.Fatalf("inaccessible model registered: %v", registered)
+	}
+}
+
+func TestLobsteraiServerEmptyEnterpriseCatalogueRevokesStaleModels(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(lobsteraiserverauth.HeaderEnterpriseID) != "71" || r.Header.Get(lobsteraiserverauth.HeaderAccountMode) != "enterprise" {
+			t.Error("catalogue missing enterprise context")
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":[{"modelId":"sample","busy":true,"accessible":true}]}`))
+	}))
+	defer server.Close()
+	service := &Service{cfg: &config.Config{}}
+	auth := &coreauth.Auth{ID: t.Name(), Provider: constant.LobsteraiServer, Attributes: map[string]string{"access_token": "test", "backend_url": server.URL, "account_mode": "enterprise", "enterprise_id": "71"}}
+	reg := registry.GetGlobalRegistry()
+	reg.RegisterClient(auth.ID, auth.Provider, []*ModelInfo{{ID: "sample"}})
+	t.Cleanup(func() { reg.UnregisterClient(auth.ID) })
+	service.executeLobsteraiServerCatalogueProbe(context.Background(), auth, auth.Provider, t.Name(), auth.RegistrationEpoch)
+	if models := reg.GetModelsForClient(auth.ID); len(models) != 0 {
+		t.Fatalf("retained %v", models)
 	}
 }

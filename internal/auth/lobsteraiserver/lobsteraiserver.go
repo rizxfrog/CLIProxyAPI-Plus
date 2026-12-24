@@ -1,7 +1,7 @@
 // Package lobsteraiserver implements account authentication and quota reads for
 // the LobsterAI (NetEase/Youdao) desktop client's managed backend.
 //
-// The protocol is recovered from the LobsterAI 2026.10.13 Electron client
+// The original login protocol is based on the LobsterAI 2026.10.13 Electron client
 // (LobsterAI.exe NSIS installer → resources/app.asar → dist-electron/main;
 // see docs/providers/lobsterai-server-integration.md for the evidence
 // worksheet):
@@ -34,7 +34,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -44,6 +43,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/MoeForge/moego/json"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -93,11 +94,11 @@ const (
 
 	// ClientVersion is sent as X-LobsterAI-Client-Version. The upstream treats a
 	// missing/empty version as a legacy client, so a concrete value is required.
-	ClientVersion = "2026.10.13"
+	ClientVersion = "2026.12.22"
 
 	// ClientCapabilities is sent as X-LobsterAI-Client-Capabilities. The desktop
 	// client always advertises these; the gateway gates some request shapes on it.
-	ClientCapabilities = "kimi-k3-agentic-v1,thinking-level-control-v1"
+	ClientCapabilities = "virtual-models-v1,kimi-k3-agentic-v1,thinking-level-control-v1,upstream-error-details-v1,context-window-selection-v1"
 
 	// HeaderAccountMode carries the account mode on every authenticated request
 	// once the client knows which enterprise the account belongs to. A personal
@@ -139,11 +140,18 @@ const (
 	defaultRequestTimeout = 30 * time.Second
 )
 
+// InferenceVersion upgrades the old automatic login stamp while retaining
+// custom versions configured for a particular deployment.
+func InferenceVersion(stored string) string {
+	if version := strings.TrimSpace(stored); version != "" && version != "2026.10.13" {
+		return version
+	}
+	return ClientVersion
+}
+
 // Model is one entry from /api/models/available.
 //
-// The gateway implements only the OpenAI Chat Completions surface: /messages
-// answers every model with code 40300 ("不支持的模型") and /responses is 404, so
-// the raw apiFormat is carried for observability only.
+// The resolved model's apiFormat selects the inference surface.
 type Model struct {
 	ID          string
 	DisplayName string
@@ -152,8 +160,7 @@ type Model struct {
 	Image       bool
 	Video       bool
 	// Accessible is the account's entitlement for this model. An inaccessible
-	// model always answers 40301 ("模型不可见或无访问权限"), so only accessible
-	// entries are routable.
+	// model answers 40301, so only accessible entries are routable.
 	Accessible bool
 	// SupportsToolCalling is the backend's own tool-calling flag (nullable).
 	SupportsToolCalling bool
@@ -927,7 +934,11 @@ func (c *Client) FetchModels(ctx context.Context, accessToken string) ([]Model, 
 			return nil, fmt.Errorf("lobsterai-server: backend error (code %v): %s", rawCode, readString(payload, "message"))
 		}
 	}
-	return parseModels(payload["data"]), nil
+	entries, ok := payload["data"].([]any)
+	if !ok {
+		return nil, fmt.Errorf("lobsterai-server: invalid model catalogue")
+	}
+	return parseModels(entries), nil
 }
 
 // FetchQuota reads the account credit/plan snapshot with the access token.
@@ -1422,6 +1433,9 @@ func parseModels(raw any) []Model {
 	for _, item := range entries {
 		entry, okEntry := item.(map[string]any)
 		if !okEntry {
+			continue
+		}
+		if readBool(entry, "busy") {
 			continue
 		}
 		if accessible, present := entry["accessible"].(bool); present && !accessible {

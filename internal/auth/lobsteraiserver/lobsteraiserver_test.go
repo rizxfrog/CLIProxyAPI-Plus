@@ -2,7 +2,6 @@ package lobsteraiserver
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
@@ -178,6 +178,7 @@ func TestFetchModelsFiltersInaccessibleAndParsesIdentity(t *testing.T) {
 				map[string]any{"modelId": "deepseek-v4-flash", "modelName": "DeepSeek V4 Flash", "apiFormat": "openai", "supportsThinking": true, "accessible": true},
 				map[string]any{"modelId": "deepseek-v4-pro", "modelName": "DeepSeek V4 Pro", "apiFormat": "openai", "supportsImage": true, "contextWindow": 200000, "accessible": true},
 				map[string]any{"modelId": "kimi-k3", "apiFormat": "openai", "accessible": false},
+				map[string]any{"modelId": "busy-model", "apiFormat": "anthropic", "accessible": true, "busy": true},
 				map[string]any{"modelId": "deepseek-v4-flash", "apiFormat": "openai", "accessible": true},
 			},
 		})
