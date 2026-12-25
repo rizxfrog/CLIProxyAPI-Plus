@@ -111,7 +111,7 @@ func (e *TraeExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth
 		return nil
 	}
 	creds := traeCredentialsFromAuth(auth)
-	applyTraeChatHeaders(req, auth, creds, true)
+	applyTraeChatHeaders(req, auth, creds, true, false, "")
 	if auth != nil {
 		util.ApplyCustomHeadersFromAttrs(req, auth.Attributes)
 	}
@@ -227,17 +227,22 @@ func (e *TraeExecutor) start(ctx context.Context, auth *cliproxyauth.Auth, req c
 	if err = helps.ApplyRequestThinkingDoc(src, req, opts, from.String(), to.String(), e.Identifier(), changed); err != nil {
 		return nil, err
 	}
-	scope, _ := opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
 	if session, _ := opts.Metadata[cliproxyexecutor.DerivedSessionIDMetadataKey].(string); session != "" && !src.Get("prompt_cache_key").Exists() {
 		_ = src.Set("prompt_cache_key", session)
 	}
-	doc, names, err := helps.TraeChatBody(src, model, scope+"\x00"+auth.ID+"\x00"+creds.uid, opts.Headers)
+	accountKey := traeauth.CatalogueAccountKey(auth.ID, traeBaseURL(auth), creds.accessToken)
+	route, found := traeauth.LookupModelRoute(accountKey, model)
+	if !found {
+		route = traeauth.FallbackModelRoute(model)
+	}
+	doc, names, err := helps.TraeChatBody(src, model, creds.agentHeaders(), opts.Headers, route)
 	if err != nil {
 		return nil, traeStatusError{code: 400, msg: err.Error()}
 	}
+	baseModel, channel, rawModelName := traeauth.EffectiveRoute(model, route)
 	path := TraeChatPath
-	if traeauth.ChatRoute(model) == "v5" {
-		path = "/api/agent/v5/generate"
+	if rawModelName != "" {
+		path = traeauth.RawChatPath
 	}
 	helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), model, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
 	body := doc.Bytes()
@@ -246,7 +251,7 @@ func (e *TraeExecutor) start(ctx context.Context, auth *cliproxyauth.Auth, req c
 	if err != nil {
 		return nil, err
 	}
-	applyTraeChatHeaders(request, auth, creds, true)
+	applyTraeChatHeaders(request, auth, creds, true, rawModelName != "", channel)
 	client := *reporter.TrackHTTPClientRoundTripOnly(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := client.Do(request)
@@ -257,7 +262,7 @@ func (e *TraeExecutor) start(ctx context.Context, auth *cliproxyauth.Auth, req c
 		_ = response.Body.Close()
 		return nil, err
 	}
-	state := newTraeSSEState(model)
+	state := newTraeSSEState(baseModel)
 	state.names = names
 	state.aggregate = !stream
 	return &traeRun{response, state, translated, cliproxyexecutor.ResponseFormatOrSource(opts), reporter}, nil
@@ -470,21 +475,24 @@ func traeCredentialsFromAuth(auth *cliproxyauth.Auth) traeAuthCredentials {
 	return creds
 }
 
-// applyTraeChatHeaders sets the llm_utils_chat request headers. The SOLO agent
-// gateway headers are shared with the model-list probe in internal/auth/trae so
-// both surfaces authenticate as the same desktop client.
-func applyTraeChatHeaders(req *http.Request, auth *cliproxyauth.Auth, creds traeAuthCredentials, stream bool) {
+// traeBaseURL resolves the configured gateway override for catalogue lookups.
+func traeBaseURL(auth *cliproxyauth.Auth) string {
+	if auth != nil && auth.Attributes != nil {
+		return strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/")
+	}
+	return ""
+}
+
+// applyTraeChatHeaders sets the SOLO agent request headers. The desktop
+// identity mirrors the OFM TRAE channel so both clients authenticate as the
+// same shipped desktop build.
+func applyTraeChatHeaders(req *http.Request, auth *cliproxyauth.Auth, creds traeAuthCredentials, stream, raw bool, channel string) {
 	identity := creds.agentHeaders()
-	traeauth.ApplyAgentHeaders(req, identity, stream)
-	traeauth.ApplyDesktopHeaders(req, identity)
-	if strings.HasSuffix(req.URL.Path, "/api/agent/v5/generate") {
-		req.Header.Set("User-Agent", "Trae/3.4.38")
-		req.Header.Set("X-App-Version", "3.4.38")
-		req.Header.Set("X-Ide-Version", "3.4.38")
-		req.Header.Set("X-Ide-Version-Code", "20261216")
-		req.Header.Set("X-App-Version-Code", "20261216")
-		req.Header.Set("X-Harness", "true")
-		req.Header.Set("X-Trae-Request-ID", uuid.NewString())
+	if raw {
+		traeauth.ApplyRawChatHeaders(req, identity, channel)
+	} else {
+		traeauth.ApplyAgentHeaders(req, identity, stream)
+		traeauth.ApplyDesktopHeaders(req, identity)
 	}
 	if auth != nil {
 		util.ApplyCustomHeadersFromAttrs(req, auth.Attributes)
@@ -502,8 +510,8 @@ func traeResponseError(response *http.Response) error {
 	}
 	body, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	var detail map[string]any
-	if json.Unmarshal(body, &detail) == nil && detail["code"] != nil {
-		if upstream, ok := traeUpstreamError(detail).(traeStatusError); ok && upstream.code != 502 {
+	if json.Unmarshal(body, &detail) == nil && (detail["code"] != nil || detail["error"] != nil) {
+		if upstream := traeUpstreamError(detail); upstream.code != http.StatusBadGateway {
 			upstream.retry = parseRetryAfterHeader(response.Header, time.Now())
 			return upstream
 		}
@@ -513,22 +521,32 @@ func traeResponseError(response *http.Response) error {
 
 // traeStatusError carries an HTTP-like status code.
 type traeStatusError struct {
-	code  int
-	msg   string
-	retry *time.Duration
+	code           int
+	msg            string
+	retry          *time.Duration
+	accessRejected bool
 }
 
 func (e traeStatusError) RetryAfter() *time.Duration { return e.retry }
 
-func (e traeStatusError) Error() string   { return e.msg }
-func (e traeStatusError) StatusCode() int { return e.code }
+func (e traeStatusError) Error() string         { return e.msg }
+func (e traeStatusError) StatusCode() int       { return e.code }
+func (e traeStatusError) IsRequestScoped() bool { return e.accessRejected }
+func (e traeStatusError) IsRequestStop() bool   { return e.accessRejected }
 
-// traeUpstreamError builds a terminal error from a SOLO SSE "error" event. The
-// upstream returns HTTP 200 and reports failures (e.g. quota exhaustion) only in
-// the stream, so callers must translate the event into a real error status.
-func traeUpstreamError(raw map[string]any) error {
+// HTTP errors and in-band stream failures share the same business codes.
+func traeUpstreamError(raw map[string]any) traeStatusError {
+	businessCode := raw["code"]
+	if detail, ok := raw["error"].(map[string]any); ok {
+		if detail["code"] != nil {
+			businessCode = detail["code"]
+		}
+		if detail["message"] != nil || detail["msg"] != nil {
+			raw = detail
+		}
+	}
 	var code int64
-	switch v := raw["code"].(type) {
+	switch v := businessCode.(type) {
 	case float64:
 		code = int64(v)
 	case string:
@@ -542,18 +560,25 @@ func traeUpstreamError(raw map[string]any) error {
 			msg = v
 		}
 	}
+	status := traeUpstreamStatusCode(code, msg)
 	return traeStatusError{
-		code: traeUpstreamStatusCode(code, msg),
+		code: status,
 		msg:  fmt.Sprintf("trae error code=%d msg=%s", code, msg),
+		// Explicit denials must not trigger quota cooldown or account failover.
+		accessRejected: code == 4011 && status == http.StatusForbidden,
 	}
 }
 
-// traeUpstreamStatusCode maps a SOLO error code to an HTTP status. 4011 is the
-// quota/rate-limit signal; 4001 is an invalid-parameter rejection. Anything
-// unrecognised is treated as an upstream gateway failure.
+// TRAE uses 4011 for both rate limits and explicit access denials.
 func traeUpstreamStatusCode(code int64, msg string) int {
 	switch code {
-	case 4008, 4011:
+	case 4011:
+		lower := strings.ToLower(msg)
+		if strings.Contains(lower, "access_rejected") || strings.Contains(lower, "[u002]") {
+			return http.StatusForbidden
+		}
+		return http.StatusTooManyRequests
+	case 4008:
 		return http.StatusTooManyRequests
 	case 4015, 4019:
 		return http.StatusForbidden
@@ -601,13 +626,6 @@ func (s *traeSSEState) dispatchEvent(event, data string) [][]byte {
 	var raw map[string]any
 	if json.Unmarshal([]byte(data), &raw) != nil || raw == nil {
 		s.err = traeStatusError{code: 502, msg: "trae: malformed stream event"}
-		return nil
-	}
-	if detail, ok := raw["error"].(map[string]any); ok {
-		if detail["code"] == nil {
-			detail["code"] = raw["code"]
-		}
-		s.err = traeUpstreamError(detail)
 		return nil
 	}
 	code := raw["code"]

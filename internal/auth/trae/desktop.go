@@ -2,39 +2,71 @@ package trae
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"strings"
 )
 
-// DesktopIdentity upgrades old credentials in memory. Never rotate a valid
-// account binding when the access token changes.
+// DesktopIdentity derives the desktop identifiers the CN agent gateway expects.
+// Values already in canonical shape are kept; anything else is derived from the
+// account identity so every account stays on one stable device identity.
 func DesktopIdentity(uid, machine, device string) (string, string) {
-	machine, device = strings.TrimSpace(machine), strings.TrimSpace(device)
-	if _, err := hex.DecodeString(machine); len(machine) != 64 || err != nil {
-		digest := sha256.Sum256([]byte("trae-cn-machine\x00" + machine + "\x00" + uid))
+	uid = strings.TrimSpace(uid)
+	machine = strings.TrimSpace(machine)
+	device = strings.TrimSpace(device)
+	seed := uid
+	if seed == "" {
+		seed = fmt.Sprintf(`["%s","%s"]`, machine, device)
+	}
+	machine = strings.ToLower(machine)
+	if len(machine) != 64 || !isLowerHex(machine) {
+		digest := sha256.Sum256([]byte("trae-chat-machine:" + seed))
 		machine = hex.EncodeToString(digest[:])
 	}
 	if len(device) != 15 || strings.Trim(device, "0123456789") != "" {
-		digest := sha256.Sum256([]byte("trae-cn-device\x00" + device + "\x00" + uid))
-		// Reduce the first 120 bits one byte at a time to avoid integer overflow.
-		var n uint64
-		for _, b := range digest[:15] {
-			n = (n*256 + uint64(b)) % 900000000000000
-		}
-		device = fmt.Sprint(100000000000000 + n)
+		device = seededDigits(15, seed, "devid")
 	}
-	return strings.ToLower(machine), device
+	return machine, device
 }
 
-// ChatRoute returns the protocol for known CN models. A catalogue entry
-// alone is not proof of support for an arbitrary agent protocol.
+func isLowerHex(value string) bool {
+	for _, r := range value {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// seededDigits derives an n-digit numeric identity from a seed and salt. It
+// mirrors OFM's SHA-256 based deterministic stream so device identities match.
+func seededDigits(n int, seed, salt string) string {
+	prefix := []byte(salt + ":" + seed)
+	var out strings.Builder
+	for counter := uint32(0); out.Len() < n; counter++ {
+		h := sha256.New()
+		h.Write(prefix)
+		var buf [4]byte
+		binary.BigEndian.PutUint32(buf[:], counter)
+		h.Write(buf[:])
+		for _, b := range h.Sum(nil) {
+			out.WriteByte('0' + b%10)
+			if out.Len() >= n {
+				break
+			}
+		}
+	}
+	return out.String()
+}
+
+// ChatRoute returns the fallback chat function for known CN models when the
+// account catalogue is unavailable. A catalogue entry alone is not proof of
+// support for an arbitrary agent protocol.
 func ChatRoute(model string) string {
 	switch strings.ToLower(model) {
 	case "doubao-seed-code", "qwen3.8-flash", "deepseek-v4.1-flash-1214":
 		return "solo_agent_remote"
-	case "minimax-m4", "minimax-m4-highspeed", "minimax-m3.1-flash", "glm-5.4", "qwen4-max", "qwen-3.6-plus", "kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "doubao-seed-2.2-turbo", "minimax-m2.7":
-		return "v5"
 	default:
 		return FunctionSoloWorkLite
 	}

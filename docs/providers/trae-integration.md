@@ -1,10 +1,9 @@
-# TRAE CN adapter update — 2026-12-23
+# TRAE CN adapter update — 2026-12-25
 
-Baseline CLIProxyAPI-Plus feature/dev f0a4083c9. Protocol evidence comes from the user-supplied sibling trae2api-hub b62a9f3, v1.14.1, MIT, copyright 2026 Trae2API-Hub contributors. The Go integration uses the existing proxy runtime.
-
-- Source-confirmed in trae_fingerprint.cn_chat_device, trae_oauth.OAuthManager and trae_proxy._open_solo_chat: CN personal accounts use stable desktop identifiers. Older local records may have two 32-character fields. Keep persisted identities intact during inference.
-- Source-confirmed in trae_proxy._solo_body, _solo_messages and solo_function_for: work and agent groups use different functions. Session identity, request identity and tool result names matter. Some streams have only data lines. A terminal error can arrive inside HTTP 200.
-- Source-confirmed in trae_proxy.V5_MODELS and trae_v5.build_v5_headers, build_mcp_capabilities and iter_v5_deltas: selected CN models use /api/agent/v5/generate with turn, input and run_context. Availability depends on the account.
+The TRAE request protocol now matches the OFM (`dsh-our-free-model`) TRAE
+channel: the same desktop identity headers, the same SOLO chat body transform,
+and the same endpoint selection. Protocol evidence comes from the live CN
+gateway and the OFM channel implementation.
 
 ## Current implementation
 
@@ -16,10 +15,59 @@ go run ./cmd/server --trae-login --no-browser
 
 Paste the complete loopback callback into the same session. Keep the callback private. A PKCE authorization code login stores a device signing key alongside the tokens in the credential record. Keep that record private and move it as a unit. The verifier is never persisted. The v8 callback uses the identity held by the server.
 
-The account's Work catalogue is supplemented by known routes from the advisory remote directory. Explicit model configuration and exclusions still apply. The fork's static catalog and panel sources are unchanged.
+The account's chat catalogue is fetched from `/api/ide/v1/batch_get_detail_param`
+with the full desktop function list. Every model row carries the chat function
+(`function`) that must be sent with it, and the `model_detail_list` name
+(`<model>__dev`) used by the raw chat endpoint. The single-channel
+`get_detail_param` probe remains as a fallback.
 
-| Model family | Transport | Scope |
+| Model route | Transport | Scope |
 | --- | --- | --- |
+| Catalogue row with a `__dev` detail name | `/api/ide/v2/llm_raw_chat` | Text, inline user images, tool round trips, streamed/non-stream rows |
+| Catalogue row without a detail name | `/api/agent/v3/llm_utils_chat` | Text, inline user images, tool round trips |
+| No cached catalogue | `/api/agent/v3/llm_utils_chat` | Fallback `solo_work_lite` (or `solo_agent_remote` for known agent models) |
+
+Request construction follows the OFM SOLO wire:
+
+- Headers: `Authorization: Cloud-IDE-JWT <access>`, `X-Ide-Token`, desktop
+  identity (`X-App-Id`, `X-Ide-Version: 0.1.52`, `X-Ide-Version-Code: 20261124`,
+  macOS device fingerprint, `X-Plugin-Channel`, `X-User-Region`), derived
+  `X-Machine-Id`/`X-Device-Id`, and the raw chat function/trace headers when the
+  raw endpoint is selected.
+- Body: `model` and `config_name` are the same normalized model id, `function`
+  is the catalogue channel, `stream` is always true, and `max_tokens` /
+  `context_window_size` / `prompt_max_tokens` are declared together (32K output
+  budget inside a 200K window by default).
+- Messages: content is normalized to text blocks, assistant `tool_calls` use
+  `function_call`, tool results are `role: tool` with a flattened string, and
+  orphan tool calls/results are dropped instead of failing the conversation.
+- Tools: `function.parameters` is serialized to a JSON string and `tool_choice`
+  is normalized to a string (`auto`, `required`, a function name, or omitted).
+- Session: `session_id` (and `conversation_id` on the raw endpoint) is derived
+  from the account identity and the downstream session key.
+
+Clients must include previous turns and tool results. Enterprise and
+international accounts, standalone token counting and proactive quota polling
+are outside the current implementation. Stream and HTTP throttling errors use
+the shared scheduler. Reported token usage goes to the existing usage pipeline.
+
+## Verification
+
+Local tests use synthetic credentials and HTTP fixtures. They cover PKCE, signature verification, session cleanup, legacy identity normalization and refresh, batch catalogue parsing and fallback, Chat Completions, Responses, Claude Messages, tool fragments, payload ordering, retry hints, model cooldowns and truncated streams. Live requests against the CN gateway verified plain chat, streaming and tool-call round trips.
+
+```sh
+go test ./internal/auth/trae ./internal/api/handlers/management ./internal/runtime/executor ./sdk/cliproxy ./test -run 'Trae|DesktopIdentity|Catalogue'
+```
+
+For a live smoke test, choose a model ID exposed by the TRAE account and include any configured prefix. Set PROXY_API_KEY to the local proxy key. A successful response should include assistant text and a terminal event. Check the selected provider in local usage records, especially if other providers offer the same model.
+
+```sh
+curl -N http://localhost:8317/v1/chat/completions \
+  -H "Authorization: Bearer $PROXY_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"trae/glm-5.3","messages":[{"role":"user","content":"Reply with OK"}],"stream":true}'
+```
+
+--- | --- | --- |
 | Work models such as glm-5.3 | llm_utils_chat with solo_work_lite | Text, inline user images and tool round trips |
 | Doubao-Seed-Code and qwen3.8-flash | llm_utils_chat with solo_agent_remote | Agent group |
 | deepseek-v4.1-flash-1214 | solo_agent_remote without config_name | Compatibility route only. No Agent V3 Max task creation |

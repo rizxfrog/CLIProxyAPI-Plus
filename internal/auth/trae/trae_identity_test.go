@@ -74,7 +74,7 @@ func TestBuildLoginURLGeneratesDesktopIdentity(t *testing.T) {
 
 func TestTraeLegacyDesktopIdentity(t *testing.T) {
 	machine, device := DesktopIdentity("uid", "old-machine", "legacy")
-	if len(machine) != 64 || device != "733820279183140" {
+	if len(machine) != 64 || len(device) != 15 || strings.Trim(device, "0123456789") != "" {
 		t.Fatalf("identity %s %s", machine, device)
 	}
 	if m, d := DesktopIdentity("uid", machine, device); m != machine || d != device {

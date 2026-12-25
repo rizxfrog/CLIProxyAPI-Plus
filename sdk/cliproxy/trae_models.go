@@ -2,7 +2,6 @@ package cliproxy
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"strings"
 	"sync"
@@ -57,7 +56,7 @@ func traeCatalogueKey(auth *coreauth.Auth) string {
 		baseURL = strings.TrimRight(traeAttribute(auth, "base_url"), "/")
 	}
 	credential := traeCredentialValue(auth, "access_token", "api_key")
-	return fmt.Sprintf("%s|%s|%x", auth.ID, baseURL, sha256.Sum256([]byte(credential)))
+	return traeauth.CatalogueAccountKey(auth.ID, baseURL, credential)
 }
 
 // asyncProbeTraeCatalogue launches a bounded, detached catalogue fetch for one
@@ -196,7 +195,12 @@ func (s *Service) fetchTraeCatalogue(ctx context.Context, auth *coreauth.Auth) (
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
 	client := traeauth.NewModelClient(cfg, traeModelFetchProxyURL(s, auth))
-	return client.FetchChatCatalogue(ctx, traeAttribute(auth, "base_url"), headers)
+	fetched, errFetch := client.FetchChatCatalogue(ctx, traeAttribute(auth, "base_url"), headers)
+	if errFetch != nil {
+		return nil, errFetch
+	}
+	traeauth.RememberModelRoutes(s.traeCatalogueAccountKey(auth), fetched.Models)
+	return fetched, nil
 }
 
 // traeAgentHeaders resolves the desktop identity used to authenticate the
@@ -306,12 +310,29 @@ func traeCatalogueModelInfo(entry traeauth.Model) *ModelInfo {
 	if entry.MaxTokens > 0 {
 		clone.MaxCompletionTokens = entry.MaxTokens
 	}
-	if traeauth.ChatRoute(entry.ID) == "v5" {
-		clone.SupportedInputModalities = []string{"text"}
-	} else if entry.Multimodal && len(clone.SupportedInputModalities) == 0 {
+	if entry.Multimodal {
 		clone.SupportedInputModalities = []string{"text", "image"}
 	}
 	return &clone
+}
+
+// traeCatalogueAccountKey resolves the cache key used for catalogue routes.
+func (s *Service) traeCatalogueAccountKey(auth *coreauth.Auth) string {
+	baseURL := ""
+	if auth != nil && auth.Attributes != nil {
+		baseURL = strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/")
+	}
+	if baseURL == "" && auth != nil {
+		baseURL = strings.TrimRight(traeAttribute(auth, "base_url"), "/")
+	}
+	token := ""
+	if auth != nil {
+		token = traeCredentialValue(auth, "access_token", "api_key")
+	}
+	if auth == nil {
+		return ""
+	}
+	return traeauth.CatalogueAccountKey(auth.ID, baseURL, token)
 }
 
 // traeAttribute reads a credential attribute, falling back to metadata. It is

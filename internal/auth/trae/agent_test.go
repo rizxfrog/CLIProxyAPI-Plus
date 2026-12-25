@@ -25,7 +25,8 @@ const cataloguePayload = `{
      "display_config":{"display_name":"Kimi-K3","multimodal":true}},
     {"config_name":"glm-5.2","config_switch":true,"display_config":{"display_name":"duplicate"}},
     {"config_name":"computer_use_subagent","is_invisible_to_user":true,"config_switch":true},
-    {"config_name":"custom_model_placeholder","config_switch":true,"display_config":{"display_name":""}},
+    {"config_name":"custom_model_placeholder","config_switch":true,"is_custom_model":false,"display_config":{"display_name":""}},
+    {"config_name":"custom_model_unbound","config_switch":true,"display_config":{"display_name":""}},
     {"config_name":"disabled-model","config_switch":false},
     {"display_config":{"display_name":"no routing key"}}
   ]
@@ -45,8 +46,8 @@ func TestParseDetailParamKeepsRoutableRowsOnly(t *testing.T) {
 	if models[0].ContextLimit != 200000 || models[0].Multimodal {
 		t.Fatalf("glm-5.2 metadata = %+v", models[0])
 	}
-	// max wins over dev when both are published.
-	if models[1].ID != "kimi-k3" || models[1].ContextLimit != 256000 || !models[1].Multimodal {
+	// dev is the regular route window; max only applies when Max mode is on.
+	if models[1].ID != "kimi-k3" || models[1].ContextLimit != 200000 || !models[1].Multimodal {
 		t.Fatalf("kimi-k3 metadata = %+v", models[1])
 	}
 	// An empty display_name falls back to the routing key.
@@ -101,7 +102,6 @@ func TestFetchCatalogueSendsDesktopIdentity(t *testing.T) {
 	for header, want := range map[string]string{
 		"Authorization":        "Cloud-IDE-JWT jwt-token",
 		"X-Ide-Token":          "jwt-token",
-		"X-Uid":                "3273661518457721",
 		"X-App-Id":             AppID,
 		"X-Ide-Version":        IdeVersion,
 		"X-Ide-Version-Code":   IdeVersionCode,
@@ -150,20 +150,83 @@ func TestParseDetailParamAcceptsFlatContextWindow(t *testing.T) {
 	}
 }
 
-func TestTraeAdvisoryDirectoryOptional(t *testing.T) {
+func TestParseBatchDetailParamKeepsChatChannels(t *testing.T) {
+	payload := `{
+	  "function_configs": [
+	    {"function":"chat","config_info_list":[{"config_name":"builder-only","usage":"chat_completion"}]},
+	    {"function":"solo_work_lite","config_info_list":[
+	      {"config_name":"kimi-k3","config_switch":true,"usage":"chat_completion",
+	       "context_window_tokens":{"dev":128000,"max":200000},
+	       "model_detail_list":[{"model_name":"kimi-k3__dev","max_tokens":65536},{"model_name":"kimi-k3__max","max_tokens":131072}],
+	       "display_config":{"display_name":"Kimi-K3","multimodal":true}},
+	      {"config_name":"custom_model_x","config_switch":true},
+	      {"config_name":"disabled","config_switch":false},
+	      {"config_name":"summary","usage":"summary"}
+	    ]},
+	    {"function":"solo_agent_remote","config_info_list":[
+	      {"config_name":"glm-5.3","config_switch":true,"context_window_tokens":{"dev":160000},
+	       "display_config":{"display_name":"GLM-5.3 agent"}},
+	      {"config_name":"doubao-seed-code","config_switch":true,"usage":"chat_completion"}
+	    ]}
+	  ]
+	}`
+	models, errParse := ParseBatchDetailParam([]byte(payload))
+	if errParse != nil {
+		t.Fatalf("ParseBatchDetailParam: %v", errParse)
+	}
+	if len(models) != 3 {
+		t.Fatalf("models = %+v, want kimi-k3, glm-5.3 and doubao-seed-code", models)
+	}
+	kimi := models[0]
+	if kimi.ID != "kimi-k3" || kimi.Function != "solo_work_lite" || kimi.RawModelName != "kimi-k3__dev" || kimi.MaxTokens != 65536 || kimi.ContextLimit != 128000 || !kimi.Multimodal {
+		t.Fatalf("kimi-k3 = %+v", kimi)
+	}
+	// solo_agent_remote publishes a wider window for the same id, so it wins.
+	if models[1].ID != "glm-5.3" || models[1].Function != "solo_agent_remote" || models[1].ContextLimit != 160000 {
+		t.Fatalf("glm-5.3 = %+v", models[1])
+	}
+	if models[2].ID != "doubao-seed-code" || models[2].Function != "solo_agent_remote" {
+		t.Fatalf("doubao = %+v", models[2])
+	}
+}
+
+func TestFetchChatCatalogueUsesBatchEndpoint(t *testing.T) {
+	var gotPath, gotBody string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == DetailParamPath {
-			_, _ = io.WriteString(w, `{"code":0,"config_info_list":[{"config_name":"glm-5.3","config_switch":true}]}`)
-			return
-		}
-		if r.URL.Path != "/api/remote/v1/models" {
-			t.Error("followed redirect")
-		}
-		http.Redirect(w, r, "/other", http.StatusFound)
+		gotPath = r.URL.Path
+		body, _ := io.ReadAll(r.Body)
+		gotBody = string(body)
+		_, _ = io.WriteString(w, `{"function_configs":[{"function":"solo_work_lite","config_info_list":[{"config_name":"glm-5.3","config_switch":true,"usage":"chat_completion"}]}]}`)
 	}))
 	defer server.Close()
-	result, err := NewModelClient(nil, "").FetchChatCatalogue(t.Context(), server.URL, AgentHeaders{AccessToken: "test"})
-	if err != nil || len(result.Models) != 1 || result.Models[0].ID != "glm-5.3" {
-		t.Fatalf("lost Work models %v %v", result, err)
+	result, errFetch := NewModelClient(nil, "").FetchChatCatalogue(t.Context(), server.URL, AgentHeaders{AccessToken: "test"})
+	if errFetch != nil || len(result.Models) != 1 || result.Models[0].ID != "glm-5.3" {
+		t.Fatalf("batch catalogue = %+v %v", result, errFetch)
+	}
+	if gotPath != BatchDetailParamPath {
+		t.Fatalf("path = %s, want %s", gotPath, BatchDetailParamPath)
+	}
+	for _, fn := range []string{"solo_work_lite", "solo_agent_remote", "show_custom_model"} {
+		if !strings.Contains(gotBody, fn) {
+			t.Fatalf("batch body missing %s: %s", fn, gotBody)
+		}
+	}
+}
+
+func TestFetchChatCatalogueFallsBackToDetailParam(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case BatchDetailParamPath:
+			w.WriteHeader(http.StatusBadGateway)
+		case DetailParamPath:
+			_, _ = io.WriteString(w, `{"code":0,"config_info_list":[{"config_name":"glm-5.3","config_switch":true}]}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	result, errFetch := NewModelClient(nil, "").FetchChatCatalogue(t.Context(), server.URL, AgentHeaders{AccessToken: "test"})
+	if errFetch != nil || len(result.Models) != 1 || result.Models[0].ID != "glm-5.3" {
+		t.Fatalf("fallback catalogue = %+v %v", result, errFetch)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	traeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/trae"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -18,14 +19,7 @@ import (
 // chat endpoint expects.
 func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/remote/v1/models" {
-			if r.Method != "GET" || r.Header.Get("Authorization") != "Cloud-IDE-JWT live-token" || r.URL.Query().Get("functions") == "" {
-				t.Error("invalid remote directory request")
-			}
-			_, _ = w.Write([]byte(`{"code":0,"data":{"list":[{"function":"solo_agent_remote","models":[{"name":"glm-5.4"},{"name":"glm-5.4"},{"name":"unknown"},{"name":"Doubao-Seed-Code"}]}]}}`))
-			return
-		}
-		if r.URL.Path != "/api/ide/v1/get_detail_param" {
+		if r.URL.Path != "/api/ide/v1/batch_get_detail_param" {
 			t.Errorf("unexpected path %q", r.URL.Path)
 		}
 		if r.Method != http.MethodPost {
@@ -34,11 +28,18 @@ func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
 		if got := r.Header.Get("Authorization"); got != "Cloud-IDE-JWT live-token" {
 			t.Errorf("Authorization = %q", got)
 		}
-		_, _ = w.Write([]byte(`{"code":0,"config_info_list":[
-			{"config_name":"glm-5.3","config_switch":true,"context_window_tokens":{"dev":128000,"max":200000},"max_tokens":65536,
-			 "display_config":{"display_name":"GLM-5.3","multimodal":true}},
-			{"config_name":"kimi-k3","config_switch":true,"context_window_size":{"default":192000,"max":256000},
-			 "display_config":{"display_name":"Kimi-K3"}}
+		_, _ = w.Write([]byte(`{"function_configs":[
+			{"function":"solo_work_lite","config_info_list":[
+				{"config_name":"glm-5.3","config_switch":true,"usage":"chat_completion","context_window_tokens":{"dev":128000,"max":200000},
+				 "model_detail_list":[{"model_name":"glm-5.3__dev","max_tokens":65536},{"model_name":"glm-5.3__max","max_tokens":131072}],
+				 "display_config":{"display_name":"GLM-5.3","multimodal":true}},
+				{"config_name":"kimi-k3","config_switch":true,"usage":"chat_completion","context_window_tokens":{"dev":192000},
+				 "display_config":{"display_name":"Kimi-K3"}}
+			]},
+			{"function":"solo_agent_remote","config_info_list":[
+				{"config_name":"glm-5.4","config_switch":true,"usage":"chat_completion","display_config":{"display_name":"GLM-5.4"}},
+				{"config_name":"Doubao-Seed-Code","config_switch":true,"usage":"chat_completion","display_config":{"display_name":"Doubao Seed Code"}}
+			]}
 		]}`))
 	}))
 	defer server.Close()
@@ -75,14 +76,18 @@ func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
 	if glm == nil {
 		t.Fatalf("glm-5.3 missing from live catalogue: %+v", byID)
 	}
-	if glm.DisplayName != "GLM-5.3" || glm.ContextLength != 200000 || glm.MaxCompletionTokens != 65536 {
+	if glm.DisplayName != "GLM-5.3" || glm.ContextLength != 128000 || glm.MaxCompletionTokens != 65536 {
 		t.Fatalf("glm-5.3 = %+v", glm)
 	}
 	if glm.Type != "trae" || glm.OwnedBy != "trae" {
 		t.Fatalf("glm-5.3 routing metadata = %+v", glm)
 	}
-	if byID["kimi-k3"] == nil {
-		t.Fatal("kimi-k3 missing from live catalogue")
+	if byID["kimi-k3"] == nil || byID["glm-5.4"] == nil || byID["Doubao-Seed-Code"] == nil {
+		t.Fatal("batch catalogue rows missing")
+	}
+	route, ok := traeauth.LookupModelRoute(traeauth.CatalogueAccountKey(auth.ID, server.URL, "live-token"), "glm-5.3")
+	if !ok || route.Function != "solo_work_lite" || route.RawModelName != "glm-5.3__dev" {
+		t.Fatalf("cached route = %+v ok=%v", route, ok)
 	}
 
 	// Publishing must reach the registry so the model list and routing agree.

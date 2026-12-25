@@ -11,6 +11,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
+	traeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/trae"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
@@ -40,7 +41,7 @@ func TestTraeSSEDoneEmitsRawJSONOnly(t *testing.T) {
 
 func TestTraeNormalizeMessagesMapsDeveloperToSystem(t *testing.T) {
 	body := []byte(`{"model":"glm-5.2","messages":[{"role":"developer","content":"Use the tool."}]}`)
-	doc, _, errBuild := helps.TraeChatBody(ojson.NewDoc(body), "glm-5.2", "test", nil)
+	doc, _, errBuild := helps.TraeChatBody(ojson.NewDoc(body), "glm-5.2", traeauth.AgentHeaders{UID: "1"}, nil, traeauth.ModelRoute{})
 	if errBuild != nil {
 		t.Fatal(errBuild)
 	}
@@ -240,43 +241,35 @@ func TestTraePayloadBoundaryAndTools(t *testing.T) {
 	for _, model := range []string{"deepseek-v4.1-flash-1214", "glm-5.4"} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprint(model, stream), func(t *testing.T) {
-				override, filter := "max_tokens", "request_id"
-				if model == "glm-5.4" {
-					override, filter = "run_context.agent.config_name", "turn.agent_run_id"
-				}
+				override, filter := "session_id", "request_id"
 				match := []config.PayloadModelRule{{Name: "*"}}
 				cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: match, Params: map[string]any{override: "override"}}}, Filter: []config.PayloadFilterRule{{Models: match, Params: []string{filter}}}}}
 				before := helps.PayloadConfigEvaluationCount()
-				input := `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"prev","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"prev","content":"result"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`
+				input := `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"prev","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"prev","content":"result"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`
 				out, err := runTraeMock(t, cfg, model, input, sdktranslator.FormatOpenAI, stream, func(w http.ResponseWriter, r *http.Request) {
 					raw, _ := io.ReadAll(r.Body)
 					doc := ojson.NewDoc(raw)
 					if doc.Get(override).String() != "override" || doc.Get(filter).Exists() {
 						t.Errorf("payload rules lost %s", raw)
 					}
-					if model == "glm-5.4" {
-						if r.URL.Path != "/api/agent/v5/generate" || doc.Get("run_context.capabilities.available_tool_list.0").String() != "mcp_codex_lookup" || !strings.Contains(doc.Get("input.user_message.messages.0.text_content").String(), "result") {
-							t.Errorf("V5 request %s", raw)
-						}
-						_, _ = io.WriteString(w, `event: tool_call_delta
-data: {"tool_call_id":"abc","tool_name":"mcp_codex_lookup","arguments_delta":"{"}
-
-event: tool_call_delta
-data: {"tool_call_id":"abc","arguments_delta":"}"}
-
-event: request_completion
-data: {}
-
-`)
-					} else {
-						if doc.Get("function").String() != "solo_agent_remote" || doc.Get("config_name").Exists() || doc.Get("messages.2.name").String() != "lookup" || doc.Get("tools.0.function.parameters").IsObject() {
-							t.Errorf("agent request %s", raw)
-						}
-						_, _ = io.WriteString(w, `data: {"tool_calls":[{"index":0,"id":"abc","function_call":{"name":"lookup","arguments":"{"}}]}
+					if r.URL.Path != TraeChatPath || doc.Get("config_name").String() != model {
+						t.Errorf("request %s", raw)
+					}
+					if model == "deepseek-v4.1-flash-1214" && doc.Get("function").String() != "solo_agent_remote" {
+						t.Errorf("agent channel %s", raw)
+					}
+					// SOLO wants tool parameters serialized as a string and tool
+					// calls renamed to function_call.
+					if doc.Get("tools.0.function.parameters").Type != ojson.String || doc.Get("messages.2.name").Exists() || doc.Get("messages.1.tool_calls.0.function_call.name").String() != "lookup" {
+						t.Errorf("tool wire %s", raw)
+					}
+					if doc.Get("context_window_size").Int() != 200000 || doc.Get("prompt_max_tokens").Int() != 200000-doc.Get("max_tokens").Int() {
+						t.Errorf("limits %s", raw)
+					}
+					_, _ = io.WriteString(w, `data: {"tool_calls":[{"index":0,"id":"abc","function_call":{"name":"lookup","arguments":"{"}}]}
 data: {"tool_calls":[{"index":0,"function_call":{"arguments":"}"}}]}
 data: [DONE]
 `)
-					}
 				})
 				if err != nil || helps.PayloadConfigEvaluationCount()-before != 1 || !strings.Contains(out, `"name":"lookup"`) || !strings.Contains(out, `"arguments":"{}"`) || !strings.Contains(out, `"finish_reason":"tool_calls"`) {
 					t.Fatalf("result %s err %v", out, err)
@@ -313,25 +306,27 @@ func TestTraeRefreshUsesOAuthHost(t *testing.T) {
 
 func TestTraeSessionAndInlineImages(t *testing.T) {
 	src := ojson.NewDocString(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]}]}`)
-	build := func(account string) *ojson.Doc {
-		doc, _, err := helps.TraeChatBody(src, "glm-5.3", account, http.Header{"Session-Id": []string{"shared"}})
+	headers := http.Header{"Session-Id": []string{"shared"}}
+	build := func(account traeauth.AgentHeaders, route traeauth.ModelRoute) *ojson.Doc {
+		doc, _, err := helps.TraeChatBody(src, "glm-5.3", account, headers, route)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return doc
 	}
-	first, second, other := build("a"), build("a"), build("b")
-	if first.Get("session_id").String() != second.Get("session_id").String() || first.Get("request_id").String() == second.Get("request_id").String() || first.Get("session_id").String() == other.Get("session_id").String() {
-		t.Fatal("invalid request or session isolation")
+	first, second, other := build(traeauth.AgentHeaders{UID: "a"}, traeauth.ModelRoute{}), build(traeauth.AgentHeaders{UID: "a"}, traeauth.ModelRoute{}), build(traeauth.AgentHeaders{UID: "b"}, traeauth.ModelRoute{})
+	if first.Get("session_id").String() == "" || first.Get("session_id").String() != second.Get("session_id").String() || first.Get("session_id").String() == other.Get("session_id").String() {
+		t.Fatal("invalid session isolation")
 	}
 	if first.Get("messages.0.content.0.image_url.url").String() != "data:image/png;base64,YWJj" {
 		t.Fatal("missing image")
 	}
-	if _, _, err := helps.TraeChatBody(src, "glm-5.4", "a", nil); err == nil {
-		t.Fatal("V5 image silently accepted")
+	raw := build(traeauth.AgentHeaders{UID: "a"}, traeauth.ModelRoute{Function: "solo_agent_remote", RawModelName: "glm-5.3__dev", ContextWindow: 128000, MaxOutputTokens: 65536})
+	if raw.Get("model_name").String() != "glm-5.3__dev" || raw.Get("config_source").Int() != 1 || raw.Get("conversation_id").String() == "" || raw.Get("context_window_size").Int() != 128000 || raw.Get("max_tokens").Int() != 32000 {
+		t.Fatalf("raw route %s", raw)
 	}
 	_ = src.Set("messages.0.content.0.image_url.url", "https://example.invalid/image.png")
-	if _, _, err := helps.TraeChatBody(src, "glm-5.3", "a", nil); err == nil {
+	if _, _, err := helps.TraeChatBody(src, "glm-5.3", traeauth.AgentHeaders{UID: "a"}, nil, traeauth.ModelRoute{}); err == nil {
 		t.Fatal("remote image accepted")
 	}
 }
@@ -345,5 +340,45 @@ func TestTraeRetryAfter(t *testing.T) {
 	e, ok := err.(traeStatusError)
 	if !ok || e.StatusCode() != 429 || e.RetryAfter() == nil || e.RetryAfter().Seconds() != 30 {
 		t.Fatalf("missing scheduler hint %v", err)
+	}
+}
+
+func TestTraeAccessRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		httpStatus int
+		body       string
+	}{
+		{"http", 403, `{"code":4011,"message":"access_rejected [U002]"}`},
+		{"http-nested", 403, `{"error":{"code":"4011","msg":"access_rejected [U002]"}}`},
+		{"http-split", 403, `{"error":{"code":4011},"message":"access_rejected [U002]"}`},
+		{"sse", 200, "event: error\ndata: " + `{"code":"4011","msg":"access_rejected [U002]"}` + "\n\n"},
+		{"sse-nested", 200, "data: " + `{"code":4011,"error":{"message":"access_rejected [U002]"}}` + "\n\n"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				_, err := runTraeMock(t, &config.Config{}, "glm-5.3", traeTestPrompt, sdktranslator.FormatOpenAI, stream, func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.httpStatus)
+					_, _ = io.WriteString(w, tc.body)
+				})
+				e, ok := err.(traeStatusError)
+				if !ok || e.StatusCode() != http.StatusForbidden || !strings.Contains(e.Error(), "code=4011 msg=access_rejected [U002]") {
+					t.Fatalf("expected 403 with provider detail, got %+v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestTrae4011Classification(t *testing.T) {
+	for message, want := range map[string]int{
+		"ACCESS_REJECTED":       http.StatusForbidden,
+		"Request denied [U002]": http.StatusForbidden,
+		"rate limit exceeded":   http.StatusTooManyRequests,
+		"":                      http.StatusTooManyRequests,
+	} {
+		if got := traeUpstreamStatusCode(4011, message); got != want {
+			t.Errorf("4011 %q: got %d, want %d", message, got, want)
+		}
 	}
 }
