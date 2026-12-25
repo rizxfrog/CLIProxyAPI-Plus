@@ -1,6 +1,6 @@
 @Token = sk-test
-@BASE_URL = http://127.0.0.1:8317
-@MODEL_ID = trae/deepseek-v4.1-flash
+@BASE_URL = http://192.168.1.58:8317
+@MODEL_ID = loomy/deepseek-v4.1-flash-1214
 @QWEN_WEB_CHAT = qwen-web-chat
 @QWEN_WEB_IMAGE = qwen-web-image
 

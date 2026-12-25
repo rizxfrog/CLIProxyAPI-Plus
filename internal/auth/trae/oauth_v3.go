@@ -81,39 +81,77 @@ func deviceInfo(key *ecdsa.PrivateKey, machine, device, version, platform string
 	}, nil
 }
 
+// callbackAuthCode accepts either a raw code or a JSON envelope. Never guess
+// which code to exchange if the callback supplies conflicting values.
+func callbackAuthCode(q url.Values) (string, error) {
+	info := strings.TrimSpace(q.Get("authCodeInfo"))
+	candidates := []string{q.Get("code"), q.Get("authCode")}
+	if strings.HasPrefix(info, "{") {
+		fields, err := parseJSONObject(info)
+		if err != nil {
+			return "", fmt.Errorf("trae: invalid authorization code")
+		}
+		for _, name := range []string{"AuthCode", "authCode", "code"} {
+			if value, ok := fields[name].(string); ok {
+				candidates = append(candidates, value)
+			}
+		}
+	} else {
+		candidates = append(candidates, info)
+	}
+	var code string
+	for _, candidate := range candidates {
+		value := strings.TrimSpace(candidate)
+		if value == "" {
+			continue
+		}
+		if len(value) > 4096 || (code != "" && code != value) {
+			return "", fmt.Errorf("trae: invalid authorization code")
+		}
+		code = value
+	}
+	if code == "" {
+		return "", fmt.Errorf("trae: invalid authorization code")
+	}
+	return code, nil
+}
+
 func (c *Client) CompleteLogin(ctx context.Context, login *LoginSession, callback string) (*TokenData, error) {
-	if login == nil {
+	if login == nil || login.LoginURL == nil || login.State == "" {
 		return nil, fmt.Errorf("trae: missing login session")
 	}
 	u, err := url.Parse(strings.TrimSpace(callback))
-	if err != nil {
+	if err != nil || u.Scheme != "http" || u.Host != "127.0.0.1:"+CallbackPort || u.User != nil || u.EscapedPath() != CallbackPath {
 		return nil, fmt.Errorf("trae: invalid callback")
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("trae: invalid callback query")
+	}
 	for _, field := range []string{"state", "login_trace_id"} {
 		if state := q.Get(field); len(q[field]) > 1 || state != "" && state != login.State {
 			return nil, fmt.Errorf("trae: callback state mismatch")
 		}
 	}
+	for _, field := range []string{"authCodeInfo", "code", "authCode", "host", "error_code"} {
+		if len(q[field]) > 1 {
+			return nil, fmt.Errorf("trae: duplicate callback parameter %s", field)
+		}
+	}
 	if q.Has("error") || q.Get("error_code") != "" && q.Get("error_code") != "0" {
 		return nil, fmt.Errorf("trae: authorization declined")
 	}
-	if !q.Has("authCodeInfo") {
+	if !q.Has("authCodeInfo") && !q.Has("code") && !q.Has("authCode") {
 		return c.completeTokenLogin(ctx, q)
 	}
-	if q.Get("state") == "" && q.Get("login_trace_id") == "" {
-		return nil, fmt.Errorf("trae: missing callback state")
+	// TRAE may omit both state echoes. Exchange the code only with the
+	// verifier and device key retained by the original login session.
+	if login.verifier == "" || login.key == nil {
+		return nil, fmt.Errorf("trae: missing PKCE login session")
 	}
-	info := ojson.NewDocString(q.Get("authCodeInfo"))
-	code := info.Get("AuthCode").String()
-	if code == "" {
-		code = info.Get("authCode").String()
-	}
-	if code == "" {
-		code = info.Get("code").String()
-	}
-	if code == "" || len(code) > 4096 {
-		return nil, fmt.Errorf("trae: invalid authorization code")
+	code, err := callbackAuthCode(q)
+	if err != nil {
+		return nil, err
 	}
 	host := "https://api.trae.cn"
 	switch strings.TrimSuffix(q.Get("host"), "/") {
