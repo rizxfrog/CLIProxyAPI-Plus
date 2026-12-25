@@ -381,5 +381,10 @@ func qoderCNMetaString(auth *coreauth.Auth, key string) string {
 
 // writeQuotaError emits a quota failure in the shape the console renders.
 func writeQuotaError(c *gin.Context, status int, message string) {
+	// The console treats HTTP 401 as a failed management login. A rejected
+	// provider credential only affects this quota request.
+	if status == http.StatusUnauthorized {
+		status = http.StatusBadGateway
+	}
 	c.JSON(status, gin.H{"error": message})
 }

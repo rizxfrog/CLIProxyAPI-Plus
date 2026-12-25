@@ -32,6 +32,10 @@ func (h *Handler) GetXiaohuanxiongQuota(c *gin.Context) {
 	// The upstream is fixed by the provider client. Credential metadata must not
 	// be allowed to redirect a privileged management request to another host.
 	client := xiaohuanxiongauth.NewClientWithProxyURL(h.cfg, auth.ProxyURL)
+	h.fetchXiaohuanxiongQuota(c, client, auth, accessToken)
+}
+
+func (h *Handler) fetchXiaohuanxiongQuota(c *gin.Context, client *xiaohuanxiongauth.Client, auth *coreauth.Auth, accessToken string) {
 	balance, err := client.FetchPointsBalance(c.Request.Context(), accessToken)
 	if upstreamErr, ok := err.(*xiaohuanxiongauth.Error); ok && upstreamErr.StatusCode == http.StatusUnauthorized {
 		if fresh, errRefresh := h.refreshXiaohuanxiongQuotaToken(c.Request.Context(), client, auth); errRefresh == nil {
