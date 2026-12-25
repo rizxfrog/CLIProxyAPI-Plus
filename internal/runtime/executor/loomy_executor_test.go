@@ -2,21 +2,25 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	loomyauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/loomy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
-	"github.com/tidwall/gjson"
 )
 
 func TestLoomyExecutorIdentifier(t *testing.T) {
@@ -59,6 +63,13 @@ func TestLoomySessionPrefersAccessToken(t *testing.T) {
 
 // TestLoomyInBandErrorDetectsEnvelopeAndFrame verifies both documented shapes,
 // because publishing either as success would return an empty completion.
+func loomyInBandError(line []byte) (error, bool) {
+	var frames helps.LoomyStream
+	data, _ := frames.Frame(line)
+	failure := loomyUpstreamError(http.StatusOK, nil, data)
+	return failure, failure != nil
+}
+
 func TestLoomyInBandErrorDetectsEnvelopeAndFrame(t *testing.T) {
 	envelope := []byte(`{"code":"100002","desc":"缺少 token"}`)
 	errEnvelope, okEnvelope := loomyInBandError(envelope)
@@ -128,13 +139,13 @@ func TestLoomyAggregateChunksFolds(t *testing.T) {
 {"id":"a","object":"chat.completion.chunk","model":"spark-x","choices":[{"index":0,"delta":{"content":"hello "}}]}
 {"id":"a","object":"chat.completion.chunk","model":"spark-x","choices":[{"index":0,"delta":{"content":"loomy"},"finish_reason":"stop"}]}`)
 	out := loomyAggregateChunks(raw)
-	if got := gjson.GetBytes(out, "object").String(); got != "chat.completion" {
+	if got := ojson.GetBytes(out, "object").String(); got != "chat.completion" {
 		t.Fatalf("object = %q (payload=%s)", got, out)
 	}
-	if got := gjson.GetBytes(out, "choices.0.message.content").String(); got != "hello loomy" {
+	if got := ojson.GetBytes(out, "choices.0.message.content").String(); got != "hello loomy" {
 		t.Fatalf("content = %q", got)
 	}
-	if got := gjson.GetBytes(out, "choices.0.finish_reason").String(); got != "stop" {
+	if got := ojson.GetBytes(out, "choices.0.finish_reason").String(); got != "stop" {
 		t.Fatalf("finish_reason = %q", got)
 	}
 }
@@ -179,10 +190,10 @@ func TestLoomyExecuteSendsBothAuthHeaders(t *testing.T) {
 	if tokenHeader != "session-xyz" {
 		t.Fatalf("token header = %q", tokenHeader)
 	}
-	if !gjson.GetBytes([]byte(body), "stream").Bool() {
-		t.Fatalf("upstream stream flag not set: %s", body)
+	if ojson.GetBytes([]byte(body), "stream").Raw != "false" {
+		t.Fatalf("expected non-streaming request: %s", body)
 	}
-	if got := gjson.GetBytes(resp.Payload, "choices.0.message.content").String(); got != "hello" {
+	if got := ojson.GetBytes(resp.Payload, "choices.0.message.content").String(); got != "hello" {
 		t.Fatalf("response content = %q (payload=%s)", got, resp.Payload)
 	}
 }
@@ -212,10 +223,10 @@ func TestLoomyExecuteTranslatesAnthropicClient(t *testing.T) {
 	if errExec != nil {
 		t.Fatalf("Execute() error = %v", errExec)
 	}
-	if got := gjson.GetBytes(body, "model").String(); got != "spark-x" {
+	if got := ojson.GetBytes(body, "model").String(); got != "spark-x" {
 		t.Fatalf("upstream model = %q (body=%s)", got, body)
 	}
-	if got := gjson.GetBytes(resp.Payload, "content.0.text").String(); got != "hello" {
+	if got := ojson.GetBytes(resp.Payload, "content.0.text").String(); got != "hello" {
 		t.Fatalf("response content = %q (payload=%s)", got, resp.Payload)
 	}
 }
@@ -293,5 +304,165 @@ func TestLoomyRefreshKeepsLiveSession(t *testing.T) {
 	}
 	if refreshed == nil || refreshed.Metadata["last_refresh"] == nil {
 		t.Fatalf("refresh did not record last_refresh: %#v", refreshed)
+	}
+}
+
+func TestLoomyRestrictionStopsManagerReplay(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "json"
+		if stream {
+			name = "sse"
+		}
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, ": keepalive\n\nevent: error\ndata: "+`{"message":"account restricted"}`+"\n\n")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"code":90123,"desc":"账号受限"}`)
+				}
+			}))
+			defer server.Close()
+			manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+			manager.RegisterExecutor(NewLoomyExecutor(&config.Config{}))
+			for _, id := range []string{t.Name() + "-1", t.Name() + "-2"} {
+				a := &cliproxyauth.Auth{ID: id, Provider: constant.Loomy, Status: cliproxyauth.StatusActive, Attributes: map[string]string{"access_token": "test", "base_url": server.URL}}
+				if _, errReg := manager.Register(context.Background(), a); errReg != nil {
+					t.Fatal(errReg)
+				}
+				registry.GetGlobalRegistry().RegisterClient(id, constant.Loomy, []*registry.ModelInfo{{ID: "loomy-risk-test"}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			}
+			req := cliproxyexecutor.Request{Model: "loomy-risk-test", Payload: []byte(`{"model":"loomy-risk-test","messages":[{"role":"user","content":"hi"}]}`)}
+			opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: stream, OriginalRequest: req.Payload}
+			var err error
+			if stream {
+				var result *cliproxyexecutor.StreamResult
+				result, err = manager.ExecuteStream(context.Background(), []string{constant.Loomy}, req, opts)
+				if err == nil {
+					for chunk := range result.Chunks {
+						if len(chunk.Payload) > 0 {
+							t.Errorf("published a failure as output: %s", chunk.Payload)
+						}
+						if chunk.Err != nil {
+							err = chunk.Err
+						}
+					}
+				}
+			} else {
+				_, err = manager.Execute(context.Background(), []string{constant.Loomy}, req, opts)
+			}
+			var status cliproxyexecutor.StatusError
+			if !errors.As(err, &status) || status.StatusCode() != 403 || calls.Load() != 1 {
+				t.Fatalf("calls=%d error=%v", calls.Load(), err)
+			}
+		})
+	}
+}
+
+func TestLoomyWireModesAndPayloadOrder(t *testing.T) {
+	const answer = `{"id":"chat-1","object":"chat.completion","model":"spark-x","choices":[{"index":0,"message":{"role":"assistant","content":"风控","tool_calls":[{"id":"call_a","type":"function","function":{"name":"run","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":{"points_consumed":3,"prompt_tokens":1,"completion_tokens":2}}`
+	for _, stream := range []bool{false, true} {
+		cfg := &config.Config{}
+		cfg.Payload.Override = []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "spark-x"}}, Params: map[string]any{"stream": false, "model": "override"}}}
+		exec := NewLoomyExecutor(cfg)
+		headers := http.Header{}
+		headers.Set("Traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-00")
+		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := io.ReadAll(r.Body)
+			for field, value := range map[string]string{"ChatId": "chat-1", "MsgId": "123", "TurnId": "turn-1", "X-Loomy-Request-Purpose": "chat.message", "Accept": "application/json"} {
+				if r.Header.Get(field) != value {
+					t.Errorf("wrong %s = %q", field, r.Header.Get(field))
+				}
+			}
+			if trace := r.Header.Get("Traceparent"); !strings.HasPrefix(trace, "00-0123456789abcdef0123456789abcdef-") || !strings.HasSuffix(trace, "-00") || trace == headers.Get("Traceparent") {
+				t.Errorf("unexpected trace %q", trace)
+			}
+			for _, key := range []string{"chat_id", "msg_id", "turn_id", "request_purpose"} {
+				if ojson.GetBytes(raw, key).Exists() {
+					t.Errorf("leaked %s into body", key)
+				}
+			}
+			if ojson.GetBytes(raw, "stream").Raw != "false" || ojson.GetBytes(raw, "model").String() != "override" {
+				t.Errorf("payload overwritten %s", raw)
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(strings.Replace(answer, `"choices"`, "\n"+`"choices"`, 1)))}, nil
+		}))
+		req := cliproxyexecutor.Request{Model: "spark-x", Payload: []byte(`{"model":"spark-x","chat_id":"chat-1","msg_id":123,"turn_id":"turn-1","request_purpose":"chat.message","messages":[{"role":"user","content":"hi"}]}`)}
+		opts := cliproxyexecutor.Options{Headers: headers, SourceFormat: sdktranslator.FormatOpenAI, Stream: stream}
+		start := helps.PayloadConfigEvaluationCount()
+		if stream {
+			result, err := exec.ExecuteStream(ctx, &cliproxyauth.Auth{}, req, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var payload string
+			for chunk := range result.Chunks {
+				if chunk.Err != nil {
+					t.Fatal(chunk.Err)
+				}
+				payload += string(chunk.Payload)
+			}
+			if ojson.Get(payload, "choices.0.delta.tool_calls.0.index").Raw != "0" || ojson.Get(payload, "usage.points_consumed").Int() != 3 {
+				t.Fatal(payload)
+			}
+		} else {
+			result, err := exec.Execute(ctx, &cliproxyauth.Auth{}, req, opts)
+			if err != nil || ojson.GetBytes(result.Payload, "usage.points_consumed").Int() != 3 {
+				t.Fatalf("payload=%s err=%v", result.Payload, err)
+			}
+		}
+		if count := helps.PayloadConfigEvaluationCount() - start; count != 1 {
+			t.Fatalf("payload evaluated %d times", count)
+		}
+	}
+}
+
+func TestLoomyErrorDetails(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   int
+		stop   bool
+		code   string
+	}{
+		{200, `{"error":{"code":100002,"message":"expired"}}`, 401, false, "100002"},
+		{200, `{"code":100001,"desc":"bad parameter"}`, 400, true, "100001"},
+		{200, `{"error":{"code":429,"message":"limited"}}`, 429, true, "429"},
+		{403, `{"error":{"message":"forbidden"}}`, 403, true, "forbidden"},
+		{200, `{"error":{"code":"risk_control","message":"restricted"}}`, 403, true, "risk_control"},
+		{200, `{"code":999,"desc":"积分不足"}`, 402, false, "999"},
+	} {
+		err := loomyUpstreamError(tc.status, http.Header{"Retry-After": {"23"}}, []byte(tc.body))
+		se, ok := err.(statusErr)
+		if !ok || se.StatusCode() != tc.want || se.IsRequestStop() != tc.stop || !strings.Contains(se.Error(), tc.code) || se.RetryAfter() == nil || *se.RetryAfter() != 23*time.Second {
+			t.Errorf("%s: %#v", tc.body, err)
+		}
+	}
+}
+
+func TestLoomyRejectsTruncatedStream(t *testing.T) {
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(`data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}`))}, nil
+	}))
+	exec := NewLoomyExecutor(&config.Config{})
+	req := cliproxyexecutor.Request{Model: "spark-x", Payload: []byte(`{"model":"spark-x","messages":[]}`)}
+	opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI}
+	if _, err := exec.Execute(ctx, &cliproxyauth.Auth{}, req, opts); !cliproxyauth.IsRequestStopError(err) {
+		t.Fatalf("partial completion: %v", err)
+	}
+	opts.Stream = true
+	result, err := exec.ExecuteStream(ctx, &cliproxyauth.Auth{}, req, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for chunk := range result.Chunks {
+		err = chunk.Err
+	}
+	if !cliproxyauth.IsRequestStopError(err) {
+		t.Fatalf("partial stream: %v", err)
 	}
 }

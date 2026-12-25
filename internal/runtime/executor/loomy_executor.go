@@ -1,13 +1,12 @@
 // Package executor provides per-provider runtime executors.
 //
-// This file implements the Loomy (讯飞 Loomy) managed-account executor.
+// This file implements the Loomy managed-account executor.
 package executor
 
 import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	loomyauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/loomy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
@@ -103,242 +103,241 @@ func (e *LoomyExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 	return httpClient.Do(httpReq)
 }
 
-// Execute performs a non-streaming request.
-//
-// The gateway streams every response, so a non-streaming answer is produced from
-// the streamed body. How depends on the client's shape: an OpenAI client gets the
-// chunks folded into a chat.completion, while a client that speaks another
-// protocol gets the folded completion translated into its own non-stream payload.
-func (e *LoomyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	if responseFormat == sdktranslator.FormatOpenAI {
-		return e.executeFoldOpenAI(ctx, auth, req, opts)
+// request builds both wire modes through the same final payload barrier.
+func (e *LoomyExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool, reporter *helps.UsageReporter) (*http.Response, []byte, error) {
+	if opts.Alt == "responses/compact" {
+		return nil, nil, statusErr{code: 501, msg: "/responses/compact not supported"}
 	}
-	return e.executeNonStream(ctx, auth, req, opts, responseFormat)
+	model := thinking.ParseSuffix(req.Model).ModelName
+	original := opts.OriginalRequest
+	if len(original) == 0 {
+		original = req.Payload
+	}
+	from, to := opts.SourceFormat, sdktranslator.FormatOpenAI
+	baseline, translated, changed, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, opts.Headers, e.cfg, from, to, model, original, req.Payload, stream, helps.APIKeyModelIsCompat(req))
+	if err != nil {
+		return nil, nil, err
+	}
+	doc := ojson.NewDoc(translated)
+	_ = doc.Set("model", model)
+	_ = doc.Set("stream", stream)
+	if !stream {
+		_ = doc.Delete("stream_options")
+	}
+	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), changed); errThinking != nil {
+		return nil, nil, errThinking
+	}
+	headers := make(http.Header)
+	if errHeaders := helps.LoomyAttribution(doc, headers); errHeaders != nil {
+		return nil, nil, statusErr{code: 400, msg: errHeaders.Error(), requestScoped: true, requestStop: true}
+	}
+	helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), model, to.String(), from.String(), "", doc, baseline, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
+	body := doc.Bytes()
+	url := loomyChatURL(auth)
+	call, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if errReq != nil {
+		return nil, nil, errReq
+	}
+	call.Header = headers
+	call.Header.Set("Content-Type", "application/json")
+	call.Header.Set("Accept", "application/json")
+	if doc.Get("stream").Bool() {
+		call.Header.Set("Accept", "text/event-stream")
+	}
+	call.Header.Set("Traceparent", helps.LoomyTraceparent(opts.Headers.Get("Traceparent")))
+	if errPrepare := e.PrepareRequest(call, auth); errPrepare != nil {
+		return nil, nil, errPrepare
+	}
+	e.recordRequest(ctx, url, call.Header.Clone(), body, auth)
+	client := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	response, errDo := client.Do(call)
+	if errDo != nil {
+		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
+		return nil, nil, errDo
+	}
+	helps.RecordAPIResponseMetadata(ctx, e.cfg, response.StatusCode, response.Header.Clone())
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(response.Body, 8<<20))
+		if errClose := response.Body.Close(); errClose != nil {
+			log.WithError(errClose).Warn("loomy: closing error response")
+		}
+		helps.AppendAPIResponseChunk(ctx, e.cfg, raw)
+		return nil, nil, loomyUpstreamError(response.StatusCode, response.Header, raw)
+	}
+	return response, body, nil
 }
 
-// executeFoldOpenAI streams and folds the OpenAI chunks into a chat.completion.
-func (e *LoomyExecutor) executeFoldOpenAI(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	opts.Stream = true
-	streamResult, errStream := e.ExecuteStream(ctx, auth, req, opts)
-	if errStream != nil {
-		return cliproxyexecutor.Response{}, errStream
-	}
-	if streamResult == nil {
-		return cliproxyexecutor.Response{}, nil
-	}
-	var buffer bytes.Buffer
-	for chunk := range streamResult.Chunks {
-		if chunk.Err != nil {
-			return cliproxyexecutor.Response{}, chunk.Err
-		}
-		if len(chunk.Payload) > 0 {
-			_, _ = buffer.Write(chunk.Payload)
-			_, _ = buffer.Write([]byte("\n"))
-		}
-	}
-	payload := loomyAggregateChunks(buffer.Bytes())
-	if len(bytes.TrimSpace(payload)) == 0 {
-		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: "loomy: empty upstream response"}
-	}
-	return cliproxyexecutor.Response{Payload: payload, Headers: streamResult.Headers}, nil
-}
-
-// executeNonStream translates the gateway's streamed body into the client's
-// non-stream format.
-//
-// The body is folded into an OpenAI chat.completion first, then the shared
-// non-stream translator converts it into the client's shape. Feeding the raw SSE
-// frames to the translator is not possible: its non-stream entry point expects a
-// bare JSON object, while the stream entry point only accepts one "data:" line.
-func (e *LoomyExecutor) executeNonStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, responseFormat sdktranslator.Format) (resp cliproxyexecutor.Response, err error) {
+// Execute accepts native Chat Completions and gateways that always return SSE.
+func (e *LoomyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	to := sdktranslator.FormatOpenAI
-
-	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
-
-	from := opts.SourceFormat
-	originalPayload := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayload = opts.OriginalRequest
-	}
-	isCompat := helps.APIKeyModelIsCompat(req)
-	originalTranslated, body := helps.TranslateRequestPairWithAPIKeyModelCompatibility(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, false, isCompat)
-	body = helps.SetStringIfDifferent(body, "model", baseModel)
-	body, err = helps.ApplyRequestThinking(body, req, opts, from.String(), to.String(), e.Identifier())
+	response, body, err := e.request(ctx, auth, req, opts, false, reporter)
 	if err != nil {
 		return resp, err
 	}
-	body = helps.ApplyPayloadConfigWithRequest(e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
-	body = loomyForceStream(body)
-
-	url := loomyChatURL(auth)
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if errReq != nil {
-		return resp, errReq
-	}
-	if errHeaders := e.applyHeaders(httpReq, auth, true); errHeaders != nil {
-		return resp, errHeaders
-	}
-	e.recordRequest(ctx, url, httpReq.Header.Clone(), body, auth)
-
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, errDo := httpClient.Do(httpReq)
-	if errDo != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
-		return resp, errDo
-	}
 	defer func() {
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("loomy executor: close response body error: %v", errClose)
+		if errClose := response.Body.Close(); errClose != nil {
+			log.WithError(errClose).Warn("loomy: closing response")
 		}
 	}()
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	raw, errRead := io.ReadAll(io.LimitReader(httpResp.Body, 64<<20))
+	raw, errRead := io.ReadAll(io.LimitReader(response.Body, (64<<20)+1))
 	if errRead != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errRead)
 		return resp, errRead
 	}
+	if len(raw) > 64<<20 {
+		return resp, statusErr{code: 502, msg: "loomy: response exceeds limit", requestStop: true}
+	}
 	helps.AppendAPIResponseChunk(ctx, e.cfg, raw)
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		return resp, loomyUpstreamError(httpResp.StatusCode, httpResp.Header, raw)
-	}
-	if streamErr, isError := loomyInBandError(raw); isError {
-		return resp, streamErr
-	}
-
-	completion := loomyCompletionFromSSE(raw)
-	if len(completion) == 0 {
-		// A plain JSON body (an ad-hoc or future non-stream response) is already
-		// a chat.completion and passes through.
-		if trimmed := bytes.TrimSpace(raw); bytes.HasPrefix(trimmed, []byte("{")) && json.Valid(trimmed) {
-			completion = trimmed
+	completion := bytes.TrimSpace(raw)
+	if ojson.ValidBytes(completion) {
+		if failure := loomyUpstreamError(http.StatusOK, response.Header, completion); failure != nil {
+			return resp, failure
 		}
+	} else {
+		var frames helps.LoomyStream
+		var chunks bytes.Buffer
+		terminal := false
+		for line := range bytes.SplitSeq(raw, []byte("\n")) {
+			data, done := frames.Frame(line)
+			terminal = terminal || done
+			if len(data) == 0 {
+				continue
+			}
+			if bytes.Equal(data, []byte("[DONE]")) {
+				break
+			}
+			if failure := loomyUpstreamError(http.StatusOK, response.Header, data); failure != nil {
+				return resp, failure
+			}
+			if !ojson.ValidBytes(data) {
+				return resp, statusErr{code: 502, msg: "loomy: malformed event", requestStop: true}
+			}
+			chunks.Write(data)
+			chunks.WriteByte('\n')
+		}
+		if !terminal {
+			return resp, statusErr{code: 502, msg: "loomy: incomplete upstream stream", streamTruncated: true, requestStop: true}
+		}
+		completion = loomyAggregateChunks(chunks.Bytes())
 	}
-	if len(completion) == 0 {
-		return resp, statusErr{code: http.StatusBadGateway, msg: "loomy: empty upstream response"}
+	if !ojson.ValidBytes(completion) || !ojson.GetBytes(completion, "choices.0.message").IsObject() {
+		return resp, statusErr{code: 502, msg: "loomy: invalid upstream completion", requestStop: true}
 	}
 	reporter.ObserveResponseModel(completion)
 	reporter.Publish(ctx, helps.ParseOpenAIUsage(completion))
-
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	var param any
-	out := sdktranslator.TranslateNonStream(ctx, to, responseFormat, req.Model, opts.OriginalRequest, body, completion, &param)
+	out := sdktranslator.TranslateNonStream(ctx, sdktranslator.FormatOpenAI, responseFormat, req.Model, opts.OriginalRequest, body, completion, &param)
 	if responseFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
-	return cliproxyexecutor.Response{Payload: out, Headers: httpResp.Header.Clone()}, nil
+	return cliproxyexecutor.Response{Payload: out, Headers: response.Header.Clone()}, nil
 }
 
-// ExecuteStream performs a streaming request against the gateway.
+// ExecuteStream checks business errors before publishing any downstream data.
 func (e *LoomyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (_ *cliproxyexecutor.StreamResult, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
-	if opts.Alt == "responses/compact" {
-		return nil, statusErr{code: http.StatusNotImplemented, msg: "/responses/compact not supported"}
-	}
-	baseModel := thinking.ParseSuffix(req.Model).ModelName
-	to := sdktranslator.FormatOpenAI
-
-	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
-
-	from := opts.SourceFormat
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-
-	originalPayload := req.Payload
-	if len(opts.OriginalRequest) > 0 {
-		originalPayload = opts.OriginalRequest
-	}
-
-	isCompat := helps.APIKeyModelIsCompat(req)
-	originalTranslated, body := helps.TranslateRequestPairWithAPIKeyModelCompatibility(ctx, opts.Headers, e.cfg, from, to, baseModel, originalPayload, req.Payload, true, isCompat)
-	body = helps.SetStringIfDifferent(body, "model", baseModel)
-	body, err = helps.ApplyRequestThinking(body, req, opts, from.String(), to.String(), e.Identifier())
+	response, body, err := e.request(ctx, auth, req, opts, true, reporter)
 	if err != nil {
 		return nil, err
 	}
-	body = helps.ApplyPayloadConfigWithRequest(e.cfg, baseModel, to.String(), from.String(), "", body, originalTranslated, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
-	body = loomyForceStream(body)
-
-	url := loomyChatURL(auth)
-	httpReq, errReq := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if errReq != nil {
-		return nil, errReq
-	}
-	if errHeaders := e.applyHeaders(httpReq, auth, true); errHeaders != nil {
-		return nil, errHeaders
-	}
-	e.recordRequest(ctx, url, httpReq.Header.Clone(), body, auth)
-
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	httpClient = reporter.TrackHTTPClient(httpClient)
-	httpResp, errDo := httpClient.Do(httpReq)
-	if errDo != nil {
-		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
-		return nil, errDo
-	}
-	helps.RecordAPIResponseMetadata(ctx, e.cfg, httpResp.StatusCode, httpResp.Header.Clone())
-	if httpResp.StatusCode < 200 || httpResp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(httpResp.Body, 8<<20))
-		if errClose := httpResp.Body.Close(); errClose != nil {
-			log.Errorf("loomy executor: close response body error: %v", errClose)
-		}
-		helps.AppendAPIResponseChunk(ctx, e.cfg, raw)
-		return nil, loomyUpstreamError(httpResp.StatusCode, httpResp.Header, raw)
-	}
-
+	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
 	out := make(chan cliproxyexecutor.StreamChunk, 1)
 	go func() {
 		defer close(out)
 		defer func() {
-			if errClose := httpResp.Body.Close(); errClose != nil {
-				log.Errorf("loomy executor: close response body error: %v", errClose)
+			if errClose := response.Body.Close(); errClose != nil {
+				log.WithError(errClose).Warn("loomy: closing response")
 			}
 		}()
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, 52_428_800)
 		var param any
-		var streamUsage helps.StreamUsageBuffer
-		defer streamUsage.Publish(ctx, reporter)
+		var usage helps.StreamUsageBuffer
+		defer usage.Publish(ctx, reporter)
+		fail := func(failure error) {
+			usage.PublishFailure(ctx, reporter, failure)
+			select {
+			case out <- cliproxyexecutor.StreamChunk{Err: failure}:
+			case <-ctx.Done():
+			}
+		}
+		emit := func(data []byte) bool {
+			line := append([]byte("data: "), data...)
+			reporter.ObserveResponseModel(line)
+			usage.ObserveOpenAIStream(line)
+			for _, chunk := range sdktranslator.TranslateStream(ctx, sdktranslator.FormatOpenAI, responseFormat, req.Model, opts.OriginalRequest, body, line, &param) {
+				if responseFormat == sdktranslator.FormatOpenAIResponse {
+					chunk = helps.EnsureResponsesUsageDetails(chunk)
+				}
+				select {
+				case out <- cliproxyexecutor.StreamChunk{Payload: chunk}:
+				case <-ctx.Done():
+					return false
+				}
+			}
+			return true
+		}
+		scanner := bufio.NewScanner(response.Body)
+		scanner.Buffer(nil, 52_428_800)
+		scanner.Split(helps.ScanLoomyResponse)
+		var frames helps.LoomyStream
+		terminal, seen := false, false
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			reporter.ObserveResponseModel(line)
-			streamUsage.ObserveOpenAIStream(line)
-			if streamErr, isError := loomyInBandError(line); isError {
-				streamUsage.PublishFailure(ctx, reporter, streamErr)
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Err: streamErr}:
-				case <-ctx.Done():
+			data, done := frames.Frame(line)
+			if len(data) == 0 {
+				continue
+			}
+			if bytes.Equal(data, []byte("[DONE]")) {
+				if !seen {
+					fail(statusErr{code: 502, msg: "loomy: empty upstream stream", requestStop: true})
+					return
+				}
+				emit(data)
+				return
+			}
+			if failure := loomyUpstreamError(http.StatusOK, response.Header, data); failure != nil {
+				fail(failure)
+				return
+			}
+			if !ojson.ValidBytes(data) {
+				fail(statusErr{code: 502, msg: "loomy: malformed event", requestStop: true})
+				return
+			}
+			if ojson.GetBytes(data, "choices.0.message").IsObject() {
+				chunk := helps.LoomyCompletionChunk(data)
+				if len(chunk) == 0 {
+					fail(statusErr{code: 502, msg: "loomy: malformed completion", requestStop: true})
+					return
+				}
+				if emit(chunk) {
+					emit([]byte("[DONE]"))
 				}
 				return
 			}
-			chunks := sdktranslator.TranslateStream(ctx, to, responseFormat, req.Model, opts.OriginalRequest, body, bytes.Clone(line), &param)
-			if responseFormat == sdktranslator.FormatOpenAIResponse {
-				for i := range chunks {
-					chunks[i] = helps.EnsureResponsesUsageDetails(chunks[i])
-				}
+			if !ojson.GetBytes(data, "choices").IsArray() && !ojson.GetBytes(data, "usage").IsObject() {
+				continue
 			}
-			for i := range chunks {
-				select {
-				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:
-				case <-ctx.Done():
-					return
-				}
+			seen = seen || ojson.GetBytes(data, "choices.0").Exists()
+			terminal = terminal || done
+			if !emit(data) {
+				return
 			}
 		}
 		if errScan := scanner.Err(); errScan != nil {
 			helps.RecordAPIResponseError(ctx, e.cfg, errScan)
-			streamUsage.PublishFailure(ctx, reporter, errScan)
-			select {
-			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
-			case <-ctx.Done():
-			}
+			fail(errScan)
+		} else if !terminal {
+			fail(statusErr{code: 502, msg: "loomy: incomplete upstream stream", streamTruncated: true, requestStop: true})
+		} else {
+			emit([]byte("[DONE]"))
 		}
 	}()
-	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
+	return &cliproxyexecutor.StreamResult{Headers: response.Header.Clone(), Chunks: out}, nil
 }
 
 // CountTokens estimates input tokens with the OpenAI estimator, so token
@@ -401,32 +400,6 @@ func (e *LoomyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 	}
 	auth.Metadata["last_refresh"] = time.Now().UTC().Format(time.RFC3339)
 	return auth, nil
-}
-
-// applyHeaders sets the Loomy credentials and request headers.
-func (e *LoomyExecutor) applyHeaders(httpReq *http.Request, auth *cliproxyauth.Auth, stream bool) error {
-	if httpReq == nil {
-		return nil
-	}
-	session := loomySession(auth)
-	if session != "" {
-		httpReq.Header.Del("x-api-key")
-		httpReq.Header.Set("Authorization", "Bearer "+session)
-		// The chat endpoint accepts both headers; the desktop client sends both.
-		httpReq.Header.Set("token", session)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	accept := "application/json"
-	if stream {
-		accept = "text/event-stream"
-	}
-	httpReq.Header.Set("Accept", accept)
-	var attrs map[string]string
-	if auth != nil {
-		attrs = auth.Attributes
-	}
-	util.ApplyCustomHeadersFromAttrs(httpReq, attrs)
-	return nil
 }
 
 func (e *LoomyExecutor) recordRequest(ctx context.Context, url string, headers http.Header, body []byte, auth *cliproxyauth.Auth) {
@@ -492,142 +465,58 @@ func loomyAttribute(auth *cliproxyauth.Auth, key string) string {
 	return ""
 }
 
-// loomyUpstreamError classifies a non-2xx response with the OpenAI-compatible
-// status/retry semantics so the manager's cooldown policy sees the real status.
-//
-// A business envelope inside an HTTP error still carries meaning: the Loomy
-// quota rejection (`积分不足`) must cool the credential rather than the model, so
-// it is reported as 402 with credential scope.
-func loomyUpstreamError(statusCode int, headers http.Header, body []byte) error {
-	base := newOpenAICompatStatusError(statusCode, headers, body)
-	if loomyIsQuotaBody(body) {
-		return statusErr{code: http.StatusPaymentRequired, msg: string(body), retryAfter: base.retryAfter, credentialScoped: true}
-	}
-	// A business envelope can also ride on an HTTP error. Its code is more
-	// specific than the transport status, so it wins for the two codes the
-	// manager treats specially.
-	switch loomyBusinessCode(body) {
-	case loomyauth.AuthErrorCode:
-		return statusErr{code: http.StatusUnauthorized, msg: string(body), retryAfter: base.retryAfter, credentialScoped: true}
-	case loomyauth.BadRequestCode:
-		return statusErr{code: http.StatusBadRequest, msg: string(body), retryAfter: base.retryAfter}
-	}
-	return base
-}
-
-// loomyInBandError reports the error the gateway may send inside an HTTP 200.
-//
-// Two shapes are observed: a business envelope `{code, desc}` and an SSE
-// `data:` frame that contains `error`. A 200 carrying either must not be
-// published as an empty completion. The business code maps to the status class
-// the manager understands, so a stale session stops being selected and a
-// parameter error does not cool a model:
-//
-//	100002 (session invalid) → 401
-//	100001 (bad request)     → 400
-//	points exhaustion        → 402, credential scoped
-//	anything else            → 502
-func loomyInBandError(line []byte) (error, bool) {
-	payload := loomyErrorJSON(line)
-	if payload == nil {
-		return nil, false
-	}
-	message := loomyErrorMessage(payload)
-	if message == "" {
-		return nil, false
-	}
-	if loomyIsQuotaBody(payload) {
-		return statusErr{code: http.StatusPaymentRequired, msg: "loomy: " + message, credentialScoped: true}, true
-	}
-	switch loomyBusinessCode(payload) {
-	case loomyauth.AuthErrorCode:
-		return statusErr{code: http.StatusUnauthorized, msg: "loomy: " + message, credentialScoped: true}, true
-	case loomyauth.BadRequestCode:
-		return statusErr{code: http.StatusBadRequest, msg: "loomy: " + message}, true
-	}
-	return statusErr{code: http.StatusBadGateway, msg: "loomy: " + message}, true
-}
-
-// loomyBusinessCode reads the envelope code from an error payload.
-func loomyBusinessCode(payload []byte) string {
-	var decoded struct {
-		Code string `json:"code"`
-	}
-	if errUnmarshal := json.Unmarshal(payload, &decoded); errUnmarshal != nil {
-		return ""
-	}
-	return strings.TrimSpace(decoded.Code)
-}
-
-// loomyErrorJSON extracts a JSON error object from a bare object or SSE frame.
-func loomyErrorJSON(body []byte) []byte {
-	trimmed := bytes.TrimSpace(body)
-	if len(trimmed) == 0 || !bytes.Contains(trimmed, []byte(`"error"`)) && !bytes.Contains(trimmed, []byte(`"code"`)) {
-		return nil
-	}
-	if bytes.HasPrefix(trimmed, []byte("{")) && json.Valid(trimmed) {
-		if loomyErrorMessage(trimmed) != "" {
-			return trimmed
+// loomyUpstreamError classifies the same rejection consistently across HTTP,
+// JSON and SSE. A request-stop marker prevents retries across credentials.
+func loomyUpstreamError(status int, headers http.Header, body []byte) error {
+	code, message, failed := helps.LoomyError(body)
+	if !failed {
+		if status >= 200 && status < 300 {
+			return nil
 		}
-		return nil
+		message = strings.TrimSpace(string(body))
 	}
-	for _, line := range bytes.Split(trimmed, []byte("\n")) {
-		line = bytes.TrimSpace(line)
-		if !bytes.HasPrefix(line, []byte("data:")) {
-			continue
-		}
-		candidate := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-		if json.Valid(candidate) && (bytes.Contains(candidate, []byte(`"error"`)) || bytes.Contains(candidate, []byte(`"code"`))) {
-			if loomyErrorMessage(candidate) != "" {
-				return candidate
-			}
+	if status >= 200 && status < 300 {
+		status = http.StatusBadGateway
+	}
+	text := strings.ToLower(code + " " + message)
+	restricted := false
+	for _, marker := range []string{"风控", "账号已被封禁", "账号受限", "账户受限", "risk_control", "risk control",
+		"account_suspended", "account_restricted", "account suspended", "account restricted", "account banned"} {
+		if strings.Contains(text, marker) {
+			restricted = true
+			break
 		}
 	}
-	return nil
-}
-
-// loomyErrorMessage reads the first usable message from an error payload.
-func loomyErrorMessage(payload []byte) string {
-	var decoded map[string]any
-	if errUnmarshal := json.Unmarshal(payload, &decoded); errUnmarshal != nil {
-		return ""
+	scoped, stop := false, status == http.StatusForbidden || status == http.StatusTooManyRequests
+	switch {
+	case restricted:
+		status, scoped, stop = http.StatusForbidden, true, true
+	case loomyIsQuotaBody(text):
+		status, scoped = http.StatusPaymentRequired, true
+	case code == loomyauth.AuthErrorCode:
+		status, scoped = http.StatusUnauthorized, true
+	case code == loomyauth.BadRequestCode:
+		status, stop = http.StatusBadRequest, true
+	case status == http.StatusForbidden || code == "403":
+		status, stop = http.StatusForbidden, true
+	case status == http.StatusTooManyRequests || code == "429" || code == "rate_limit_exceeded":
+		status, stop = http.StatusTooManyRequests, true
 	}
-	if nested, ok := decoded["error"].(map[string]any); ok {
-		if message := loomyString(nested["message"]); message != "" {
-			return message
-		}
-		if message := loomyString(nested["code"]); message != "" {
-			return message
-		}
+	if code != "" {
+		message = fmt.Sprintf("loomy [%s]: %s", code, message)
 	}
-	if message := loomyString(decoded["error"]); message != "" {
-		return message
+	result := newOpenAICompatStatusError(status, headers, body)
+	result.msg = message
+	result.credentialScoped = scoped
+	result.requestStop = stop
+	if result.retryAfter == nil {
+		result.retryAfter = parseRetryAfterHeader(headers, time.Now())
 	}
-	code := loomyString(decoded["code"])
-	// A successful envelope (`000000`) is not an error.
-	if code == "" || code == loomyauth.OKCode {
-		return ""
-	}
-	if message := loomyString(decoded["desc"]); message != "" {
-		return message
-	}
-	if message := loomyString(decoded["message"]); message != "" {
-		return message
-	}
-	return "business error " + code
-}
-
-func loomyString(value any) string {
-	text, ok := value.(string)
-	if !ok {
-		return ""
-	}
-	return strings.TrimSpace(text)
+	return result
 }
 
 // loomyIsQuotaBody reports the points-exhaustion rejection.
-func loomyIsQuotaBody(body []byte) bool {
-	lower := strings.ToLower(string(body))
+func loomyIsQuotaBody(lower string) bool {
 	for _, marker := range []string{"积分不足", "余额不足", "insufficient points", "insufficient balance", "insufficient_credits"} {
 		if strings.Contains(lower, marker) {
 			return true
@@ -636,63 +525,10 @@ func loomyIsQuotaBody(body []byte) bool {
 	return false
 }
 
-// loomyCompletionFromSSE extracts the JSON objects from an SSE body and folds
-// them into a single chat.completion.
-func loomyCompletionFromSSE(sse []byte) []byte {
-	var lines bytes.Buffer
-	for _, line := range bytes.Split(sse, []byte("\n")) {
-		trimmed := bytes.TrimSpace(line)
-		if !bytes.HasPrefix(trimmed, []byte("data:")) {
-			continue
-		}
-		candidate := bytes.TrimSpace(bytes.TrimPrefix(trimmed, []byte("data:")))
-		if len(candidate) == 0 || bytes.Equal(candidate, []byte("[DONE]")) || !json.Valid(candidate) {
-			continue
-		}
-		lines.Write(candidate)
-		lines.WriteByte('\n')
-	}
-	if lines.Len() == 0 {
-		return nil
-	}
-	return loomyAggregateChunks(lines.Bytes())
-}
-
-// loomyAggregateChunks folds OpenAI chat.completion.chunk objects into a single
-// chat.completion. The gateway always streams, so a stream:false client needs
-// the chunks reassembled.
+// loomyAggregateChunks preserves reasoning, tool argument fragments and raw usage.
 func loomyAggregateChunks(raw []byte) []byte {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return raw
+		return nil
 	}
-	if trimmed := bytes.TrimSpace(raw); bytes.HasPrefix(trimmed, []byte("{")) && json.Valid(trimmed) {
-		var decoded map[string]any
-		if errUnmarshal := json.Unmarshal(trimmed, &decoded); errUnmarshal == nil {
-			if object, _ := decoded["object"].(string); object == "chat.completion" {
-				return trimmed
-			}
-		}
-	}
-	// aggregateCodeBuddyCNChunks already implements the chunk-folding contract
-	// for OpenAI chat.completion.chunk objects, including streamed tool-call
-	// argument fragments and reasoning_content.
-	aggregated := aggregateCodeBuddyCNChunks(raw)
-	var decoded map[string]any
-	if errUnmarshal := json.Unmarshal(aggregated, &decoded); errUnmarshal != nil {
-		return raw
-	}
-	if choices, ok := decoded["choices"].([]any); !ok || len(choices) == 0 {
-		return raw
-	}
-	return aggregated
-}
-
-// loomyForceStream pins the upstream stream flag. The gateway streams every
-// response; sending true keeps the wire shape aligned with the response so logs
-// and diagnostics do not claim a non-stream request.
-func loomyForceStream(body []byte) []byte {
-	if len(body) == 0 {
-		return body
-	}
-	return helps.SetBoolIfDifferent(body, "stream", true)
+	return aggregateCodeBuddyCNChunks(raw)
 }

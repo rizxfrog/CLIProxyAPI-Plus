@@ -5,6 +5,21 @@ Provider key: `loomy`
 `internal/auth/loomy`、`sdk/auth/loomy.go`、`internal/runtime/executor/loomy_executor.go`。
 **尚未 live 验证**（本次未使用真实账号登录，也未抓取上游流量）。
 
+## 2026-12-24 inference update
+
+Source-confirmed against the local Loomy2api reference at `a07287f` (MIT,
+2026 loomy2api contributors) with CLIProxyAPI `306d530cb`. Existing untracked
+frontend and OpenIDEA files are unrelated. The implementation is independent.
+
+- `loomy2api/upstream.py:build_model_headers` and `server.py:Handler._chat`
+  document W3C tracing, optional chat attribution and native JSON responses.
+  The gateway's live requirements and risk decisions remain unverified.
+- Keep existing CLIProxyAPI session acquisition, account identity, point reads
+  and scheduler. Do not invent a desktop version, device ID or user activity.
+- The executor recognizes both HTTP and in-band failures. A forbidden response,
+  explicit account restriction or rate limit stops replay of the current request.
+  A points rejection remains a separate credential-scoped error.
+
 ## 0. 快照 (Snapshot)
 
 | 项 | 值 |
@@ -105,7 +120,7 @@ POST {accountBase}/login/thirdAccount/bind/checkCode {rcode, mcode, msgid, expir
 
 ### 5.2 流式
 
-- 标准 SSE：`data:` 帧 + `[DONE]`；`stream: true` 由执行器固定（网关总是流式）。
+- 按请求选择流式或非流式。非流式同时兼容 JSON 和 SSE；用户 payload 规则最后应用。
 - 错误可能出现在 HTTP 200 内：裸信封 `{code, desc}` 或 `data:` 帧含 `error`。
   两者都按失败处理，避免「静默空回答」。
 

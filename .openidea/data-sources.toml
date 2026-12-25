@@ -1,0 +1,71 @@
+[[data-source]]
+comment = ""
+database = "postgres"
+driver = "postgres"
+host = "192.168.5.247"
+id = "jetbrains-3d94ba58-2877-46c6-b4d0-43658612f4a7"
+name = "postgres@192.168.5.247"
+port = 5432
+properties = []
+readOnly = false
+savePassword = false
+ssl = "prefer"
+sslCaFile = ""
+sslCertFile = ""
+sslKeyFile = ""
+url = ""
+urlOnly = false
+user = "user_RYTz54"
+vendor = ""
+
+[data-source.introspection]
+allDatabases = true
+allSchemas = true
+databases = []
+objectFilter = ""
+schemas = []
+showSystem = false
+showTemplates = false
+
+[data-source.options]
+defaultSchema = ""
+singleDatabase = false
+startupScript = ""
+timeZone = ""
+transaction = "auto"
+
+[[data-source]]
+comment = ""
+database = "postgres"
+driver = "postgres"
+host = "223.109.142.167"
+id = "jetbrains-3e18a729-60ba-431b-8cf1-e014bb5cf0f2"
+name = "postgres@223.109.142.167"
+port = 5432
+properties = []
+readOnly = false
+savePassword = false
+ssl = "prefer"
+sslCaFile = ""
+sslCertFile = ""
+sslKeyFile = ""
+url = ""
+urlOnly = false
+user = "user_RYTz54"
+vendor = ""
+
+[data-source.introspection]
+allDatabases = true
+allSchemas = true
+databases = []
+objectFilter = ""
+schemas = []
+showSystem = false
+showTemplates = false
+
+[data-source.options]
+defaultSchema = ""
+singleDatabase = false
+startupScript = ""
+timeZone = ""
+transaction = "auto"

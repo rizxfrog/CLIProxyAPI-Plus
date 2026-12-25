@@ -1,0 +1,397 @@
+[[configurations]]
+id = "user:build-to-windows"
+name = "build to windows"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v7/cmd/server"]
+env = { GOARCH = "amd64", GOCACHE = "/mnt/ramdisk/map/.gocache", GOOS = "windows" }
+debug-adapter = "delve"
+params = { goKind = "build", outputDir = "/mnt/ramdisk/map", runAfterBuild = "false", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v7/cmd/server" }
+
+[[configurations]]
+id = "user:cap-linux-amd64"
+name = "cap_linux_amd64"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v7/cmd/server"]
+env = { CGO_ENABLED = "0", GOARCH = "amd64", GOCACHE = "/mnt/ramdisk/map/.gocache", GOOS = "linux" }
+debug-adapter = "delve"
+params = { goKind = "build", outputDir = "/mnt/ramdisk/map", runAfterBuild = "false", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v7/cmd/server" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-cmd-fetch-antigravity-models"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/cmd/fetch_antigravity_models"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_antigravity_models"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_antigravity_models" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-cmd-fetch-codex-models"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/cmd/fetch_codex_models"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_codex_models"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_codex_models" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-cmd-fetch-devin-models"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/cmd/fetch_devin_models"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_devin_models"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_devin_models" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-cmd-validate-codex-models"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/cmd/validate_codex_models"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/cmd/validate_codex_models"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/cmd/validate_codex_models" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-data-plugins-workbuddy-checkin-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/data/plugins/workbuddy-checkin/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/data/plugins/workbuddy-checkin/go"]
+cwd = "data/plugins/workbuddy-checkin/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "data/plugins/workbuddy-checkin/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/data/plugins/workbuddy-checkin/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-custom-provider"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/custom-provider"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/custom-provider"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/custom-provider" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-http-request"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/http-request"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/http-request"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/http-request" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-auth-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/auth/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/auth/go"]
+cwd = "examples/plugin/auth/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/auth/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/auth/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-claude-web-search-router-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/claude-web-search-router/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/claude-web-search-router/go"]
+cwd = "examples/plugin/claude-web-search-router/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/claude-web-search-router/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/claude-web-search-router/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-cli-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/cli/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/cli/go"]
+cwd = "examples/plugin/cli/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/cli/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/cli/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-codex-service-tier-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/codex-service-tier/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/codex-service-tier/go"]
+cwd = "examples/plugin/codex-service-tier/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/codex-service-tier/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/codex-service-tier/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-executor-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/executor/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/executor/go"]
+cwd = "examples/plugin/executor/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/executor/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/executor/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-frontend-auth-exclusive-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/frontend-auth-exclusive/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/frontend-auth-exclusive/go"]
+cwd = "examples/plugin/frontend-auth-exclusive/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/frontend-auth-exclusive/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/frontend-auth-exclusive/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-frontend-auth-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/frontend-auth/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/frontend-auth/go"]
+cwd = "examples/plugin/frontend-auth/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/frontend-auth/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/frontend-auth/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-host-callback-auth-files-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/host-callback-auth-files/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/host-callback-auth-files/go"]
+cwd = "examples/plugin/host-callback-auth-files/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/host-callback-auth-files/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/host-callback-auth-files/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-host-callback-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/host-callback/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/host-callback/go"]
+cwd = "examples/plugin/host-callback/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/host-callback/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/host-callback/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-host-model-callback-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/host-model-callback/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/host-model-callback/go"]
+cwd = "examples/plugin/host-model-callback/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/host-model-callback/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/host-model-callback/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-management-api-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/management-api/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/management-api/go"]
+cwd = "examples/plugin/management-api/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/management-api/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/management-api/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-model-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/model/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/model/go"]
+cwd = "examples/plugin/model/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/model/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/model/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-protocol-format-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/protocol-format/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/protocol-format/go"]
+cwd = "examples/plugin/protocol-format/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/protocol-format/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/protocol-format/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-request-lifecycle-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/request-lifecycle/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/request-lifecycle/go"]
+cwd = "examples/plugin/request-lifecycle/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/request-lifecycle/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/request-lifecycle/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-request-normalizer-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/request-normalizer/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/request-normalizer/go"]
+cwd = "examples/plugin/request-normalizer/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/request-normalizer/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/request-normalizer/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-request-translator-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/request-translator/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/request-translator/go"]
+cwd = "examples/plugin/request-translator/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/request-translator/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/request-translator/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-response-normalizer-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/response-normalizer/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/response-normalizer/go"]
+cwd = "examples/plugin/response-normalizer/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/response-normalizer/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/response-normalizer/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-response-translator-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/response-translator/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/response-translator/go"]
+cwd = "examples/plugin/response-translator/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/response-translator/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/response-translator/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-scheduler-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/scheduler/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/scheduler/go"]
+cwd = "examples/plugin/scheduler/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/scheduler/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/scheduler/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-simple-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/simple/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/simple/go"]
+cwd = "examples/plugin/simple/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/simple/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/simple/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-thinking-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/thinking/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/thinking/go"]
+cwd = "examples/plugin/thinking/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/thinking/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/thinking/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-plugin-usage-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/plugin/usage/go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/usage/go"]
+cwd = "examples/plugin/usage/go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/plugin/usage/go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/plugin/usage/go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-realtime-openai-go"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/realtime-openai-go"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/realtime-openai-go"]
+cwd = "examples/realtime-openai-go"
+debug-adapter = "delve"
+params = { goKind = "build", module = "examples/realtime-openai-go", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/realtime-openai-go" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v7-examples-translator"
+name = "go build github.com/router-for-me/CLIProxyAPI/v7/examples/translator"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/examples/translator"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/examples/translator" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v8"
+name = "go build github.com/router-for-me/CLIProxyAPI/v8"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v8-cmd-fetch-copilot-models"
+name = "go build github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_copilot_models"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_copilot_models"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/cmd/fetch_copilot_models" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v8-cmd-tmp-diff"
+name = "go build github.com/router-for-me/CLIProxyAPI/v8/cmd/tmp_diff"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/cmd/tmp_diff"]
+env = { GOCACHE = "/mnt/usb/.cache/gocache", MANAGEMENT_STATIC_PATH = "$PROJECT_DIR$/static/" }
+debug-adapter = "delve"
+params = { goKind = "build", outputDir = "/mnt/usb/.cache/", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/cmd/tmp_diff" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v8-cmd-tmp-trae-live"
+name = "go build github.com/router-for-me/CLIProxyAPI/v8/cmd/tmp_trae_live"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/cmd/tmp_trae_live"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/cmd/tmp_trae_live" }
+
+[[configurations]]
+id = "user:go-build-github-com-router-for-me-cliproxyapi-v8-internal-pluginhost-internal-genwire"
+name = "go build github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost/internal/genwire"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost/internal/genwire"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost/internal/genwire" }
+
+[[configurations]]
+id = "user:rtest"
+name = "rtest"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/rtest"]
+debug-adapter = "delve"
+params = { goKind = "build", runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/rtest" }
+
+[[configurations]]
+id = "user:build"
+name = "build"
+kind = "shell"
+command = "bun run build -- --outDir /mnt/ramdisk/map/cpa-front && cd /mnt/ramdisk/map/cpa-front && mv index.html @management.html"
+cwd = "frontend"
+params = { mode = "text", script = "bun run build -- --outDir /mnt/ramdisk/map/cpa-front && cd /mnt/ramdisk/map/cpa-front && mv index.html @management.html" }
+emulate-terminal = true
+
+[[configurations]]
+id = "user:run-cpa"
+name = "run_cpa"
+kind = "go"
+command = "go"
+args = ["build", "github.com/router-for-me/CLIProxyAPI/v8/cmd/server"]
+cwd = "frontend"
+env = { MANAGEMENT_STATIC_PATH = "$PROJECT_DIR$/static/" }
+debug-adapter = "delve"
+params = { goKind = "build", module = "frontend", programArgs = "--config config.yaml --local-model", programArgv = '["--config","config.yaml","--local-model"]', runAfterBuild = "true", scope = "package", target = "github.com/router-for-me/CLIProxyAPI/v8/cmd/server" }
