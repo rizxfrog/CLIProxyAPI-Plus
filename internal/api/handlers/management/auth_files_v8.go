@@ -432,7 +432,7 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 	case "cline":
 		h.RequestClineToken(c)
 	case "xiaohuanxiong":
-		h.RequestXiaohuanxiongToken(c)
+		h.requestXiaohuanxiongQR(c)
 	case "codearts":
 		h.RequestCodeArtsToken(c)
 	case "devin":

@@ -1903,6 +1903,11 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 	provider := session.Provider
 	isPlugin := session.Source == oauthSessionSourcePlugin
 	metadata := session.Metadata
+	if session.isXiaohuanxiongQR() {
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, gin.H{"status": "wait", "qr_status": metadata["qr_status"], "url": metadata["url"]})
+		return
+	}
 	sessionProxyURL := strings.TrimSpace(session.ProxyURL)
 	h.mu.Lock()
 	host := h.pluginHost

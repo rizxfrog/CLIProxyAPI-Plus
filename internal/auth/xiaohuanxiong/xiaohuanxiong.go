@@ -1,27 +1,10 @@
-// Package xiaohuanxiong implements credential acquisition for SenseTime's
-// Xiaohuanxiong (商汤小浣熊 / Raccoon) office assistant.
-//
-// Xiaohuanxiong does not expose a standard OAuth2 authorization server. The
-// desktop client performs a browser-based authorization-code exchange against
-// the web site: it opens
-//
-//	https://xiaohuanxiong.com/code/authorize?login_source=desktop&appname=...
-//
-// in the system browser, which redirects to the desktop deep link
-//
-//	office-raccoon://auth/callback?code=<authorization_code>
-//
-// and the client then exchanges that one-time code for an access/refresh token
-// pair at POST /api/web/auth/v1/login_with_authorization_code.
-//
-// This package mirrors that flow. The client only ever talks to its fixed
-// upstream; BaseURL is injectable for tests.
+// Package xiaohuanxiong implements WeChat QR login, the legacy desktop
+// authorization-code exchange and credential refresh for SenseTime Raccoon.
 package xiaohuanxiong
 
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	log "github.com/sirupsen/logrus"
@@ -181,7 +166,7 @@ func (c *Client) LLMBaseURL() string {
 // AuthorizationURL builds the browser URL that starts the desktop login flow.
 //
 // The parameters match the desktop client exactly: login_source=desktop and
-// appname=办公小浣熊客户端. The web site prompts for login and then redirects to
+// the desktop application name. The web site prompts for login and then redirects to
 // the office-raccoon deep link carrying a one-time authorization code.
 func AuthorizationURL(loginURL string) string {
 	base := strings.TrimSpace(loginURL)
@@ -357,11 +342,11 @@ func (c *Client) ExchangeAuthorizationCode(ctx context.Context, code string) (*T
 	if code == "" {
 		return nil, fmt.Errorf("xiaohuanxiong: authorization code is empty")
 	}
-	body, errMarshal := json.Marshal(map[string]string{"authorization_code": code})
-	if errMarshal != nil {
+	body := ojson.NewDocString(`{}`)
+	if errMarshal := body.Set("authorization_code", code); errMarshal != nil {
 		return nil, fmt.Errorf("xiaohuanxiong: encode exchange request: %w", errMarshal)
 	}
-	envelope, errDo := c.postJSON(ctx, c.AuthAPIURL()+"/login_with_authorization_code", body)
+	envelope, errDo := c.postJSON(ctx, c.AuthAPIURL()+"/login_with_authorization_code", body.Bytes())
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -377,11 +362,11 @@ func (c *Client) Refresh(ctx context.Context, refreshToken string) (*TokenData, 
 	if refreshToken == "" {
 		return nil, fmt.Errorf("xiaohuanxiong: refresh token is empty")
 	}
-	body, errMarshal := json.Marshal(map[string]string{"refresh_token": refreshToken})
-	if errMarshal != nil {
+	body := ojson.NewDocString(`{}`)
+	if errMarshal := body.Set("refresh_token", refreshToken); errMarshal != nil {
 		return nil, fmt.Errorf("xiaohuanxiong: encode refresh request: %w", errMarshal)
 	}
-	envelope, errDo := c.postJSON(ctx, c.AuthAPIURL()+"/refresh", body)
+	envelope, errDo := c.postJSON(ctx, c.AuthAPIURL()+"/refresh", body.Bytes())
 	if errDo != nil {
 		return nil, errDo
 	}
@@ -409,7 +394,7 @@ func (c *Client) FetchModelCatalog(ctx context.Context, accessToken string) ([]b
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
-			return
+			log.WithError(errClose).Warn("xiaohuanxiong: closing response")
 		}
 	}()
 	data, errRead := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -493,7 +478,7 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, body []byte) (*a
 	}
 	defer func() {
 		if errClose := resp.Body.Close(); errClose != nil {
-			return
+			log.WithError(errClose).Warn("xiaohuanxiong: closing response")
 		}
 	}()
 

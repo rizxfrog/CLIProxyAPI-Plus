@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 
 	xiaohuanxiongauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/xiaohuanxiong"
@@ -22,8 +22,7 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// RequestXiaohuanxiongToken starts the SenseTime Xiaohuanxiong (商汤小浣熊 /
-// Raccoon) browser authorization flow.
+// RequestXiaohuanxiongToken starts the legacy desktop authorization flow.
 //
 // Xiaohuanxiong has no standard OAuth2 authorization server. The desktop client
 // opens a web login page that redirects to an office-raccoon:// deep link
@@ -151,6 +150,9 @@ func completeXiaohuanxiongLogin(ctx context.Context, h *Handler, state, code str
 		return errGuard
 	}
 
+	if session, ok := oauthSessions.Get(state); ok && session.isXiaohuanxiongQR() {
+		return errors.New("QR login does not accept callbacks")
+	}
 	client := xiaohuanxiongauth.NewClient(nil)
 	token, errExchange := client.ExchangeAuthorizationCode(ctx, code)
 	if errExchange != nil {
@@ -162,28 +164,7 @@ func completeXiaohuanxiongLogin(ctx context.Context, h *Handler, state, code str
 		return errOAuthSessionNotPending
 	}
 
-	fileName := xiaohuanxiongAuthFileName(token)
-	metadata := xiaohuanxiongMetadata(token)
-	tokenStorage := &xiaohuanxiongauth.TokenStorage{
-		AccessToken:    token.AccessToken,
-		RefreshToken:   token.RefreshToken,
-		Expired:        xiaohuanxiongauth.ExpiryRFC3339(token.AccessToken),
-		OfficeIdentity: token.OfficeIdentity,
-		OfficeOrgName:  token.OfficeOrgName,
-		OfficeOrgRole:  token.OfficeOrgRole,
-	}
-	tokenStorage.SetMetadata(metadata)
-
-	record := &coreauth.Auth{
-		ID:         fileName,
-		Provider:   constant.Xiaohuanxiong,
-		FileName:   fileName,
-		Label:      "Xiaohuanxiong User",
-		Storage:    tokenStorage,
-		Metadata:   metadata,
-		Attributes: xiaohuanxiongAttributes(token),
-	}
-
+	record := xiaohuanxiongAuthRecord(token)
 	if errGuard := guardOAuthSessionPendingForSave(state, constant.Xiaohuanxiong); errGuard != nil {
 		return errGuard
 	}
@@ -243,6 +224,31 @@ func (h *Handler) PostXiaohuanxiongAuthCallback(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
+}
+
+func xiaohuanxiongAuthRecord(token *xiaohuanxiongauth.TokenData) *coreauth.Auth {
+	fileName := xiaohuanxiongAuthFileName(token)
+	metadata := xiaohuanxiongMetadata(token)
+	tokenStorage := &xiaohuanxiongauth.TokenStorage{
+		AccessToken:    token.AccessToken,
+		RefreshToken:   token.RefreshToken,
+		Expired:        xiaohuanxiongauth.ExpiryRFC3339(token.AccessToken),
+		OfficeIdentity: token.OfficeIdentity,
+		OfficeOrgName:  token.OfficeOrgName,
+		OfficeOrgRole:  token.OfficeOrgRole,
+	}
+	tokenStorage.SetMetadata(metadata)
+
+	return &coreauth.Auth{
+		ID:         fileName,
+		Provider:   constant.Xiaohuanxiong,
+		FileName:   fileName,
+		Label:      "Xiaohuanxiong User",
+		Storage:    tokenStorage,
+		Metadata:   metadata,
+		Attributes: xiaohuanxiongAttributes(token),
+	}
+
 }
 
 // xiaohuanxiongMetadata builds the persisted metadata map for a login.

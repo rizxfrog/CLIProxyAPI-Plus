@@ -136,7 +136,7 @@ func TestManagementV8DispatchesBuiltInOAuthProviders(t *testing.T) {
 		{provider: "qoder-ai", flow: "device", urlHint: "//qoder.com/"},
 		{provider: "trae", flow: "manual", urlHint: "//www.trae.cn/"},
 		{provider: "cline", flow: "manual", urlHint: "//api.cline.bot/"},
-		{provider: "xiaohuanxiong", flow: "callback", urlHint: "//xiaohuanxiong.com/"},
+		{provider: "xiaohuanxiong", flow: "qrcode", urlHint: "//xiaohuanxiong.com/login/mp?code="},
 		{provider: "codearts", flow: "callback", urlHint: "//codearts.huaweicloud.com/"},
 		{provider: "floatboat", flow: "manual", urlHint: "//floatboat.ai/"},
 		// The login surface is the product portal hash route, NOT the backend

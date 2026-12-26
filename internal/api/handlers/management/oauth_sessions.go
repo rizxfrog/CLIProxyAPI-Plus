@@ -777,8 +777,13 @@ func WriteOAuthCallbackFileForPendingSession(authDir, provider, state, code, err
 	if err != nil {
 		return "", err
 	}
-	if session, ok := oauthSessions.Get(state); ok && session.SIWC != nil {
-		return "", ErrSIWCCallbackRequiresV8
+	if session, ok := oauthSessions.Get(state); ok {
+		if session.SIWC != nil {
+			return "", ErrSIWCCallbackRequiresV8
+		}
+		if session.isXiaohuanxiongQR() {
+			return "", errOAuthSessionNotPending
+		}
 	}
 	if !IsOAuthSessionPending(state, canonicalProvider) {
 		return "", errOAuthSessionNotPending
