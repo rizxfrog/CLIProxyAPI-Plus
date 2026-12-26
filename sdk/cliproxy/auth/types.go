@@ -23,7 +23,9 @@ import (
 	baseauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/copilot"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/loomy"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 )
 
 // PostAuthHook defines a function that is called after an Auth record is created
@@ -1247,10 +1249,26 @@ func (a *Auth) OuterExpirationTime() (time.Time, bool) {
 			return jwtExp, true
 		}
 	}
-	if ts, ok := expirationFromMap(a.Metadata); ok {
-		return ts, true
+	if _, estimated := a.LoomySessionEstimate(); estimated {
+		// The local login estimate is a probe deadline. Preserve any independent
+		// expiry the operator supplied, as well as JWTs and rejections above.
+		return expirationFromMapExcept(a.Metadata, "expired")
 	}
-	return time.Time{}, false
+	return expirationFromMap(a.Metadata)
+}
+
+// LoomySessionEstimate recognizes the derived timestamp written by Loomy login,
+// including legacy files that stored millisecond issue times and whole seconds.
+func (a *Auth) LoomySessionEstimate() (time.Time, bool) {
+	if a == nil || !strings.EqualFold(a.Provider, constant.Loomy) {
+		return time.Time{}, false
+	}
+	issued, ok := parseTimeValue(a.Metadata["timestamp"])
+	estimate, valid := parseTimeValue(a.Metadata["expired"])
+	if !ok || issued.IsZero() || !valid || !estimate.Equal(loomy.SessionExpiry(issued).Truncate(time.Second)) {
+		return time.Time{}, false
+	}
+	return estimate, true
 }
 
 // ExpirationTime attempts to extract the active credential expiration timestamp from metadata.
@@ -1712,10 +1730,17 @@ func RegisterRefreshLeadProvider(provider string, factory func() *time.Duration)
 var expireKeys = [...]string{"expired", "expire", "expires_at", "expiresAt", "expiry", "expires"}
 
 func expirationFromMap(meta map[string]any) (time.Time, bool) {
+	return expirationFromMapExcept(meta, "")
+}
+
+func expirationFromMapExcept(meta map[string]any, skip string) (time.Time, bool) {
 	if meta == nil {
 		return time.Time{}, false
 	}
 	for _, key := range expireKeys {
+		if key == skip {
+			continue
+		}
 		if v, ok := meta[key]; ok {
 			if ts, ok1 := parseTimeValue(v); ok1 {
 				return ts, true

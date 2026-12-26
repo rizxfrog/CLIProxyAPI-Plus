@@ -1,5 +1,5 @@
 // Package loomy implements credential acquisition and read-only account reads
-// for iFlytek Loomy (讯飞 Loomy).
+// for iFlytek Loomy.
 //
 // The protocol was recovered from the Loomy desktop client bundle as vendored in
 // the locally supplied `dsh-our-free-model` channel pack
@@ -30,7 +30,6 @@ package loomy
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +38,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
@@ -58,6 +58,8 @@ const (
 	OKCode = "000000"
 	// AuthErrorCode is the session-invalid code. It must never be retried.
 	AuthErrorCode = "100002"
+	// SessionErrorCode is the alternate session-invalid code.
+	SessionErrorCode = "020002"
 	// BadRequestCode is the generic parameter-error code.
 	BadRequestCode = "100001"
 
@@ -277,7 +279,7 @@ func ParseEnvelope(payload []byte) (Envelope, error) {
 	}
 	status := http.StatusBadGateway
 	switch env.Code {
-	case AuthErrorCode:
+	case AuthErrorCode, SessionErrorCode:
 		status = http.StatusUnauthorized
 	case BadRequestCode:
 		status = http.StatusBadRequest
@@ -309,7 +311,7 @@ func (c *Client) businessRequest(ctx context.Context, method, session, path stri
 	}
 	req.Header.Set("Accept", "application/json")
 	// Business endpoints only accept the lowercase `token` header; sending
-	// Bearer instead is answered with `100002 缺少 token`.
+	// Bearer instead is answered with `100002 (missing token)`.
 	req.Header.Set("token", session)
 	if len(payload) > 0 {
 		req.Header.Set("Content-Type", "application/json")
@@ -325,10 +327,13 @@ func (c *Client) businessRequest(ctx context.Context, method, session, path stri
 	}
 	env, errEnvelope := ParseEnvelope(raw)
 	if errEnvelope != nil {
-		if upstream, ok := errEnvelope.(*Error); ok && upstream.StatusCode == 0 {
+		if upstream, ok := errEnvelope.(*Error); ok && (resp.StatusCode >= 400 || upstream.StatusCode == 0) {
 			upstream.StatusCode = resp.StatusCode
 		}
 		return nil, errEnvelope
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &Error{StatusCode: resp.StatusCode, Message: http.StatusText(resp.StatusCode)}
 	}
 	return env.Data, nil
 }
@@ -344,8 +349,8 @@ func (c *Client) Probe(ctx context.Context, session string) error {
 		return nil
 	}
 	var upstream *Error
-	if errors.As(err, &upstream) && upstream.Code == AuthErrorCode {
-		return &Error{StatusCode: http.StatusUnauthorized, Code: AuthErrorCode, Message: "session expired; sign in again"}
+	if errors.As(err, &upstream) && (upstream.Code == AuthErrorCode || upstream.Code == SessionErrorCode) {
+		return &Error{StatusCode: http.StatusUnauthorized, Code: upstream.Code, Message: "session expired; sign in again"}
 	}
 	return err
 }

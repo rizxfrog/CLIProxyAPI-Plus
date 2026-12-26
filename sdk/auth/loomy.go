@@ -29,12 +29,8 @@ func (LoomyAuthenticator) Provider() string { return constant.Loomy }
 
 // RefreshLead reports that no proactive refresh is scheduled.
 //
-// Loomy has no refresh endpoint: the session is issued for a fixed 14-day window
-// and only a new login replaces it. Returning nil keeps the auto-refresh loop
-// from probing the same credential forever — a lead would fall due immediately
-// after each successful probe, because a probe cannot advance the expiry. The
-// recorded expiry still makes the selector skip an expired credential, and an
-// explicit refresh request still runs the liveness probe.
+// Loomy has no refresh endpoint. The estimated expiry triggers a liveness
+// probe on demand. A periodic refresh cannot extend the session.
 func (LoomyAuthenticator) RefreshLead() *time.Duration { return nil }
 
 // Login drives the SMS flow and persists the resulting session.

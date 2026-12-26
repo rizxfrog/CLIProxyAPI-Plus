@@ -190,8 +190,8 @@ func TestLoomyExecuteSendsBothAuthHeaders(t *testing.T) {
 	if tokenHeader != "session-xyz" {
 		t.Fatalf("token header = %q", tokenHeader)
 	}
-	if ojson.GetBytes([]byte(body), "stream").Raw != "false" {
-		t.Fatalf("expected non-streaming request: %s", body)
+	if ojson.GetBytes([]byte(body), "stream").Raw != "true" {
+		t.Fatalf("expected streaming upstream request: %s", body)
 	}
 	if got := ojson.GetBytes(resp.Payload, "choices.0.message.content").String(); got != "hello" {
 		t.Fatalf("response content = %q (payload=%s)", got, resp.Payload)
@@ -430,6 +430,8 @@ func TestLoomyErrorDetails(t *testing.T) {
 		code   string
 	}{
 		{200, `{"error":{"code":100002,"message":"expired"}}`, 401, false, "100002"},
+		{200, `{"code":"020002","msg":"expired"}`, 401, false, "020002"},
+		{200, `{"error":{"code":402,"msg":"quota"}}`, 402, false, "quota"},
 		{200, `{"code":100001,"desc":"bad parameter"}`, 400, true, "100001"},
 		{200, `{"error":{"code":429,"message":"limited"}}`, 429, true, "429"},
 		{403, `{"error":{"message":"forbidden"}}`, 403, true, "forbidden"},
@@ -464,5 +466,133 @@ func TestLoomyRejectsTruncatedStream(t *testing.T) {
 	}
 	if !cliproxyauth.IsRequestStopError(err) {
 		t.Fatalf("partial stream: %v", err)
+	}
+}
+
+func TestLoomyEstimatedExpiryThroughManager(t *testing.T) {
+	for _, tc := range []struct {
+		name, probe            string
+		httpStatus, wantStatus int
+	}{
+		{"live", `{"code":"000000","data":{}}`, 200, 200},
+		{"expired", `{"code":"020002","desc":"expired"}`, 200, 401},
+		{"denied", `{"code":"000000","data":{}}`, 403, 403},
+		{"rate limit", "limited", 429, 429},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var probes, chats atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/points/records":
+					probes.Add(1)
+					if r.Method != "GET" || r.Header.Get("token") != "session" || r.Header.Get("Authorization") != "" {
+						t.Error("bad probe")
+					}
+					w.WriteHeader(tc.httpStatus)
+					_, _ = io.WriteString(w, tc.probe)
+				case "/chat/completions":
+					chats.Add(1)
+					_, _ = io.WriteString(w, "data: "+`{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+				default:
+					t.Error("unexpected path")
+				}
+			}))
+			defer server.Close()
+			manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+			manager.RegisterExecutor(NewLoomyExecutor(&config.Config{}))
+			issued := time.Date(2024, 1, 1, 0, 0, 0, 333000000, time.UTC)
+			expired := loomyauth.SessionExpiry(issued).Format(time.RFC3339)
+			a := &cliproxyauth.Auth{ID: t.Name(), Provider: constant.Loomy, Status: cliproxyauth.StatusActive, Metadata: map[string]any{
+				"type": "loomy", "auth_kind": "oauth", "access_token": "session", "base_url": server.URL, "expired": expired, "timestamp": float64(issued.UnixMilli()),
+			}}
+			if _, err := manager.Register(t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+			const model = "loomy-expiry-test"
+			registry.GetGlobalRegistry().RegisterClient(a.ID, constant.Loomy, []*registry.ModelInfo{{ID: model}})
+			defer registry.GetGlobalRegistry().UnregisterClient(a.ID)
+			req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"model":"loomy-expiry-test","messages":[{"role":"user","content":"hi"}]}`)}
+			resp, err := manager.Execute(t.Context(), []string{constant.Loomy}, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI})
+			if probes.Load() != 1 || a.Metadata["expired"] != expired {
+				t.Fatalf("probes=%d, err=%v", probes.Load(), err)
+			}
+			if tc.wantStatus == 200 {
+				if err != nil || chats.Load() != 1 || ojson.GetBytes(resp.Payload, "choices.0.message.content").String() != "ok" {
+					t.Fatalf("chats=%d err=%v response=%s", chats.Load(), err, resp.Payload)
+				}
+			} else {
+				var status interface{ StatusCode() int }
+				if chats.Load() != 0 || !errors.As(err, &status) || status.StatusCode() != tc.wantStatus {
+					t.Fatalf("chats=%d err=%v", chats.Load(), err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoomyOFMChatContract(t *testing.T) {
+	const model = "GLM-5.3-Flash"
+	payload := []byte(`{
+		"model":"alias","messages":[{"role":"system","content":"test"},{"role":"user","content":"hi"}],
+		"temperature":0,"max_completion_tokens":42,"stop":"END","reasoning_effort":"high",
+		"tools":[{"type":"function","function":{"name":"lookup","description":"","parameters":{"type":"object"},"strict":true}}],
+		"stream_options":{"include_usage":true},"metadata":{"key":"value"},"top_p":0.9
+	}`)
+	for _, stream := range []bool{false, true} {
+		ctx := context.WithValue(t.Context(), "cliproxy.roundtripper", roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Header.Get("Accept") != "text/event-stream" || r.Header.Get("Content-Type") != "application/json;charset=utf-8" || r.Header.Get("Traceparent") != "" {
+				t.Error("unexpected chat transport headers")
+			}
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			doc := ojson.ParseBytes(raw)
+			for key, want := range map[string]string{
+				"model": model, "stream": "true", "messages.0.role": "system", "messages.1.content": "hi",
+				"max_tokens": "42", "temperature": "0", "stop.0": "END", "reasoning_effort": "high",
+				"tools.0.type": "function", "tools.0.function.name": "lookup", "tools.0.function.parameters.type": "object",
+			} {
+				if got := doc.Get(key).String(); got != want {
+					t.Errorf("stream=%v %s=%q want %q: %s", stream, key, got, want, raw)
+				}
+			}
+			for _, key := range []string{"stream_options", "metadata", "max_completion_tokens", "top_p", "tools.0.function.description", "tools.0.function.strict"} {
+				if doc.Get(key).Exists() {
+					t.Errorf("unexpected %s", key)
+				}
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + `{"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"))}, nil
+		}))
+		exec := NewLoomyExecutor(&config.Config{})
+		auth := &cliproxyauth.Auth{Provider: constant.Loomy, Metadata: map[string]any{"access_token": "test"}}
+		req := cliproxyexecutor.Request{Model: model, Payload: payload}
+		opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, OriginalRequest: payload, Stream: stream}
+		if stream {
+			result, err := exec.ExecuteStream(ctx, auth, req, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for ch := range result.Chunks {
+				if ch.Err != nil {
+					t.Fatal(ch.Err)
+				}
+			}
+		} else if _, err := exec.Execute(ctx, auth, req, opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestLoomyLegacyImagesAndUnsupportedEffort(t *testing.T) {
+	src := ojson.NewDocString(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"test"},{"type":"image_url","image_url":"data:image/png;base64,AQ=="},{"type":"image_url","image_url":{"url":"https://example.org/image"}}]}],"stop":[],"tools":[],"reasoning_effort":"unknown"}`)
+	doc := helps.LoomyChatBody(src, "provider/DeepSeek-V4-Flash-0731", cliproxyexecutor.Request{})
+	const want = "<image_base64>data:image/png;base64,AA==</image_base64>\ntest\n<image_base64>data:image/png;base64,AQ==</image_base64>"
+	if doc.Get("messages.0.content.0.text").String() != want || doc.Get("messages.0.content.1.type").String() != "image_url" || doc.Get("tools").Exists() || doc.Get("stop").Exists() || doc.Get("reasoning_effort").Exists() {
+		t.Fatal(doc.String())
+	}
+	other := helps.LoomyChatBody(src, "GLM-5.3-Flash", cliproxyexecutor.Request{})
+	if other.Get("messages").Raw != src.Get("messages").Raw || other.Get("reasoning_effort").Exists() {
+		t.Fatal(other.String())
 	}
 }

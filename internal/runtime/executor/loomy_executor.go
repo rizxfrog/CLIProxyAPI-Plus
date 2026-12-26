@@ -104,7 +104,7 @@ func (e *LoomyExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 }
 
 // request builds both wire modes through the same final payload barrier.
-func (e *LoomyExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool, reporter *helps.UsageReporter) (*http.Response, []byte, error) {
+func (e *LoomyExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, reporter *helps.UsageReporter) (*http.Response, []byte, error) {
 	if opts.Alt == "responses/compact" {
 		return nil, nil, statusErr{code: 501, msg: "/responses/compact not supported"}
 	}
@@ -114,16 +114,11 @@ func (e *LoomyExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, re
 		original = req.Payload
 	}
 	from, to := opts.SourceFormat, sdktranslator.FormatOpenAI
-	baseline, translated, changed, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, opts.Headers, e.cfg, from, to, model, original, req.Payload, stream, helps.APIKeyModelIsCompat(req))
+	baseline, translated, changed, err := helps.TranslateRequestPairWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, opts.Headers, e.cfg, from, to, model, original, req.Payload, true, helps.APIKeyModelIsCompat(req))
 	if err != nil {
 		return nil, nil, err
 	}
 	doc := ojson.NewDoc(translated)
-	_ = doc.Set("model", model)
-	_ = doc.Set("stream", stream)
-	if !stream {
-		_ = doc.Delete("stream_options")
-	}
 	if errThinking := helps.ApplyRequestThinkingDoc(doc, req, opts, from.String(), to.String(), e.Identifier(), changed); errThinking != nil {
 		return nil, nil, errThinking
 	}
@@ -131,6 +126,7 @@ func (e *LoomyExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, re
 	if errHeaders := helps.LoomyAttribution(doc, headers); errHeaders != nil {
 		return nil, nil, statusErr{code: 400, msg: errHeaders.Error(), requestScoped: true, requestStop: true}
 	}
+	doc = helps.LoomyChatBody(doc, model, req)
 	helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), model, to.String(), from.String(), "", doc, baseline, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
 	body := doc.Bytes()
 	url := loomyChatURL(auth)
@@ -139,14 +135,21 @@ func (e *LoomyExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, re
 		return nil, nil, errReq
 	}
 	call.Header = headers
-	call.Header.Set("Content-Type", "application/json")
+	call.Header.Set("Content-Type", "application/json;charset=utf-8")
 	call.Header.Set("Accept", "application/json")
 	if doc.Get("stream").Bool() {
 		call.Header.Set("Accept", "text/event-stream")
 	}
-	call.Header.Set("Traceparent", helps.LoomyTraceparent(opts.Headers.Get("Traceparent")))
+	if parent := opts.Headers.Get("Traceparent"); parent != "" {
+		call.Header.Set("Traceparent", helps.LoomyTraceparent(parent))
+	}
 	if errPrepare := e.PrepareRequest(call, auth); errPrepare != nil {
 		return nil, nil, errPrepare
+	}
+	if estimate, ok := auth.LoomySessionEstimate(); ok && !estimate.After(time.Now()) {
+		if errProbe := e.probeSession(ctx, auth); errProbe != nil {
+			return nil, nil, errProbe
+		}
 	}
 	e.recordRequest(ctx, url, call.Header.Clone(), body, auth)
 	client := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
@@ -172,7 +175,7 @@ func (e *LoomyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
-	response, body, err := e.request(ctx, auth, req, opts, false, reporter)
+	response, body, err := e.request(ctx, auth, req, opts, reporter)
 	if err != nil {
 		return resp, err
 	}
@@ -241,7 +244,7 @@ func (e *LoomyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
-	response, body, err := e.request(ctx, auth, req, opts, true, reporter)
+	response, body, err := e.request(ctx, auth, req, opts, reporter)
 	if err != nil {
 		return nil, err
 	}
@@ -364,13 +367,36 @@ func (e *LoomyExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth
 	return cliproxyexecutor.Response{Payload: out}, nil
 }
 
-// Refresh probes the session. Loomy has no refresh endpoint: the session is
-// issued for a fixed 14-day window and only a new login replaces it.
-//
-// A rejected session is reported as an unauthorized error so the manager stops
-// selecting this credential instead of retrying it after every cooldown. A
-// transport failure is propagated unchanged: a network blip must not disable a
-// credential.
+// probeSession checks an estimated deadline without changing the credential.
+func (e *LoomyExecutor) probeSession(ctx context.Context, auth *cliproxyauth.Auth) error {
+	session := loomySession(auth)
+	if session == "" {
+		return statusErr{code: http.StatusUnauthorized, msg: "loomy credential has no session", credentialScoped: true}
+	}
+	client := loomyauth.NewClientWithBaseURLs(e.cfg, auth.ProxyURL, loomyAttribute(auth, "base_url"), "").
+		WithHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	err := client.Probe(ctx, session)
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var upstream *loomyauth.Error
+	if errors.As(err, &upstream) {
+		switch upstream.Code {
+		case loomyauth.AuthErrorCode, loomyauth.SessionErrorCode:
+			return statusErr{code: http.StatusUnauthorized, msg: "loomy session expired; sign in again", credentialScoped: true, requestStop: true}
+		}
+		switch upstream.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+			return statusErr{code: upstream.StatusCode, msg: "loomy: session probe rejected", requestStop: true}
+		}
+	}
+	return err
+}
+
+// Refresh only probes liveness. Loomy does not issue a refresh token.
 func (e *LoomyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
 	log.Debugf("loomy executor: refresh called")
 	if refreshed, handled, errHome := helps.RefreshAuthViaHome(ctx, e.cfg, auth); handled {
@@ -379,20 +405,7 @@ func (e *LoomyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 	if auth == nil {
 		return nil, fmt.Errorf("loomy executor: auth is nil")
 	}
-	session := loomySession(auth)
-	if session == "" {
-		return nil, &cliproxyauth.Error{Code: "unauthorized", Message: "loomy credential has no session", HTTPStatus: http.StatusUnauthorized}
-	}
-	// The credential's base URL is honored so a self-hosted deployment and the
-	// offline suite probe the same origin the chat path uses.
-	client := loomyauth.NewClientWithBaseURLs(e.cfg, auth.ProxyURL, loomyAttribute(auth, "base_url"), "")
-	if errProbe := client.Probe(ctx, session); errProbe != nil {
-		var upstream *loomyauth.Error
-		if errors.As(errProbe, &upstream) && upstream.Code == loomyauth.AuthErrorCode {
-			return nil, &cliproxyauth.Error{Code: "unauthorized", Message: "loomy session expired; sign in again", HTTPStatus: http.StatusUnauthorized}
-		}
-		// Any other failure (transport, business error) must not disable a
-		// credential that may still be usable.
+	if errProbe := e.probeSession(ctx, auth); errProbe != nil {
 		return nil, errProbe
 	}
 	if auth.Metadata == nil {
@@ -491,9 +504,9 @@ func loomyUpstreamError(status int, headers http.Header, body []byte) error {
 	switch {
 	case restricted:
 		status, scoped, stop = http.StatusForbidden, true, true
-	case loomyIsQuotaBody(text):
+	case code == "402" || loomyIsQuotaBody(text):
 		status, scoped = http.StatusPaymentRequired, true
-	case code == loomyauth.AuthErrorCode:
+	case code == loomyauth.AuthErrorCode || code == loomyauth.SessionErrorCode:
 		status, scoped = http.StatusUnauthorized, true
 	case code == loomyauth.BadRequestCode:
 		status, stop = http.StatusBadRequest, true
@@ -517,7 +530,7 @@ func loomyUpstreamError(status int, headers http.Header, body []byte) error {
 
 // loomyIsQuotaBody reports the points-exhaustion rejection.
 func loomyIsQuotaBody(lower string) bool {
-	for _, marker := range []string{"积分不足", "余额不足", "insufficient points", "insufficient balance", "insufficient_credits"} {
+	for _, marker := range []string{"积分不足", "余额不足", "insufficient points", "insufficient balance", "insufficient_credits", "insufficient_points", "insufficient_balance", "insufficient credits"} {
 		if strings.Contains(lower, marker) {
 			return true
 		}

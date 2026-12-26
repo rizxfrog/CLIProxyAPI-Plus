@@ -3,7 +3,28 @@
 Provider key: `loomy`
 状态: 协议已恢复（source-confirmed，来源为本地提供的参考实现与客户端常量）；实现见
 `internal/auth/loomy`、`sdk/auth/loomy.go`、`internal/runtime/executor/loomy_executor.go`。
-**尚未 live 验证**（本次未使用真实账号登录，也未抓取上游流量）。
+Live coverage is recorded per update below. Login was not exercised in the inference checks.
+
+## 2026-12-25 OFM inference worksheet
+
+- Baseline CLIProxyAPI `025d48523`, local `dsh-our-free-model` `781ecae3`
+  (MIT, see `vendor/channel-pack/NOTICE.md`, `LICENSE` and
+  `src/loomy-magpie-license.txt`). Independent Go implementation of the wire contract.
+- Source evidence under `vendor/channel-pack/src/` includes `loomy-adapter.ts`
+  (stream, body, legacy image parts, error codes), `loomy.ts` (chat headers),
+  `openai-compat.ts` (messages) and `loomy-auth.ts` (session probe).
+- OFM accepted a session past the locally estimated date on a live
+  `GLM-5.3-Flash` call. CLIProxyAPI derives that date in `sdk/auth/loomy.go`,
+  and `sdk/cliproxy/auth/scheduler.go` blocks expired tokens before dispatch.
+  Regression tests cover scheduling, both downstream modes and payload precedence.
+- Retain existing login, model catalogue, points accounting, retry policy and
+  canonical thinking pipeline. Never replay explicit restrictions or rate limits.
+
+Live verification used the SDK manager with one isolated credential and retries
+disabled. For each downstream mode, one read-only probe and one chat call returned
+HTTP 200. Both produced the requested text, a stop reason and usage via upstream
+SSE. No login, account rotation, persistent credential changes or service restart
+were involved. Tool and legacy image behavior was verified offline.
 
 ## 2026-12-24 inference update
 
@@ -102,10 +123,12 @@ POST {accountBase}/login/thirdAccount/bind/checkCode {rcode, mcode, msgid, expir
 - **没有 refresh 端点**（**source-confirmed**，`loomy.ts` 模块头明确「没有 refresh 端点」）。
 - 实现口径：`LoomyExecutor.Refresh` 只用一次最廉价的只读请求探测存活
   （`GET /points/records?pageNo=1&pageSize=1&recordType=all`，无副作用、不消耗积分）。
-- 收到业务码 `100002` → 返回 `401 unauthorized`，让管理器停止选号（而非每次冷却后重试）；
+- 收到业务码 `100002` 或 `020002` → 返回 `401 unauthorized`，让管理器停止选号（而非每次冷却后重试）；
   传输失败**不**判死，原样上抛（网络抖动不该让用户重新登录）。
 - `RefreshLead()` 返回 `nil`：探活无法推进固定窗口，注册 lead 会让自动刷新循环每轮立即到期
-  反复探活。真实过期由本地 `expired` 字段驱动选号跳过。
+  反复探活。仅当 Loomy 的 `expired` 等于 `timestamp` 加 14 天（精确到秒）时，按本地估算处理。
+  估算时间到达后，每次聊天前只读探活一次。探活失败会返回错误，不会改写凭据或继续聊天。
+  独立指定的过期时间、JWT 的 `exp` 和已被拒绝的令牌仍由 SDK 校验。
 
 ## 5. 推理 (Inference)
 
@@ -120,7 +143,11 @@ POST {accountBase}/login/thirdAccount/bind/checkCode {rcode, mcode, msgid, expir
 
 ### 5.2 流式
 
-- 按请求选择流式或非流式。非流式同时兼容 JSON 和 SSE；用户 payload 规则最后应用。
+- 默认上游使用 `stream: true`、`Accept: text/event-stream` 和 `Content-Type: application/json;charset=utf-8`。
+  非流式调用由执行器聚合。保留 JSON 响应兼容，用户 payload 规则最后应用。
+- 默认发送模型、消息和流式开关，按需发送 `max_tokens`、`temperature`、`stop`、
+  模型支持的 `reasoning_effort` 和函数工具。显式传入的追踪与会话归因仍可通过请求头传递。
+- 仅旧款 `deepseek-v4-flash` 和 `deepseek-v4-flash-0731` 将内嵌图片转为文本标签。
 - 错误可能出现在 HTTP 200 内：裸信封 `{code, desc}` 或 `data:` 帧含 `error`。
   两者都按失败处理，避免「静默空回答」。
 
@@ -245,9 +272,9 @@ POST {accountBase}/login/thirdAccount/bind/checkCode {rcode, mcode, msgid, expir
    因此没有对外入口。若需要，应在管理面板侧实现（参考实现的弹窗页是它自己的做法）。
 3. **TUI**：TUI 的登录页只支持 URL / 设备码流程（`qwen-web` 的表单登录同样不在其中），
    Loomy 沿用同一先例，未加入 TUI。
-4. **live 验证**：无真实账号，未做 OAuth 登录、真实推理、真实额度读取与冷却恢复验证。
-   `internal/auth/loomy`、执行器、管理端点均为 mock 验证。
-5. **Home 协调**：未提供 CLIProxyAPIHome 源码，凭据刷新/元数据/模型/冷却的协调改动未评估。
+4. **live 验证**：已验证已有会话的探活和推理。未验证真实登录、额度统计和冷却恢复。
+5. **Home 协调**：本地 CLIProxyAPIHome 依赖 CLIProxyAPI v7.2.83，当前 SDK 为 v8。
+   尚未验证 Home 迁移到 v8 后的行为。
 
 ## 10. 验证命令与结果
 
