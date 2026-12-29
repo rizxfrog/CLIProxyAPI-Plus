@@ -305,7 +305,10 @@ or POST JSON fields. POST also accepts `redirect_url` containing the complete
 callback URL. If `provider` is omitted, it is inferred from the pending state;
 an explicit provider must match that state. Poll until the status is `ok` or
 `error`; `wait` means the login is still pending. Callback acceptance alone does
-not mean credential exchange and persistence have completed.
+not mean credential exchange and persistence have completed. For `codex`, `claude`,
+`antigravity`, and `devin` logins (as well as targeted re-logins), a completed
+`/oauth/status` response also reports the persisted credential `auth_id` along
+with `saved`, `adopted`, and recovery status fields.
 
 Providers whose callback lands on a loopback URL or a desktop-app deep link that
 the proxy cannot receive use a dedicated `POST /<provider>-auth-callback` with a

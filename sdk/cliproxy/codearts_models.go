@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"strings"
 	"sync"
 	"time"
@@ -299,11 +300,11 @@ func (s *Service) codeartsModelsForCatalogue(auth *coreauth.Auth, catalogue []*c
 	if value := strings.TrimSpace(auth.Attributes["excluded_models"]); value != "" {
 		excluded = strings.Split(value, ",")
 	}
-	models = applyExcludedModels(models, excluded)
+	models = publication.ApplyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, constant.CodeArts, auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels(constant.CodeArts, models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, constant.CodeArts, auth.AuthKind(), models)
-	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+	return publication.ApplyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
 }
 
 // codeartsCatalogueModelInfo builds the registry entry for one backend model.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"strings"
 	"sync"
 	"time"
@@ -189,11 +190,11 @@ func (s *Service) loomyModelsForCatalogue(auth *coreauth.Auth, catalogue []loomy
 	if value := strings.TrimSpace(auth.Attributes["excluded_models"]); value != "" {
 		excluded = strings.Split(value, ",")
 	}
-	models = applyExcludedModels(models, excluded)
+	models = publication.ApplyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, constant.Loomy, auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels(constant.Loomy, models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, constant.Loomy, auth.AuthKind(), models)
-	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+	return publication.ApplyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
 }
 
 // loomyCatalogueModelInfo builds the registry entry for one catalogue row,

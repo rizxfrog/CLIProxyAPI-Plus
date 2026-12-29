@@ -105,7 +105,6 @@ type reviewedInPlaceByteWrite struct {
 }
 
 var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
-	"sdk/cliproxy/session/identity.go":                              {1, "copies string chunks into private scratch space consumed synchronously by the hash writer"},
 	"internal/auth/codearts/dpop.go":                                {1, "copies into a newly allocated padding buffer before returning it"},
 	"internal/runtime/executor/helps/deepseek_web_pow.go":           {1, "copies into a new local block array, never into the input or a shared JSON buffer"},
 	"internal/kvstore/bolt_store.go":                                {1, "copies into a freshly allocated envelope before publication; no no-copy JSON result can alias the destination"},
@@ -126,6 +125,7 @@ var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 	"internal/pluginstore/auth.go":                                  {1, "zeroes a locally built credential buffer after base64 encoding copied it out"},
 	"sdk/cliproxy/auth/conductor_home.go":                           {1, "shifts creditsCandidateEntry structs inside a local slice to prioritize the session-bound auth; no byte of any JSON payload is rewritten"},
 	"sdk/cliproxy/auth/selector_weighted.go":                        {2, "shifts weightedPoolMember bookkeeping structs when inserting or removing members; no byte of any JSON payload is rewritten"},
+	"sdk/cliproxy/session/identity.go":                              {1, "copies string chunks into a private rootHasher scratch buffer for SHA-256; no JSON result aliases it"},
 }
 
 // TestInPlaceByteWritesAreReviewed keeps the set of in-place byte writes small

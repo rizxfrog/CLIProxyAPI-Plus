@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"strings"
 )
 
@@ -16,7 +17,7 @@ func (s *Service) applyProviderModelOverlay(provider string, models []*ModelInfo
 		models = config.MergeProviderModels(models, provider, overlay, allowAdd)
 		models = config.FilterProviderModels(models, overlay)
 	}
-	return applyExcludedModels(models, excluded)
+	return publication.ApplyExcludedModels(models, excluded)
 }
 
 // Plugins can handle native accounts before the normal provider switch. Preserve

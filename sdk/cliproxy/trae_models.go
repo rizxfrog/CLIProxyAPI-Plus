@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"context"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"strings"
 	"sync"
 	"time"
@@ -242,7 +243,7 @@ func (s *Service) traeModelsForCatalogue(auth *coreauth.Auth, catalogue []traeau
 	models = applyOAuthModelAliasForAuth(cfg, constant.Trae, auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels(constant.Trae, models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, constant.Trae, auth.AuthKind(), models)
-	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+	return publication.ApplyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
 }
 
 func traeCatalogueModels(catalogue []traeauth.Model) []*ModelInfo {

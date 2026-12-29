@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
 	"strings"
 	"sync"
 	"time"
@@ -259,11 +260,11 @@ func (s *Service) xiaohuanxiongModelsForCatalogue(auth *coreauth.Auth, catalogue
 	if value := strings.TrimSpace(auth.Attributes["excluded_models"]); value != "" {
 		excluded = strings.Split(value, ",")
 	}
-	models = applyExcludedModels(models, excluded)
+	models = publication.ApplyExcludedModels(models, excluded)
 	models = applyOAuthModelAliasForAuth(cfg, constant.Xiaohuanxiong, auth.AuthKind(), auth.Attributes, models)
 	models = s.appendPluginModels(constant.Xiaohuanxiong, models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, constant.Xiaohuanxiong, auth.AuthKind(), models)
-	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+	return publication.ApplyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
 }
 
 // xiaohuanxiongCatalogueModelInfo builds the registry entry for one catalogue
