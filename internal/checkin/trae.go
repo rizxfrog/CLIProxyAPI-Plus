@@ -2,9 +2,10 @@ package checkin
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"net/http"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/trae"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -27,7 +28,16 @@ func (traeAdapter) Identity(auth *coreauth.Auth) string {
 	return string(identity)
 }
 func (traeAdapter) RequiredMetadata() []string {
-	return []string{"uid", "account.uid", "auth.uid", "enterprise_id", "enterpriseId", "account.enterpriseId", "auth.enterprise_id", "auth.enterpriseId", "device_id", "deviceId", "auth.device_id", "auth.deviceId", "device_brand", "deviceBrand", "auth.device_brand", "auth.deviceBrand", "device_type", "deviceType", "auth.device_type", "auth.deviceType", "os_version", "osVersion", "auth.os_version", "auth.osVersion", "app_version", "appVersion", "auth.app_version", "auth.appVersion"}
+	return []string{
+		"uid", "account.uid", "auth.uid", "enterprise_id", "enterpriseId", "account.enterpriseId", "auth.enterprise_id", "auth.enterpriseId",
+		"device_id", "deviceId", "auth.device_id", "auth.deviceId",
+		"machine_id", "machineId", "auth.machine_id", "auth.machineId",
+		"device_cpu", "deviceCpu", "auth.device_cpu", "auth.deviceCpu",
+		"device_brand", "deviceBrand", "auth.device_brand", "auth.deviceBrand",
+		"device_type", "deviceType", "auth.device_type", "auth.deviceType",
+		"os_version", "osVersion", "auth.os_version", "auth.osVersion",
+		"app_version", "appVersion", "auth.app_version", "auth.appVersion",
+	}
 }
 func (traeAdapter) CheckIn(ctx context.Context, cfg *config.Config, auth *coreauth.Auth, headers http.Header, _ string) Result {
 	if auth == nil || auth.Provider != "trae" {
@@ -37,11 +47,11 @@ func (traeAdapter) CheckIn(ctx context.Context, cfg *config.Config, auth *coreau
 	if creds.AccessToken == "" {
 		return Result{Outcome: OutcomeBlocked, Message: "credential_unavailable"}
 	}
-	if _, err := trae.CheckinHeaders(creds, headers); err != nil {
-		return Result{Outcome: OutcomeBlocked, Message: "trae_device_id_required"}
-	}
 	client := trae.NewCheckinClient(helps.NewProxyAwareHTTPClient(ctx, cfg, auth, 0))
 	result, err := client.CheckIn(ctx, creds, headers)
+	if errors.Is(err, trae.ErrCheckinDeviceID) {
+		return Result{Outcome: OutcomeBlocked, Message: "trae_device_id_required"}
+	}
 	if err != nil {
 		return Result{Outcome: OutcomeFailed, Message: err.Error()}
 	}

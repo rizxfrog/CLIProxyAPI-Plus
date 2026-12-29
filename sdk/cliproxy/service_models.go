@@ -289,7 +289,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		}
 		models = applyExcludedModels(models, excluded)
 	case constant.Trae:
-		models = registry.GetTraeModels()
+		models = cachedTraeModels(a)
 		if entry := s.resolveConfigTraeKey(a); entry != nil {
 			if len(entry.Models) > 0 {
 				allowCustomModels = false

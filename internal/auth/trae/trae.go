@@ -30,10 +30,8 @@ const (
 
 	// ClientID is the public OAuth client id shipped with the SOLO desktop client.
 	ClientID = "en1oxy7wnw8j9n"
-	// IdeVersion is the desktop IDE version sent in agent headers. It mirrors the
-	// OFM TRAE channel identity: upstream gates newer config_names on the reported
-	// build, and 0.1.52 + 20261124 returns the full CN catalogue.
-	IdeVersion = "0.1.52"
+	// IdeVersion and IdeVersionCode identify the CN build used for model discovery.
+	IdeVersion = "3.4.38"
 
 	// CallbackPath is the loopback path TRAE redirects to after login.
 	CallbackPath = "/authorize"
@@ -301,7 +299,7 @@ func (c *Client) GetUserInfo(ctx context.Context, accessToken string) (uid, nick
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Trae/"+IdeVersion)
+	req.Header.Set("User-Agent", UserAgent)
 	req.Header.Set("X-Cloudide-Token", accessToken)
 	resp, errDo := c.httpClient.Do(req)
 	if errDo != nil {
@@ -340,7 +338,7 @@ func (c *Client) postJSON(ctx context.Context, endpoint string, body []byte) ([]
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", "Trae/"+IdeVersion)
+	req.Header.Set("User-Agent", UserAgent)
 	if req.URL.Path == ExchangeV3Path {
 		req.Header.Set("X-Cloudide-Token", "")
 	}

@@ -15,132 +15,142 @@ import (
 // are normalized to content blocks, assistant tool calls carry function_call,
 // tool schemas serialize parameters to a JSON string, and the route supplies
 // the chat function, raw chat model name and context budget.
-func TraeChatBody(src *ojson.Doc, model string, identity trae.AgentHeaders, headers http.Header, route trae.ModelRoute) (*ojson.Doc, map[string]string, error) {
-	if src == nil {
-		return nil, nil, fmt.Errorf("trae: request body is required")
-	}
-	baseModel, channel, rawModelName := trae.EffectiveRoute(model, route)
-	if baseModel == "" {
-		return nil, nil, fmt.Errorf("trae: model is required")
+func TraeChatBody(src *ojson.Doc, identity trae.AgentHeaders, headers http.Header, route trae.ModelRoute) (*ojson.Doc, error) {
+	if route.ModelID == "" {
+		return nil, fmt.Errorf("trae: model is required")
 	}
 	messages := src.Get("messages").Array()
 	if len(messages) == 0 {
-		return nil, nil, fmt.Errorf("trae: messages are required")
+		return nil, fmt.Errorf("trae: messages are required")
 	}
-	session := traeSessionCandidate(src, messages, headers)
-	conversationID := trae.ConversationID(identity, session)
-
-	turns, errMessages := traeSOLOMessages(messages)
+	turns, errMessages := traeSOLOMessages(messages, route.Multimodal)
 	if errMessages != nil {
-		return nil, nil, errMessages
+		return nil, errMessages
 	}
 	if len(turns) == 0 {
-		return nil, nil, fmt.Errorf("trae: empty conversation")
+		return nil, fmt.Errorf("trae: empty conversation")
 	}
-
-	contextWindow := route.ContextWindow
-	if contextWindow <= 0 || contextWindow > trae.DevContextTokens {
-		contextWindow = trae.DevContextTokens
-	}
-	maxOutput := route.MaxOutputTokens
-	if maxOutput <= 0 || maxOutput > trae.DefaultMaxCompletionTokens {
-		maxOutput = trae.DefaultMaxCompletionTokens
-	}
-	if maxOutput > contextWindow {
-		maxOutput = contextWindow
-	}
-	maxTokens := maxOutput
+	maxTokens := route.MaxOutputTokens
 	for _, key := range []string{"max_completion_tokens", "max_tokens"} {
 		if n := src.Get(key); n.Exists() {
 			if n.Int() <= 0 {
-				return nil, nil, fmt.Errorf("trae: invalid %s", key)
+				return nil, fmt.Errorf("trae: invalid %s", key)
 			}
-			if requested := int(n.Int()); requested < maxTokens {
-				maxTokens = requested
-			}
+			maxTokens = min(maxTokens, int(n.Int()))
 			break
 		}
 	}
-	promptMax := contextWindow - maxTokens
-
-	doc := ojson.NewDocString("{}")
-	set := func(path string, value any) error {
-		return doc.Set(path, value)
+	doc := ojson.NewDocString(`{"stream":true}`)
+	if err := doc.Set("model", route.ModelID); err != nil {
+		return nil, err
 	}
-	if err := set("model", baseModel); err != nil {
-		return nil, nil, err
+	if err := doc.Set("config_name", route.ModelID); err != nil {
+		return nil, err
 	}
-	if err := set("config_name", baseModel); err != nil {
-		return nil, nil, err
+	if err := doc.Set("function", route.Function); err != nil {
+		return nil, err
 	}
-	if err := set("function", channel); err != nil {
-		return nil, nil, err
+	if err := doc.Set("messages", turns); err != nil {
+		return nil, err
 	}
-	if err := set("stream", true); err != nil {
-		return nil, nil, err
+	if err := doc.Set("max_tokens", maxTokens); err != nil {
+		return nil, err
 	}
-	if err := set("messages", turns); err != nil {
-		return nil, nil, err
+	if err := doc.Set("context_window_size", route.ContextWindow); err != nil {
+		return nil, err
 	}
-	if err := set("max_tokens", maxTokens); err != nil {
-		return nil, nil, err
+	if err := doc.Set("prompt_max_tokens", route.ContextWindow-maxTokens); err != nil {
+		return nil, err
 	}
-	if err := set("context_window_size", contextWindow); err != nil {
-		return nil, nil, err
+	if route.MaxMode {
+		if err := doc.SetRaw("model_auto_selection", `{"strategy":"max","fallback_to_advance_model":null,"entitlement_id":null}`); err != nil {
+			return nil, err
+		}
+		if err := doc.Set("model_selection_strategy", "max"); err != nil {
+			return nil, err
+		}
+		if err := doc.Set("mode_type", 1); err != nil {
+			return nil, err
+		}
 	}
-	if err := set("prompt_max_tokens", promptMax); err != nil {
-		return nil, nil, err
-	}
-	if temperature := src.Get("temperature"); temperature.Exists() && temperature.Type == ojson.Number {
-		if err := set("temperature", temperature.Value()); err != nil {
-			return nil, nil, err
+	if temperature := src.Get("temperature"); temperature.Type == ojson.Number {
+		if err := doc.SetRaw("temperature", temperature.Raw); err != nil {
+			return nil, err
 		}
 	}
 	if stop := traeStopValues(src.Get("stop")); len(stop) > 0 {
-		if err := set("stop", stop); err != nil {
-			return nil, nil, err
+		if err := doc.Set("stop", stop); err != nil {
+			return nil, err
 		}
 	}
 	if effort := strings.TrimSpace(src.Get("reasoning_effort").String()); effort != "" {
-		if err := set("reasoning_effort", effort); err != nil {
-			return nil, nil, err
+		if err := doc.Set("reasoning_effort", effort); err != nil {
+			return nil, err
 		}
 	}
-	tools, choice := traeSOLOTools(src)
-	if len(tools) > 0 {
-		if err := set("tools", tools); err != nil {
-			return nil, nil, err
+	if tools, choice := traeSOLOTools(src); len(tools) > 0 {
+		if err := doc.Set("tools", tools); err != nil {
+			return nil, err
 		}
 		if choice != "" {
-			if err := set("tool_choice", choice); err != nil {
-				return nil, nil, err
+			if err := doc.Set("tool_choice", choice); err != nil {
+				return nil, err
 			}
 		}
 	}
-	if conversationID != "" {
-		if err := set("session_id", conversationID); err != nil {
-			return nil, nil, err
+	if id := trae.ConversationID(identity, traeSessionCandidate(src, headers)); id != "" {
+		if err := doc.Set("session_id", id); err != nil {
+			return nil, err
 		}
-		if rawModelName != "" {
-			if err := set("conversation_id", conversationID); err != nil {
-				return nil, nil, err
+		if route.RawModelName != "" {
+			if err := doc.Set("conversation_id", id); err != nil {
+				return nil, err
 			}
 		}
 	}
-	if rawModelName != "" {
-		if err := set("model_name", rawModelName); err != nil {
-			return nil, nil, err
+	if route.RawModelName != "" {
+		if err := doc.Set("model_name", route.RawModelName); err != nil {
+			return nil, err
 		}
-		if err := set("config_source", 1); err != nil {
-			return nil, nil, err
+		if err := doc.Set("config_source", 1); err != nil {
+			return nil, err
 		}
 	}
-	return doc, nil, nil
+	if doc.Len() > trae.MaxRequestBytes {
+		if err := trimTraeImages(doc, turns, trae.MaxRequestBytes); err != nil {
+			return nil, err
+		}
+	}
+	return doc, nil
 }
 
-// traeSessionCandidate picks the downstream session key. The upstream session
-// id is derived from it by the route package.
-func traeSessionCandidate(src *ojson.Doc, messages []ojson.Result, headers http.Header) string {
+// Trim the oldest images before user payload rules. Final size validation
+// after the rules is read-only, including for images inserted by the user.
+func trimTraeImages(doc *ojson.Doc, turns []any, limit int) error {
+	const omitted = `{"type":"text","text":"[image omitted: TRAE request size limit]"}`
+	for i, turn := range turns {
+		parts, _ := turn.(map[string]any)["content"].([]any)
+		for j, part := range parts {
+			block, _ := part.(map[string]any)
+			if block["type"] != "image_url" {
+				continue
+			}
+			path := fmt.Sprintf("messages.%d.content.%d", i, j)
+			if len(doc.Get(path).Raw) <= len(omitted) {
+				continue
+			}
+			if err := doc.SetRaw(path, omitted); err != nil {
+				return err
+			}
+			if doc.Len() <= limit {
+				return nil
+			}
+		}
+	}
+	return nil
+}
+
+func traeSessionCandidate(src *ojson.Doc, headers http.Header) string {
 	session := strings.TrimSpace(src.Get("session_id").String())
 	if session == "" && headers != nil {
 		session = strings.TrimSpace(headers.Get("Session-Id"))
@@ -150,16 +160,6 @@ func traeSessionCandidate(src *ojson.Doc, messages []ojson.Result, headers http.
 	}
 	if session == "" {
 		session = strings.TrimSpace(src.Get("prompt_cache_key").String())
-	}
-	if session == "" {
-		for _, m := range messages {
-			if strings.EqualFold(m.Get("role").String(), "user") {
-				if text := traeFlattenContent(m.Get("content")); text != "" {
-					session = text
-					break
-				}
-			}
-		}
 	}
 	return session
 }
@@ -185,7 +185,7 @@ func traeStopValues(stop ojson.Result) []string {
 // traeSOLOMessages converts OpenAI messages into the SOLO wire format. Tool
 // calls and results are paired: orphan calls or results are dropped because the
 // upstream rejects the whole conversation when pairing is broken.
-func traeSOLOMessages(messages []ojson.Result) ([]any, error) {
+func traeSOLOMessages(messages []ojson.Result, multimodal bool) ([]any, error) {
 	remaining := 10 << 20
 	resultIDs := make(map[string]bool)
 	for _, m := range messages {
@@ -255,7 +255,7 @@ func traeSOLOMessages(messages []ojson.Result) ([]any, error) {
 			}
 			wire = append(wire, map[string]any{"role": "tool", "tool_call_id": id, "content": text})
 		default:
-			content, ok, errContent := traeUserContent(m.Get("content"), &remaining)
+			content, ok, errContent := traeUserContent(m.Get("content"), &remaining, multimodal)
 			if errContent != nil {
 				return nil, errContent
 			}
@@ -414,7 +414,7 @@ func traeFlattenContent(content ojson.Result) string {
 // traeUserContent converts a user message. Images must be inline data URLs;
 // remote URLs are never fetched. A text-only message collapses to a string and
 // the SOLO transform later wraps it into a text block.
-func traeUserContent(content ojson.Result, remaining *int) (any, bool, error) {
+func traeUserContent(content ojson.Result, remaining *int, multimodal bool) (any, bool, error) {
 	if !content.IsArray() {
 		text := traeFlattenContent(content)
 		if text == "" {
@@ -434,6 +434,9 @@ func traeUserContent(content ojson.Result, remaining *int) (any, bool, error) {
 				parts = append(parts, map[string]any{"type": "text", "text": txt})
 			}
 		case "image_url":
+			if !multimodal {
+				return nil, false, fmt.Errorf("trae: model does not advertise image support")
+			}
 			url := part.Get("image_url.url").String()
 			header, data, _ := strings.Cut(url, ",")
 			switch header {

@@ -1,12 +1,17 @@
 package trae
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/ojson"
 )
 
 // cataloguePayload mirrors the live get_detail_param response: config_info_list
@@ -63,9 +68,7 @@ func TestParseDetailParamRejectsGatewayErrorCode(t *testing.T) {
 	}
 }
 
-// TestFetchCatalogueSendsDesktopIdentity pins the request the gateway accepts:
-// GET /api/ide/v1/model_list with the Cloud-IDE-JWT auth triplet and the
-// desktop identification headers.
+// The explicitly requested single-channel catalogue still uses desktop auth.
 func TestFetchCatalogueSendsDesktopIdentity(t *testing.T) {
 	var gotPath, gotMethod, gotBody string
 	var gotHeader http.Header
@@ -190,43 +193,196 @@ func TestParseBatchDetailParamKeepsChatChannels(t *testing.T) {
 	}
 }
 
+const chatCatalogueFixture = `{"function_configs":[{"function":"solo_work_lite","config_info_list":[{"config_name":"glm-5.3","config_switch":true,"usage":"chat_completion"}]}]}`
+
 func TestFetchChatCatalogueUsesBatchEndpoint(t *testing.T) {
-	var gotPath, gotBody string
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotPath = r.URL.Path
-		body, _ := io.ReadAll(r.Body)
-		gotBody = string(body)
-		_, _ = io.WriteString(w, `{"function_configs":[{"function":"solo_work_lite","config_info_list":[{"config_name":"glm-5.3","config_switch":true,"usage":"chat_completion"}]}]}`)
-	}))
-	defer server.Close()
-	result, errFetch := NewModelClient(nil, "").FetchChatCatalogue(t.Context(), server.URL, AgentHeaders{AccessToken: "test"})
-	if errFetch != nil || len(result.Models) != 1 || result.Models[0].ID != "glm-5.3" {
-		t.Fatalf("batch catalogue = %+v %v", result, errFetch)
+	client := NewModelClient(nil, "")
+	client.httpClient.Transport = traeTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Method != http.MethodPost || r.URL.String() != "https://custom.invalid/prefix/api/ide/v1/batch_get_detail_param" {
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		row := ojson.ParseBytes(body)
+		const functions = `["personal_assistant","assistant","solo_agent","solo_agent_lite","solo_coder","solo_agent_remote","solo_work_lite","solo_work_remote","solo_design_lite","solo_design_remote","builder"]`
+		if row.Get("functions").Raw != functions || row.Get("access_type").Raw != "1" ||
+			row.Get("show_custom_model").Exists() || row.Get("current_config_info.is_custom_model").Type != ojson.False {
+			t.Fatalf("unexpected batch payload: %s", body)
+		}
+		checkDesktopRequest(t, r.Header)
+		if r.Header.Get("Accept") != "application/json" || r.Header.Get("X-Plugin-Channel") != "icube-ai" ||
+			r.Header.Get("Referer") != "https://trae-api-cn.mchost.guru/api/ide/v1/batch_get_detail_param" {
+			t.Fatalf("incorrect catalogue headers: %v", r.Header)
+		}
+		var wire bytes.Buffer
+		w := gzip.NewWriter(&wire)
+		if _, err = io.WriteString(w, chatCatalogueFixture); err != nil {
+			t.Fatal(err)
+		}
+		if err = w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Encoding": {"gzip"}}, Body: io.NopCloser(&wire)}, nil
+	})
+	result, err := client.FetchChatCatalogue(t.Context(), " https://custom.invalid/prefix/ ", AgentHeaders{AccessToken: "test"})
+	if err != nil || len(result.Models) != 1 || result.Models[0].ID != "glm-5.3" || string(result.Raw) != chatCatalogueFixture {
+		t.Fatalf("batch catalogue = %+v %v", result, err)
 	}
-	if gotPath != BatchDetailParamPath {
-		t.Fatalf("path = %s, want %s", gotPath, BatchDetailParamPath)
+}
+
+func checkDesktopRequest(t *testing.T, h http.Header) {
+	t.Helper()
+	for k, want := range map[string]string{
+		"Authorization": "Cloud-IDE-JWT test", "X-Ide-Token": "test", "User-Agent": "TraeClient/TTNet",
+		"App-Version": "3.4.38", "X-App-Version": "3.4.38", "X-Ide-Version": "3.4.38",
+		"X-Ide-Version-Code": "20261124", "X-App-Version-Code": "20261124",
+		"Package-Type": "stable_cn", "X-Bridge-Transport": "aha", "X-Harness": "1", "X-Agent-Host-Type": "0",
+		"X-Lgw-Req-Sdk-Type": "3", "X-Lscbd-Aid": "787976", "X-Lscbd-Platform": "windows",
+		"Accept-Encoding": "gzip, deflate, br, zstd", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "cross-site",
+	} {
+		if got := h.Get(k); got != want {
+			t.Errorf("%s = %q, want %q", k, got, want)
+		}
 	}
-	for _, fn := range []string{"solo_work_lite", "solo_agent_remote", "show_custom_model"} {
-		if !strings.Contains(gotBody, fn) {
-			t.Fatalf("batch body missing %s: %s", fn, gotBody)
+	trace := h.Get("X-Custom-Trace-Id")
+	if len(trace) != 32 || !strings.HasPrefix(h.Get("Traceparent"), "00-"+trace+"-") ||
+		h.Get("X-Tt-Trace-Id") != h.Get("Traceparent") || !strings.HasPrefix(h.Get("X-Flow-Traceparent"), "04-"+trace+"-") ||
+		!strings.HasPrefix(h.Get("X-Request-Id"), "req_") {
+		t.Error("expected correlated request trace headers")
+	}
+	for _, key := range []string{"X-Cloudide-Token", "X-Uid", "X-Helios", "X-Medusa", "X-Neptune"} {
+		if _, ok := h[http.CanonicalHeaderKey(key)]; ok {
+			t.Errorf("unexpected %s", key)
 		}
 	}
 }
 
-func TestFetchChatCatalogueFallsBackToDetailParam(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case BatchDetailParamPath:
-			w.WriteHeader(http.StatusBadGateway)
-		case DetailParamPath:
-			_, _ = io.WriteString(w, `{"code":0,"config_info_list":[{"config_name":"glm-5.3","config_switch":true}]}`)
-		default:
-			t.Errorf("unexpected path %s", r.URL.Path)
-		}
-	}))
-	defer server.Close()
-	result, errFetch := NewModelClient(nil, "").FetchChatCatalogue(t.Context(), server.URL, AgentHeaders{AccessToken: "test"})
-	if errFetch != nil || len(result.Models) != 1 || result.Models[0].ID != "glm-5.3" {
-		t.Fatalf("fallback catalogue = %+v %v", result, errFetch)
+func TestRawChatSharesCatalogueBuild(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, RawChatPath, nil)
+	ApplyRawChatHeaders(r, AgentHeaders{AccessToken: "test"}, "solo_agent_remote")
+	checkDesktopRequest(t, r.Header)
+	if r.Header.Get("Accept") != "text/event-stream" || r.Header.Get("X-Plugin-Channel") != "desktop" ||
+		r.Header.Get("Referer") != "https://www.trae.cn/" || r.Header.Get("X-App-Function") != "solo_agent_remote" ||
+		r.Header.Get("X-Ide-Function") != "solo_agent_remote" {
+		t.Fatalf("incorrect raw-chat headers: %v", r.Header)
+	}
+}
+
+func TestFetchChatCatalogueHostFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, base string
+		status     int
+	}{
+		{"network", "", 0},
+		{"server", AgentHost + "/", http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewModelClient(nil, "")
+			var calls int
+			var firstRequestID string
+			client.httpClient.Transport = traeTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					if r.URL.String() != "https://api5-normal.mchost.guru"+BatchDetailParamPath {
+						t.Fatalf("unexpected first endpoint %s", r.URL)
+					}
+					firstRequestID = r.Header.Get("X-Request-Id")
+					if tc.status == 0 {
+						return nil, errors.New("network unavailable")
+					}
+					return &http.Response{StatusCode: tc.status, Body: http.NoBody}, nil
+				}
+				if calls != 2 || r.URL.String() != AgentHost+BatchDetailParamPath || r.Header.Get("X-Request-Id") == firstRequestID {
+					t.Fatalf("unexpected retry #%d: %s", calls, r.URL)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(chatCatalogueFixture))}, nil
+			})
+			got, err := client.FetchChatCatalogue(t.Context(), tc.base, AgentHeaders{AccessToken: "test"})
+			if err != nil || calls != 2 || len(got.Models) != 1 || got.Models[0].ID != "glm-5.3" {
+				t.Fatalf("calls=%d, result=%+v, err=%v", calls, got, err)
+			}
+		})
+	}
+}
+
+func TestFetchChatCatalogueDoesNotMaskDenials(t *testing.T) {
+	for _, tc := range []struct {
+		name, base, body string
+		status           int
+	}{
+		{"unauthorized", "", "", 401},
+		{"forbidden", "", "", 403},
+		{"rate_limited", AgentHost, "", 429},
+		{"edge_blocked", "", "", 444},
+		{"custom_server_error", "https://custom.invalid", "", 503},
+		{"denied_envelope", "", `{"code":4011,"function_configs":[]}`, 200},
+		{"malformed", "", "{", 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewModelClient(nil, "")
+			calls := 0
+			client.httpClient.Transport = traeTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls > 1 || r.URL.Path != BatchDetailParamPath {
+					t.Fatalf("unexpected fallback to %s", r.URL)
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})
+			_, err := client.FetchChatCatalogue(t.Context(), tc.base, AgentHeaders{AccessToken: "test"})
+			if calls != 1 || err == nil {
+				t.Fatalf("calls=%d, err=%v", calls, err)
+			}
+			var status interface{ StatusCode() int }
+			if tc.status >= 400 && (!errors.As(err, &status) || status.StatusCode() != tc.status) {
+				t.Fatalf("lost upstream status: %v", err)
+			}
+		})
+	}
+}
+
+func TestFetchChatCatalogueStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := NewModelClient(nil, "")
+	calls := 0
+	client.httpClient.Transport = traeTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		cancel()
+		return nil, r.Context().Err()
+	})
+	_, err := client.FetchChatCatalogue(ctx, "", AgentHeaders{AccessToken: "test"})
+	if calls != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("calls=%d, err=%v", calls, err)
+	}
+}
+
+func TestDesktopBodyLimitAppliesAfterDecoding(t *testing.T) {
+	var wire bytes.Buffer
+	w := gzip.NewWriter(&wire)
+	if _, err := io.WriteString(w, strings.Repeat(" ", 256)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resp := &http.Response{Header: http.Header{"Content-Encoding": {"gzip"}}, Body: io.NopCloser(&wire)}
+	if _, err := readDesktopBody(resp, 64); err == nil {
+		t.Fatal("accepted decoded body exceeding limit")
+	}
+}
+
+func TestFetchChatCataloguePreservesExplicitEmpty(t *testing.T) {
+	client := NewModelClient(nil, "")
+	const empty = `{"function_configs":[{"function":"solo_work_lite","config_info_list":[]}]}`
+	calls := 0
+	client.httpClient.Transport = traeTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(empty))}, nil
+	})
+	got, err := client.FetchChatCatalogue(t.Context(), "", AgentHeaders{AccessToken: "test"})
+	if err != nil || calls != 1 || len(got.Models) != 0 || string(got.Raw) != empty {
+		t.Fatalf("calls=%d, result=%+v, err=%v", calls, got, err)
 	}
 }

@@ -1809,18 +1809,19 @@ plugins:
 # logged-in desktop client (or use the login.sh flow from traework2api) and paste
 # it as api-key. Set refresh-token to enable automatic ExchangeToken rotation.
 #
-# The model list is fetched live from the SOLO gateway
-# (GET /api/ide/v1/model_list) with this credential and refreshed every 3 hours.
+# The account catalogue is refreshed every 3 hours via POST /api/ide/v1/batch_get_detail_param.
+# Set DSH_TRAE_MAX_MODE=1 to opt in to larger windows explicitly available to this account.
+# DSH_TRAE_MAX_MODELS optionally restricts Max to comma-separated upstream model IDs.
 # The built-in catalog is only a fallback until the first fetch succeeds, so
 # `models` below is not required.
 # trae-api-key:
 #   - api-key: "YOUR_CLOUD_IDE_JWT"
 #     refresh-token: "YOUR_REFRESH_TOKEN" # optional: enables automatic token rotation
-#     uid: "3273661518457721"            # optional: sent as X-Uid
+#     uid: "3273661518457721"            # optional: stable account identity
 #     machine-id: "hex32"                 # optional: sent as X-Machine-Id
 #     device-id: "hex32"                  # optional: sent as X-Device-Id
 #     api-host: "https://api.trae.com.cn" # optional: ExchangeToken / GetUserInfo host
-#     base-url: "https://trae-api-cn.mchost.guru" # optional: SOLO agent gateway
+#     base-url: "https://trae-api-cn.mchost.guru" # optional: override both chat and catalogue hosts
 #     weight: 1
 #     prefix: "trae"                      # optional: require trae/glm-5.3
 #     models:

@@ -1,10 +1,13 @@
 package trae
 
 import (
+	"io"
+	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 )
 
@@ -69,6 +72,40 @@ func TestBuildLoginURLGeneratesDesktopIdentity(t *testing.T) {
 	}
 	if strings.TrimSpace(login.State) == "" {
 		t.Fatal("state should not be empty")
+	}
+}
+
+func TestLegacyOAuthUsesCNClientIdentity(t *testing.T) {
+	client := NewClient(nil)
+	client.httpClient.Transport = traeTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Header.Get("User-Agent") != "TraeClient/TTNet" || req.Header.Get("Authorization") != "" {
+			t.Fatalf("unexpected OAuth headers: %v", req.Header)
+		}
+		var response string
+		switch req.URL.Path {
+		case "/cloudide/api/v3/trae/oauth/ExchangeToken":
+			if _, ok := req.Header["X-Cloudide-Token"]; ok {
+				t.Fatal("unbound exchange must not include a Cloudide token")
+			}
+			response = `{"Result":{"Token":"access","RefreshToken":"new-refresh","TokenExpireAt":1900000000000}}`
+		case "/cloudide/api/v3/trae/GetUserInfo":
+			body, err := io.ReadAll(req.Body)
+			if err != nil || ojson.ParseBytes(body).Get("IDEVersion").String() != "3.4.38" || req.Header.Get("X-Cloudide-Token") != "access" {
+				t.Fatalf("incorrect account request: %s, %v", body, err)
+			}
+			response = `{"Result":{"UserID":"42"}}`
+		default:
+			t.Fatalf("unexpected OAuth endpoint: %s", req.URL)
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(response))}, nil
+	})
+	token, err := client.ExchangeToken(t.Context(), "refresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uid, _, _, err := client.GetUserInfo(t.Context(), token.AccessToken)
+	if err != nil || uid != "42" {
+		t.Fatalf("account lookup: %q, %v", uid, err)
 	}
 }
 

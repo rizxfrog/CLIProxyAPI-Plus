@@ -7518,6 +7518,18 @@
       ]
     },
     {
+      "id": "deepseek-v4.1-flash-1214",
+      "object": "model",
+      "created": 1767225600,
+      "owned_by": "trae",
+      "type": "trae",
+      "display_name": "DeepSeek-V4.1-Flash-1214",
+      "context_length": 200000,
+      "max_completion_tokens": 32000,
+      "supportedInputModalities": ["text"],
+      "supportedOutputModalities": ["text"]
+    },
+    {
       "id": "deepseek-v4.1-flash",
       "object": "model",
       "created": 1767225600,

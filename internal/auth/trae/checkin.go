@@ -1,21 +1,29 @@
 package trae
 
 import (
+	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
-	log "github.com/sirupsen/logrus"
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 )
 
-const checkinHost = "https://api.trae.cn"
+const (
+	checkinHost       = "https://api.trae.cn"
+	checkinStatusPath = "/trae/api/v2/ug/checkin_credits/status"
+	checkinBody       = `{"req_source":1}`
+	marketClient      = "VSCode 1.107.1"
+)
+
+// ErrCheckinDeviceID means the account has no registered numeric device ID.
+var ErrCheckinDeviceID = errors.New("trae: registered numeric device ID required")
 
 // CheckinCredentials reuses existing lawful device and account metadata.
 type CheckinCredentials struct {
@@ -23,6 +31,8 @@ type CheckinCredentials struct {
 	UID          string
 	EnterpriseID string
 	DeviceID     string
+	MachineID    string
+	DeviceCPU    string
 	DeviceBrand  string
 	DeviceType   string
 	OSVersion    string
@@ -38,17 +48,19 @@ func CheckinCredentialsFromMetadata(metadata map[string]any, attributes map[stri
 		UID:          checkinFirst(checkinText(metadata, "uid"), checkinText(account, "uid"), checkinText(nested, "uid"), attributes["uid"]),
 		EnterpriseID: checkinFirst(checkinText(metadata, "enterprise_id", "enterpriseId"), checkinText(account, "enterpriseId"), checkinText(nested, "enterprise_id", "enterpriseId"), attributes["enterprise_id"]),
 		DeviceID:     checkinFirst(checkinText(metadata, "device_id", "deviceId"), checkinText(nested, "device_id", "deviceId"), attributes["device_id"]),
+		MachineID:    checkinFirst(checkinText(metadata, "machine_id", "machineId"), checkinText(nested, "machine_id", "machineId"), attributes["machine_id"]),
+		DeviceCPU:    checkinFirst(checkinText(metadata, "device_cpu", "deviceCpu"), checkinText(nested, "device_cpu", "deviceCpu")),
 		DeviceBrand:  checkinFirst(checkinText(metadata, "device_brand", "deviceBrand"), checkinText(nested, "device_brand", "deviceBrand")),
 		DeviceType:   checkinFirst(checkinText(metadata, "device_type", "deviceType"), checkinText(nested, "device_type", "deviceType")),
 		OSVersion:    checkinFirst(checkinText(metadata, "os_version", "osVersion"), checkinText(nested, "os_version", "osVersion")),
-		AppVersion:   checkinFirst(checkinText(metadata, "app_version", "appVersion"), checkinText(nested, "app_version", "appVersion"), "0.1.62"),
+		AppVersion:   checkinFirst(checkinText(metadata, "app_version", "appVersion"), checkinText(nested, "app_version", "appVersion"), IdeVersion),
 	}
 	if creds.UID == "" {
 		parts := strings.Split(creds.AccessToken, ".")
 		if len(parts) == 3 {
 			if raw, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "=")); err == nil {
 				var claims map[string]any
-				decoder := json.NewDecoder(strings.NewReader(string(raw)))
+				decoder := json.NewDecoder(bytes.NewReader(raw))
 				decoder.UseNumber()
 				if decoder.Decode(&claims) == nil {
 					creds.UID = checkinText(claims, "uid", "user_id", "sub")
@@ -88,10 +100,19 @@ func checkinText(values map[string]any, keys ...string) string {
 
 // CheckinHeaders applies ordinary business overrides before checking device identity.
 func CheckinHeaders(creds CheckinCredentials, custom http.Header) (http.Header, error) {
+	if strings.TrimSpace(creds.AccessToken) == "" {
+		return nil, errors.New("trae: missing access token")
+	}
 	h := http.Header{"Accept": {"application/json"}, "Content-Type": {"application/json"}}
+	applyCNHeaders(h, checkinFirst(creds.AppVersion, IdeVersion))
+	h.Set("Accept-Language", "zh-CN")
+	h.Set("User-Agent", marketClient+" (Trae CN)")
+	h.Set("X-Market-Client-Id", marketClient)
+	// Reuse only registered device identifiers. A check-in must never rotate a
+	// device or manufacture a desktop session after a denial.
 	for key, value := range map[string]string{
-		"X-Device-Id": creds.DeviceID, "X-Device-Brand": creds.DeviceBrand,
-		"X-Device-Type": creds.DeviceType, "X-Os-Version": creds.OSVersion, "X-App-Version": creds.AppVersion,
+		"X-Device-Id": creds.DeviceID, "X-Machine-Id": creds.MachineID, "X-Device-Cpu": creds.DeviceCPU,
+		"X-Device-Brand": creds.DeviceBrand, "X-Device-Type": creds.DeviceType, "X-Os-Version": creds.OSVersion,
 	} {
 		if value != "" {
 			h.Set(key, value)
@@ -100,19 +121,12 @@ func CheckinHeaders(creds CheckinCredentials, custom http.Header) (http.Header, 
 	for key, values := range custom {
 		h[http.CanonicalHeaderKey(key)] = append([]string(nil), values...)
 	}
-	h.Set("Authorization", "Cloud-IDE-JWT "+creds.AccessToken)
-	if creds.AccessToken == "" {
-		return nil, errors.New("trae: missing access token")
-	}
+	h.Set("Authorization", "Cloud-IDE-JWT "+strings.TrimSpace(creds.AccessToken))
 	did := strings.TrimSpace(h.Get("X-Device-Id"))
-	if len(did) < 12 || len(did) > 20 {
-		return nil, errors.New("trae: registered numeric device ID required")
+	if len(did) < 12 || len(did) > 20 || strings.Trim(did, "0123456789") != "" {
+		return nil, ErrCheckinDeviceID
 	}
-	for _, char := range did {
-		if char < '0' || char > '9' {
-			return nil, errors.New("trae: registered numeric device ID required")
-		}
-	}
+	h.Set("X-Device-Id", did)
 	return h, nil
 }
 
@@ -142,111 +156,107 @@ func (c *CheckinClient) CheckIn(ctx context.Context, creds CheckinCredentials, c
 	if err != nil {
 		return CheckinResult{}, err
 	}
-	status, err := c.post(ctx, "/trae/api/v2/ug/checkin_credits/status", "{}", headers)
+	status, err := c.post(ctx, checkinStatusPath, checkinBody, headers)
 	if err != nil {
 		return CheckinResult{}, err
 	}
-	if err = status.accept(0); err != nil {
-		return CheckinResult{}, err
-	}
-	data := status.data()
-	if data.Enable == nil || data.CheckedIn == nil {
-		return CheckinResult{}, errors.New("trae: status missing enable or checked_in")
-	}
-	if *data.CheckedIn {
-		return CheckinResult{AlreadyDone: true}, nil
-	}
-	if !*data.Enable {
+	if status.Get("enable").Type == ojson.False {
 		return CheckinResult{Unavailable: true}, nil
 	}
-	claim, err := c.post(ctx, "/trae/api/v2/ug/checkin_credits/claim", "{}", headers)
+	checked := status.Get("checked_in").Type
+	if status.Get("enable").Type != ojson.True || (checked != ojson.True && checked != ojson.False) {
+		return CheckinResult{}, errors.New("trae: status missing enable or checked_in")
+	}
+	if checked == ojson.True {
+		return CheckinResult{AlreadyDone: true}, nil
+	}
+	if _, err = c.post(ctx, "/trae/api/v2/ug/checkin_credits/claim", checkinBody, headers); err != nil {
+		return CheckinResult{}, err
+	}
+	verified, err := c.post(ctx, checkinStatusPath, checkinBody, headers)
 	if err != nil {
 		return CheckinResult{}, err
 	}
-	if err = claim.accept(0, 9095); err != nil {
-		return CheckinResult{}, err
+	if verified.Get("enable").Type == ojson.False {
+		return CheckinResult{Unavailable: true}, nil
 	}
-	verified, statusErr := c.post(ctx, "/trae/api/v2/ug/checkin_credits/status", "{}", headers)
-	if statusErr == nil && verified.accept(0) == nil && verified.data().CheckedIn != nil && *verified.data().CheckedIn {
-		return CheckinResult{AlreadyDone: claim.Code != nil && *claim.Code == 9095}, nil
+	if verified.Get("checked_in").Type == ojson.True {
+		return CheckinResult{}, nil
 	}
-	usage, err := c.post(ctx, "/trae/api/v2/pay/ide_user_ent_usage", `{"require_usage":true,"req_source":2}`, headers)
-	if err != nil {
-		return CheckinResult{}, err
-	}
-	if err = usage.accept(0); err != nil {
-		return CheckinResult{}, err
-	}
-	// Entitlement identifiers use the upstream Beijing calendar, not scheduler TZ.
-	day := c.now().In(time.FixedZone("Asia/Shanghai", 8*60*60))
+	// A successful but not yet updated status may still have a matching grant.
+	// Never use a grant to override a rejected claim or verification request.
 	if creds.UID == "" {
 		return CheckinResult{}, errors.New("trae: missing account identity for entitlement verification")
 	}
+	usage, err := c.post(ctx, "/trae/api/v2/pay/ide_user_ent_usage", `{"require_usage":true,"req_source":1}`, headers)
+	if err != nil {
+		return CheckinResult{}, err
+	}
+	day := c.now().In(time.FixedZone("Asia/Shanghai", 8*60*60))
 	expected := "checkin_" + day.Format("20060102") + "_" + creds.UID
-	for _, pack := range usage.data().Packs {
-		if pack.Base.ID == expected {
-			return CheckinResult{AlreadyDone: claim.Code != nil && *claim.Code == 9095, Date: day.Format("2006-01-02")}, nil
+	for _, pack := range usage.Get("user_entitlement_pack_list").Array() {
+		if pack.Get("entitlement_base_info.entitlement_id").String() == expected {
+			return CheckinResult{Date: day.Format("2006-01-02")}, nil
 		}
 	}
 	return CheckinResult{}, errors.New("trae: claim not confirmed by today's status or entitlement")
 }
 
-type checkinData struct {
-	Enable    *bool `json:"enable"`
-	CheckedIn *bool `json:"checked_in"`
-	Packs     []struct {
-		Base struct {
-			ID string `json:"entitlement_id"`
-		} `json:"entitlement_base_info"`
-	} `json:"user_entitlement_pack_list"`
-}
-
-type checkinPayload struct {
-	Code *int         `json:"code"`
-	Data *checkinData `json:"data"`
-	checkinData
-}
-
-func (p checkinPayload) data() checkinData {
-	if p.Data != nil {
-		return *p.Data
-	}
-	return p.checkinData
-}
-func (p checkinPayload) accept(codes ...int) error {
-	// Some verified desktop responses omit code; completion still requires explicit evidence.
-	if p.Code == nil {
-		return nil
-	}
-	for _, code := range codes {
-		if *p.Code == code {
-			return nil
+// checkinError accepts omitted success codes, but never ignores explicit
+// denials in an otherwise successful envelope. Do not expose upstream messages.
+func checkinError(row ojson.Result) error {
+	for _, key := range []string{"ResponseMetadata.Error.Code", "ResponseMetadata.Error.code", "error.code", "error.Code", "code", "Code"} {
+		value := row.Get(key)
+		if !value.Exists() {
+			continue
+		}
+		code, err := strconv.Atoi(strings.TrimSpace(value.String()))
+		if err != nil {
+			return errors.New("trae: invalid checkin code")
+		}
+		if code != 0 {
+			return fmt.Errorf("trae: checkin rejected (code %d)", code)
 		}
 	}
-	return fmt.Errorf("trae: checkin rejected (code %d)", *p.Code)
+	for _, key := range []string{"message", "msg", "Message"} {
+		if strings.Contains(strings.ToLower(row.Get(key).String()), "not able to authenticate you") {
+			return errors.New("trae: checkin authentication rejected")
+		}
+	}
+	if gatewayRejected(row) {
+		return errors.New("trae: checkin rejected")
+	}
+	return nil
 }
 
-func (c *CheckinClient) post(ctx context.Context, path, body string, headers http.Header) (checkinPayload, error) {
-	var payload checkinPayload
+func (c *CheckinClient) post(ctx context.Context, path, body string, headers http.Header) (ojson.Result, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, checkinHost+path, strings.NewReader(body))
 	if err != nil {
-		return payload, errors.New("trae: invalid checkin request")
+		return ojson.Result{}, errors.New("trae: invalid checkin request")
 	}
 	req.Header = headers.Clone()
+	applyTraceHeaders(req.Header, false)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return payload, errors.New("trae: checkin transport failed")
+		return ojson.Result{}, errors.New("trae: checkin transport failed")
 	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Warn("trae: close checkin response failed")
-		}
-	}()
 	if resp.StatusCode != http.StatusOK {
-		return payload, fmt.Errorf("trae: checkin HTTP %d", resp.StatusCode)
+		closeDesktopBody(resp.Body)
+		return ojson.Result{}, fmt.Errorf("trae: checkin HTTP %d", resp.StatusCode)
 	}
-	if err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
-		return payload, errors.New("trae: invalid checkin response")
+	raw, err := readDesktopBody(resp, 1<<20)
+	if err != nil || !ojson.ValidBytes(raw) {
+		return ojson.Result{}, errors.New("trae: invalid checkin response")
 	}
-	return payload, nil
+	row := ojson.ParseBytes(raw)
+	if !row.IsObject() {
+		return ojson.Result{}, errors.New("trae: invalid checkin response")
+	}
+	if err = checkinError(row); err != nil {
+		return ojson.Result{}, err
+	}
+	if data := row.Get("data"); data.IsObject() {
+		return data, checkinError(data)
+	}
+	return row, nil
 }

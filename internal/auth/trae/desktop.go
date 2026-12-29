@@ -59,15 +59,3 @@ func seededDigits(n int, seed, salt string) string {
 	}
 	return out.String()
 }
-
-// ChatRoute returns the fallback chat function for known CN models when the
-// account catalogue is unavailable. A catalogue entry alone is not proof of
-// support for an arbitrary agent protocol.
-func ChatRoute(model string) string {
-	switch strings.ToLower(model) {
-	case "doubao-seed-code", "qwen3.8-flash", "deepseek-v4.1-flash-1214":
-		return "solo_agent_remote"
-	default:
-		return FunctionSoloWorkLite
-	}
-}

@@ -1,5 +1,7 @@
 # Trae (SOLO CN) — 模型列表接口逆向分析
 
+> 历史记录（2026-11-10）。下文的静态目录结论已过时；当前版本按账号拉取批量目录，详见 [TRAE SOLO CN](trae-integration.md)。
+
 来源：
 - 安装包 `reversewk/trae/TRAE_CN-Setup-x64.exe`（Inno Setup，v3.4.17，chess 2026-02-12 构建）
 - 内含 `app.asar`（JS 主进程 + 渲染层）与 `icube_server_rs`（Rust 内核）

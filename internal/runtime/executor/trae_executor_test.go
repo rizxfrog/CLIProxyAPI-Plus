@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -41,7 +42,7 @@ func TestTraeSSEDoneEmitsRawJSONOnly(t *testing.T) {
 
 func TestTraeNormalizeMessagesMapsDeveloperToSystem(t *testing.T) {
 	body := []byte(`{"model":"glm-5.2","messages":[{"role":"developer","content":"Use the tool."}]}`)
-	doc, _, errBuild := helps.TraeChatBody(ojson.NewDoc(body), "glm-5.2", traeauth.AgentHeaders{UID: "1"}, nil, traeauth.ModelRoute{})
+	doc, errBuild := helps.TraeChatBody(ojson.NewDoc(body), traeauth.AgentHeaders{UID: "1"}, nil, traeauth.Model{ID: "glm-5.2", Function: "solo_work_lite"}.Route())
 	if errBuild != nil {
 		t.Fatal(errBuild)
 	}
@@ -255,8 +256,8 @@ func TestTraePayloadBoundaryAndTools(t *testing.T) {
 					if r.URL.Path != TraeChatPath || doc.Get("config_name").String() != model {
 						t.Errorf("request %s", raw)
 					}
-					if model == "deepseek-v4.1-flash-1214" && doc.Get("function").String() != "solo_agent_remote" {
-						t.Errorf("agent channel %s", raw)
+					if doc.Get("function").String() != "solo_work_lite" || doc.Get("model_name").Exists() {
+						t.Errorf("unexpected route without catalogue: %s", raw)
 					}
 					// SOLO wants tool parameters serialized as a string and tool
 					// calls renamed to function_call.
@@ -305,29 +306,112 @@ func TestTraeRefreshUsesOAuthHost(t *testing.T) {
 }
 
 func TestTraeSessionAndInlineImages(t *testing.T) {
+	t.Setenv("DSH_TRAE_MAX_COMPLETION_TOKENS", "")
 	src := ojson.NewDocString(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]}]}`)
 	headers := http.Header{"Session-Id": []string{"shared"}}
 	build := func(account traeauth.AgentHeaders, route traeauth.ModelRoute) *ojson.Doc {
-		doc, _, err := helps.TraeChatBody(src, "glm-5.3", account, headers, route)
+		doc, err := helps.TraeChatBody(src, account, headers, route)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return doc
 	}
-	first, second, other := build(traeauth.AgentHeaders{UID: "a"}, traeauth.ModelRoute{}), build(traeauth.AgentHeaders{UID: "a"}, traeauth.ModelRoute{}), build(traeauth.AgentHeaders{UID: "b"}, traeauth.ModelRoute{})
+	regular := traeauth.Model{ID: "glm-5.3", Function: "solo_work_lite", Multimodal: true}.Route()
+	first, second, other := build(traeauth.AgentHeaders{UID: "a"}, regular), build(traeauth.AgentHeaders{UID: "a"}, regular), build(traeauth.AgentHeaders{UID: "b"}, regular)
 	if first.Get("session_id").String() == "" || first.Get("session_id").String() != second.Get("session_id").String() || first.Get("session_id").String() == other.Get("session_id").String() {
 		t.Fatal("invalid session isolation")
 	}
 	if first.Get("messages.0.content.0.image_url.url").String() != "data:image/png;base64,YWJj" {
 		t.Fatal("missing image")
 	}
-	raw := build(traeauth.AgentHeaders{UID: "a"}, traeauth.ModelRoute{Function: "solo_agent_remote", RawModelName: "glm-5.3__dev", ContextWindow: 128000, MaxOutputTokens: 65536})
+	raw := build(traeauth.AgentHeaders{UID: "a"}, traeauth.Model{ID: "glm-5.3", Function: "solo_agent_remote", RawModelName: "glm-5.3__dev", ContextLimit: 128000, MaxTokens: 65536, Multimodal: true}.Route())
 	if raw.Get("model_name").String() != "glm-5.3__dev" || raw.Get("config_source").Int() != 1 || raw.Get("conversation_id").String() == "" || raw.Get("context_window_size").Int() != 128000 || raw.Get("max_tokens").Int() != 32000 {
 		t.Fatalf("raw route %s", raw)
 	}
 	_ = src.Set("messages.0.content.0.image_url.url", "https://example.invalid/image.png")
-	if _, _, err := helps.TraeChatBody(src, "glm-5.3", traeauth.AgentHeaders{UID: "a"}, nil, traeauth.ModelRoute{}); err == nil {
+	if _, err := helps.TraeChatBody(src, traeauth.AgentHeaders{UID: "a"}, nil, regular); err == nil {
 		t.Fatal("remote image accepted")
+	}
+}
+
+func TestTraeCatalogueDispatch(t *testing.T) {
+	const model = "deepseek-v4.1-flash-1214"
+	t.Setenv("DSH_TRAE_MAX_COMPLETION_TOKENS", "")
+	t.Setenv("DSH_TRAE_AGENT_V3", "1")
+	t.Setenv("DSH_TRAE_REMOTE_SESSION", "1")
+	for _, tc := range []struct {
+		channel, detail string
+		max, raw        bool
+	}{
+		{"solo_agent", "m__dev", false, true}, {"solo_work_lite", "m__max", true, true},
+		{"code_review_summary", "m__dev", false, false}, {"solo_agent_remote", "", false, false},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprint(tc.channel, stream), func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					data, _ := io.ReadAll(r.Body)
+					doc := ojson.NewDoc(data)
+					if r.Header.Get("X-Ide-Version") != "3.4.38" || doc.Get("config_name").String() != model || doc.Get("function").String() != tc.channel || !doc.Get("stream").Bool() {
+						t.Errorf("wrong wire %s", data)
+					}
+					if tc.raw {
+						if r.URL.Path != traeauth.RawChatPath || doc.Get("model_name").String() != tc.detail || r.Header.Get("X-App-Function") != tc.channel || doc.Get("config_source").Int() != 1 {
+							t.Errorf("wrong RAW %s %s", r.URL.Path, data)
+						}
+					} else if r.URL.Path != TraeChatPath || doc.Get("model_name").Exists() || doc.Get("conversation_id").Exists() || doc.Get("config_source").Exists() {
+						t.Errorf("wrong SOLO %s %s", r.URL.Path, data)
+					}
+					if tc.max {
+						if doc.Get("model_auto_selection.strategy").String() != "max" || doc.Get("mode_type").Int() != 1 || doc.Get("context_window_size").Int() != 1000000 || doc.Get("prompt_max_tokens").Int() != 936000 {
+							t.Errorf("Max budget mismatch: %s", data)
+						}
+					} else if doc.Get("mode_type").Exists() || doc.Get("context_window_size").Int() != 200000 || doc.Get("prompt_max_tokens").Int() != 168000 {
+						t.Errorf("Dev budget mismatch: %s", data)
+					}
+					if doc.Get("max_tokens").Int() != 1234 || doc.Get("session_id").Exists() {
+						t.Errorf("payload rule overwritten: %s", data)
+					}
+					w.Header().Set("Content-Encoding", "gzip")
+					gz := gzip.NewWriter(w)
+					_, _ = io.WriteString(gz, "event: output\ndata: {\"response\":\"ok\"}\n\nevent: done\ndata: {}\n\n")
+					if err := gz.Close(); err != nil {
+						t.Error(err)
+					}
+				}))
+				defer srv.Close()
+				auth := &cliproxyauth.Auth{ID: t.Name(), Provider: "trae", Attributes: map[string]string{"api_key": "stale"}, Metadata: map[string]any{"base_url": srv.URL + "/", "access_token": "current"}}
+				key := traeauth.CatalogueAccountKey(auth.ID, srv.URL, "current")
+				traeauth.RememberModelRoutes(key, []traeauth.Model{{ID: model, Function: tc.channel, RawModelName: tc.detail, MaxMode: tc.max, ContextLimit: 1000000, MaxTokens: 64000}})
+				match := []config.PayloadModelRule{{Name: model}}
+				cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: match, Params: map[string]any{"max_tokens": 1234}}}, Filter: []config.PayloadFilterRule{{Models: match, Params: []string{"session_id"}}}}}
+				e := NewTraeExecutor(cfg)
+				req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"你是什么模型？"}],"stream":false}`)}
+				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: stream, Headers: http.Header{"Session-Id": []string{"shared"}}}
+				before := helps.PayloadConfigEvaluationCount()
+				var out strings.Builder
+				if stream {
+					res, err := e.ExecuteStream(t.Context(), auth, req, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for chunk := range res.Chunks {
+						if chunk.Err != nil {
+							t.Fatal(chunk.Err)
+						}
+						out.Write(chunk.Payload)
+					}
+				} else {
+					res, err := e.Execute(t.Context(), auth, req, opts)
+					if err != nil {
+						t.Fatal(err)
+					}
+					out.Write(res.Payload)
+				}
+				if !strings.Contains(out.String(), `"content":"ok"`) || helps.PayloadConfigEvaluationCount()-before != 1 {
+					t.Fatal(out.String())
+				}
+			})
+		}
 	}
 }
 

@@ -1,19 +1,51 @@
 package trae
 
 import (
+	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/google/uuid"
 )
 
 // ModelRoute is the upstream route and limit information of one catalogue row.
 type ModelRoute struct {
+	ModelID         string
+	MaxMode         bool
+	Multimodal      bool
 	Function        string
 	RawModelName    string
 	ContextWindow   int
 	MaxOutputTokens int
+}
+
+// CredentialValue keeps catalogue and chat lookups on the same credential
+// after a token refresh. Persisted metadata wins over immutable attributes.
+func CredentialValue(attributes map[string]string, metadata map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v, ok := metadata[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+		if v := strings.TrimSpace(attributes[key]); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// GatewayOverride uses the configured URL before any saved credential hint.
+func GatewayOverride(attributes map[string]string, metadata map[string]any) string {
+	base := strings.TrimSpace(attributes["base_url"])
+	if base == "" {
+		value, _ := metadata["base_url"].(string)
+		base = strings.TrimSpace(value)
+	}
+	return strings.TrimRight(base, "/")
 }
 
 // CatalogueAccountKey identifies the cached catalogue of one credential.
@@ -21,83 +53,96 @@ func CatalogueAccountKey(authID, baseURL, accessToken string) string {
 	return fmt.Sprintf("%s|%s|%x", authID, strings.TrimRight(strings.TrimSpace(baseURL), "/"), sha256.Sum256([]byte(accessToken)))
 }
 
-// modelRoutes caches per-account catalogue routes so the executor can pick the
-// channel and raw chat model name without a network call in the request path.
-var modelRoutes sync.Map // account key -> map[string]ModelRoute
+var modelRoutes sync.Map   // credential key -> immutable map[string]ModelRoute
+var initialProbes sync.Map // credential key -> chan struct{}
 
-// RememberModelRoutes replaces the cached routes for one account.
+// BeginCatalogueProbe lets the first request wait for an ongoing initial
+// registration instead of guessing a function while the catalogue is loading.
+func BeginCatalogueProbe(key string) func() {
+	done := make(chan struct{})
+	if _, running := initialProbes.LoadOrStore(key, done); running {
+		return nil
+	}
+	return func() {
+		initialProbes.Delete(key)
+		close(done)
+	}
+}
+
+// Route returns the effective wire limits, not the unbounded catalogue values.
+func (m Model) Route() ModelRoute {
+	route := ModelRoute{ModelID: m.ID, Function: m.Function, RawModelName: m.RawModelName, MaxMode: m.MaxMode, Multimodal: m.Multimodal}
+	if !usesRawChat(m.Function) {
+		route.RawModelName = ""
+	}
+	route.ContextWindow = m.ContextLimit
+	if route.ContextWindow <= 0 || !m.MaxMode && route.ContextWindow > DevContextTokens {
+		route.ContextWindow = DevContextTokens
+	}
+	ceiling := DefaultMaxCompletionTokens
+	if m.MaxMode && strings.HasSuffix(route.RawModelName, "__max") && m.MaxTokens > 0 && m.MaxTokens <= 64000 {
+		ceiling = 64000
+	}
+	if limit, err := strconv.Atoi(strings.TrimSpace(os.Getenv("DSH_TRAE_MAX_COMPLETION_TOKENS"))); err == nil && limit > 0 {
+		ceiling = min(ceiling, limit)
+	}
+	route.MaxOutputTokens = min(ceiling, route.ContextWindow)
+	if m.MaxTokens > 0 {
+		route.MaxOutputTokens = min(route.MaxOutputTokens, m.MaxTokens)
+	}
+	return route
+}
+
+func usesRawChat(channel string) bool {
+	switch channel {
+	case "chat_v3", "builder_v3", "git_ai", "code_reviewer", "multimodal", "system_diagnosis":
+		return true
+	}
+	return strings.HasPrefix(channel, "solo_")
+}
+
+// RememberModelRoutes replaces a credential's entire snapshot, including a
+// successful empty catalogue. An absent snapshot still allows static fallback.
 func RememberModelRoutes(accountKey string, models []Model) {
-	if strings.TrimSpace(accountKey) == "" || len(models) == 0 {
-		return
-	}
 	routes := make(map[string]ModelRoute, len(models))
-	for _, model := range models {
-		id := strings.TrimSpace(model.ID)
-		if id == "" {
-			continue
-		}
-		routes[id] = ModelRoute{
-			Function:        model.Function,
-			RawModelName:    model.RawModelName,
-			ContextWindow:   model.ContextLimit,
-			MaxOutputTokens: model.MaxTokens,
-		}
+	for _, m := range models {
+		routes[m.ID] = m.Route()
 	}
-	if len(routes) > 0 {
-		modelRoutes.Store(accountKey, routes)
-	}
+	modelRoutes.Store(accountKey, routes)
 }
 
-// LookupModelRoute returns the cached catalogue route for one model.
-func LookupModelRoute(accountKey, model string) (ModelRoute, bool) {
-	value, ok := modelRoutes.Load(accountKey)
-	if !ok {
-		return ModelRoute{}, false
-	}
-	routes, ok := value.(map[string]ModelRoute)
-	if !ok {
-		return ModelRoute{}, false
-	}
-	if route, found := routes[strings.TrimSpace(model)]; found {
-		return route, true
-	}
-	for id, route := range routes {
-		if strings.EqualFold(id, strings.TrimSpace(model)) {
-			return route, true
+// ResolveModelRoute never substitutes another account's route or fabricates
+// a RAW detail name. A cached catalogue takes priority over legacy session IDs.
+func ResolveModelRoute(ctx context.Context, key, requested string) (ModelRoute, error) {
+	snapshot, cached := modelRoutes.Load(key)
+	if !cached {
+		if pending, ok := initialProbes.Load(key); ok {
+			select {
+			case <-ctx.Done():
+				return ModelRoute{}, ctx.Err()
+			case <-pending.(chan struct{}):
+			}
 		}
+		snapshot, cached = modelRoutes.Load(key)
 	}
-	return ModelRoute{}, false
-}
-
-// FallbackModelRoute is used when the account catalogue is not cached yet.
-func FallbackModelRoute(model string) ModelRoute {
-	return ModelRoute{Function: ChatRoute(model)}
-}
-
-// EffectiveRoute resolves the config_name, chat function and raw chat model
-// name for a requested model. Channel-qualified ids (for example
-// solo_agent_remote_1__foo) override the catalogue route, matching OFM.
-func EffectiveRoute(model string, route ModelRoute) (baseModel, channel, rawModelName string) {
-	requested := strings.TrimSpace(model)
-	base := stripModelSuffix(requested)
-	override := ""
-	if parsedModel, parsedChannel, ok := parseSessionModel(requested); ok {
-		base, override = parsedModel, parsedChannel
+	base := stripModelSuffix(strings.TrimSpace(requested))
+	channel := FunctionSoloWorkLite
+	if name, legacy, ok := parseSessionModel(requested); ok {
+		base, channel = name, legacy
 	}
-	if base == "" {
-		base = stripModelSuffix(requested)
+	if cached {
+		routes := snapshot.(map[string]ModelRoute)
+		if route, found := routes[base]; found {
+			return route, nil
+		}
+		for id, route := range routes {
+			if strings.EqualFold(id, base) {
+				return route, nil
+			}
+		}
+		return ModelRoute{}, fmt.Errorf("trae: model %q is unavailable in this account's catalogue", base)
 	}
-	channel = strings.TrimSpace(route.Function)
-	if override != "" {
-		channel = override
-	} else if channel == "" {
-		channel = ChatRoute(base)
-	}
-	rawModelName = strings.TrimSpace(route.RawModelName)
-	if rawModelName != "" && override != "" && override != strings.TrimSpace(route.Function) {
-		rawModelName = ""
-	}
-	return base, channel, rawModelName
+	return (Model{ID: base, Function: channel}).Route(), nil
 }
 
 func stripModelSuffix(model string) string {
@@ -173,21 +218,12 @@ func ConversationID(id AgentHeaders, session string) string {
 	uid := strings.TrimSpace(id.UID)
 	seed := uid + ":" + sid
 	if uid == "" {
-		identity := fmt.Sprintf(`["%s","%s"]`, strings.TrimSpace(id.MachineID), strings.TrimSpace(id.DeviceID))
-		seed = fmt.Sprintf(`["%s","%s"]`, identity, sid)
+		identity, _ := json.Marshal([2]string{strings.TrimSpace(id.MachineID), strings.TrimSpace(id.DeviceID)})
+		encoded, _ := json.Marshal([2]string{string(identity), sid})
+		seed = string(encoded)
 	}
 	digest := sha256.Sum256([]byte("trae-conversation:" + seed))
-	value := hex.EncodeToString(digest[:])[:32]
-	buf := []byte(value)
-	buf[12] = '5'
-	if parsed, errParse := hex.DecodeString(string(buf[16])); errParse == nil && len(parsed) == 1 {
-		buf[16] = hexDigit((parsed[0] & 3) | 8)
-	}
-	s := string(buf)
-	return s[0:8] + "-" + s[8:12] + "-" + s[12:16] + "-" + s[16:20] + "-" + s[20:32]
-}
-
-func hexDigit(value byte) byte {
-	const digits = "0123456789abcdef"
-	return digits[value&0x0f]
+	digest[6] = digest[6]&0x0f | 0x50
+	digest[8] = digest[8]&0x3f | 0x80
+	return uuid.UUID(digest[:16]).String()
 }

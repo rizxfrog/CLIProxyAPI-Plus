@@ -1,10 +1,11 @@
 package trae
 
 import (
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // sensitiveKeys are omitted from schema reports. A real catalogue row carries
@@ -82,6 +83,25 @@ func DescribeModelList(raw []byte) SchemaReport {
 	report.EnvelopeKeys = sortedKeys(envelope)
 
 	rows, ok := envelope["config_info_list"].([]any)
+	if !ok {
+		parent := envelope
+		if data, nested := envelope["data"].(map[string]any); nested {
+			parent = data
+		}
+		if groups, batch := parent["function_configs"].([]any); batch {
+			for _, item := range groups {
+				group, _ := item.(map[string]any)
+				channel, _ := group["function"].(string)
+				if !isChatChannel(channel) {
+					continue
+				}
+				if entries, found := group["config_info_list"].([]any); found {
+					rows = append(rows, entries...)
+					ok = true
+				}
+			}
+		}
+	}
 	if !ok {
 		if _, present := envelope["config_info_list"]; present {
 			report.Anomalies = append(report.Anomalies, "config_info_list is not an array")

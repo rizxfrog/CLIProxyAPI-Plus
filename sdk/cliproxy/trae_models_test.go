@@ -14,10 +14,11 @@ import (
 )
 
 // TestTraeCatalogueProbeRepublishesLiveModels pins the live-fetch contract: the
-// gateway's /api/ide/v1/get_detail_param replaces the static catalogue for the
+// gateway's /api/ide/v1/batch_get_detail_param replaces the static catalogue for the
 // credential, keeps the alias/prefix pipeline, and routes the config_name the
 // chat endpoint expects.
 func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
+	t.Setenv("DSH_TRAE_MAX_COMPLETION_TOKENS", "")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/ide/v1/batch_get_detail_param" {
 			t.Errorf("unexpected path %q", r.URL.Path)
@@ -76,7 +77,7 @@ func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
 	if glm == nil {
 		t.Fatalf("glm-5.3 missing from live catalogue: %+v", byID)
 	}
-	if glm.DisplayName != "GLM-5.3" || glm.ContextLength != 128000 || glm.MaxCompletionTokens != 65536 {
+	if glm.DisplayName != "GLM-5.3" || glm.ContextLength != 128000 || glm.MaxCompletionTokens != 32000 {
 		t.Fatalf("glm-5.3 = %+v", glm)
 	}
 	if glm.Type != "trae" || glm.OwnedBy != "trae" {
@@ -85,13 +86,11 @@ func TestTraeCatalogueProbeRepublishesLiveModels(t *testing.T) {
 	if byID["kimi-k3"] == nil || byID["glm-5.4"] == nil || byID["Doubao-Seed-Code"] == nil {
 		t.Fatal("batch catalogue rows missing")
 	}
-	route, ok := traeauth.LookupModelRoute(traeauth.CatalogueAccountKey(auth.ID, server.URL, "live-token"), "glm-5.3")
-	if !ok || route.Function != "solo_work_lite" || route.RawModelName != "glm-5.3__dev" {
-		t.Fatalf("cached route = %+v ok=%v", route, ok)
+	s.executeTraeCatalogueProbe(t.Context(), auth, "trae", traeCatalogueKey(auth), auth.RegistrationEpoch)
+	route, err := traeauth.ResolveModelRoute(t.Context(), traeauth.CatalogueAccountKey(auth.ID, server.URL, "live-token"), "glm-5.3")
+	if err != nil || route.Function != "solo_work_lite" || route.RawModelName != "glm-5.3__dev" {
+		t.Fatalf("cached route = %+v err=%v", route, err)
 	}
-
-	// Publishing must reach the registry so the model list and routing agree.
-	s.registerResolvedModelsForAuth(auth, "trae", models)
 	for _, id := range []string{"glm-5.3", "kimi-k3", "glm-5.4", "Doubao-Seed-Code"} {
 		if !registry.GetGlobalRegistry().ClientSupportsModel(auth.ID, id) {
 			t.Fatalf("registry does not route live model %q", id)
@@ -133,6 +132,37 @@ func TestTraeCatalogueKeepsFallbackWhenProbeFails(t *testing.T) {
 	}
 }
 
+func TestTraeReloadKeepsSnapshotUntilExplicitEmpty(t *testing.T) {
+	var stage atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch stage.Load() {
+		case 0:
+			_, _ = w.Write([]byte(`{"function_configs":[{"function":"solo_agent","config_info_list":[{"config_name":"available","model_detail_list":[{"model_name":"actual__dev"}]}]}]}`))
+		case 1:
+			w.WriteHeader(http.StatusForbidden)
+		case 2:
+			_, _ = w.Write([]byte(`{"function_configs":[{"function":"solo_agent","config_info_list":[]}]}`))
+		}
+	}))
+	defer server.Close()
+	auth := &coreauth.Auth{ID: t.Name(), Provider: "trae", Attributes: map[string]string{"api_key": "test", "base_url": server.URL}}
+	t.Cleanup(func() { GlobalModelRegistry().UnregisterClient(auth.ID) })
+	svc := &Service{cfg: &config.Config{}}
+	for i, step := range []int32{0, 1, 2, 1} {
+		stage.Store(step)
+		svc.registerModelsForAuth(t.Context(), auth)
+		traeProbeWg.Wait()
+		want := i < 2
+		route, err := traeauth.ResolveModelRoute(t.Context(), traeCatalogueKey(auth), "available")
+		if GlobalModelRegistry().ClientSupportsModel(auth.ID, "available") != want || (err == nil) != want || want && route.RawModelName != "actual__dev" {
+			t.Fatalf("stage %d: route %+v err=%v want available=%v", step, route, err, want)
+		}
+		if GlobalModelRegistry().ClientSupportsModel(auth.ID, "glm-5.3") {
+			t.Fatalf("stage %d resurrected a static model", step)
+		}
+	}
+}
+
 // TestTraeRegistrationTriggersLiveCatalogueProbe pins the wiring: registering a
 // trae credential starts the gateway fetch and republishes the live rows in the
 // registry, which is what the management "supported models" view reads.
@@ -140,10 +170,10 @@ func TestTraeRegistrationTriggersLiveCatalogueProbe(t *testing.T) {
 	var hits int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&hits, 1)
-		_, _ = w.Write([]byte(`{"code":0,"config_info_list":[
-			{"config_name":"glm-5.3","config_switch":true,"context_window_tokens":{"max":200000},
-			 "display_config":{"display_name":"GLM-5.3"}}
-		]}`))
+		_, _ = w.Write([]byte(`{"code":0,"function_configs":[{"function":"solo_agent","config_info_list":[
+			{"config_name":"registered-only","config_switch":true,"context_window_tokens":{"dev":200000},
+			 "display_config":{"display_name":"Live"}}
+		]}]}`))
 	}))
 	defer server.Close()
 
@@ -174,7 +204,7 @@ func TestTraeRegistrationTriggersLiveCatalogueProbe(t *testing.T) {
 	if atomic.LoadInt32(&hits) == 0 {
 		t.Fatal("registering a trae credential did not fetch the live catalogue")
 	}
-	if !registry.GetGlobalRegistry().ClientSupportsModel(registered.ID, "glm-5.3") {
+	if !registry.GetGlobalRegistry().ClientSupportsModel(registered.ID, "registered-only") {
 		t.Fatal("live catalogue model was not published to the registry")
 	}
 }

@@ -31,6 +31,20 @@ const (
 type traeCatalogueEntry struct {
 	expiresAt time.Time
 	nextRetry time.Time
+	models    []traeauth.Model
+}
+
+// The last successful snapshot remains authoritative across reloads, even
+// when it was empty. Reapply current aliases and exclusions at registration.
+func cachedTraeModels(auth *coreauth.Auth) []*ModelInfo {
+	key := traeCatalogueKey(auth)
+	traeCatalogueMu.RLock()
+	entry := traeCatalogue[key]
+	traeCatalogueMu.RUnlock()
+	if entry.expiresAt.IsZero() {
+		return registry.GetTraeModels()
+	}
+	return traeCatalogueModels(entry.models)
 }
 
 var (
@@ -48,15 +62,7 @@ func traeCatalogueKey(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	baseURL := ""
-	if auth.Attributes != nil {
-		baseURL = strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/")
-	}
-	if baseURL == "" {
-		baseURL = strings.TrimRight(traeAttribute(auth, "base_url"), "/")
-	}
-	credential := traeCredentialValue(auth, "access_token", "api_key")
-	return traeauth.CatalogueAccountKey(auth.ID, baseURL, credential)
+	return traeauth.CatalogueAccountKey(auth.ID, traeauth.GatewayOverride(auth.Attributes, auth.Metadata), traeauth.CredentialValue(auth.Attributes, auth.Metadata, "access_token", "api_key"))
 }
 
 // asyncProbeTraeCatalogue launches a bounded, detached catalogue fetch for one
@@ -84,9 +90,14 @@ func (s *Service) asyncProbeTraeCatalogue(ctx context.Context, auth *coreauth.Au
 	if lifetime != nil && lifetime.Err() != nil {
 		return
 	}
+	finish := traeauth.BeginCatalogueProbe(snapshotKey)
+	if finish == nil {
+		return
+	}
 	traeProbeWg.Add(1)
 	go func() {
 		defer traeProbeWg.Done()
+		defer finish()
 		traeProbeSlots <- struct{}{}
 		defer func() { <-traeProbeSlots }()
 		probeCtx, cancel := context.WithCancel(context.Background())
@@ -115,14 +126,6 @@ func (s *Service) executeTraeCatalogueProbe(ctx context.Context, auth *coreauth.
 	}
 	s.reportTraeCatalogueSchema(auth, snapshotKey, fetched.Raw)
 	catalogue := fetched.Models
-	if len(catalogue) == 0 {
-		// An empty catalogue is authoritative for the account, but revoking every
-		// model would leave the credential unusable. Keep the current set and
-		// retry later instead.
-		log.Debugf("trae: catalogue for %s is empty; keeping current models", auth.ID)
-		s.deferTraeCatalogueRetry(snapshotKey)
-		return
-	}
 	// The snapshot must still describe the live credential before publication.
 	if s.coreManager != nil {
 		current, exists := s.coreManager.GetByID(auth.ID)
@@ -131,13 +134,14 @@ func (s *Service) executeTraeCatalogueProbe(ctx context.Context, auth *coreauth.
 		}
 	}
 	models := s.traeModelsForCatalogue(auth, catalogue)
-	if len(models) == 0 {
+	if !s.registerResolvedModelsForAuth(auth, providerKey, models) {
 		return
 	}
-	s.registerResolvedModelsForAuth(auth, providerKey, models)
+	traeauth.RememberModelRoutes(snapshotKey, catalogue)
 	traeCatalogueMu.Lock()
 	traeCatalogue[snapshotKey] = traeCatalogueEntry{
 		expiresAt: traeNowFunc().Add(traeModelRefreshInterval),
+		models:    catalogue,
 	}
 	traeCatalogueMu.Unlock()
 }
@@ -170,8 +174,7 @@ func (s *Service) reportTraeCatalogueSchema(auth *coreauth.Auth, snapshotKey str
 	log.Infof("trae: catalogue schema for %s (one-shot, values redacted): %s", auth.ID, traeauth.DescribeModelList(raw))
 }
 
-// deferTraeCatalogueRetry schedules a bounded retry after a failed or empty
-// fetch.
+// deferTraeCatalogueRetry schedules a bounded retry after a failed fetch.
 func (s *Service) deferTraeCatalogueRetry(snapshotKey string) {
 	traeCatalogueMu.Lock()
 	entry := traeCatalogue[snapshotKey]
@@ -195,12 +198,7 @@ func (s *Service) fetchTraeCatalogue(ctx context.Context, auth *coreauth.Auth) (
 	cfg := s.cfg
 	s.cfgMu.RUnlock()
 	client := traeauth.NewModelClient(cfg, traeModelFetchProxyURL(s, auth))
-	fetched, errFetch := client.FetchChatCatalogue(ctx, traeAttribute(auth, "base_url"), headers)
-	if errFetch != nil {
-		return nil, errFetch
-	}
-	traeauth.RememberModelRoutes(s.traeCatalogueAccountKey(auth), fetched.Models)
-	return fetched, nil
+	return client.FetchChatCatalogue(ctx, traeauth.GatewayOverride(auth.Attributes, auth.Metadata), headers)
 }
 
 // traeAgentHeaders resolves the desktop identity used to authenticate the
@@ -209,32 +207,11 @@ func (s *Service) fetchTraeCatalogue(ctx context.Context, auth *coreauth.Auth) (
 // the executor's credential resolution.
 func traeAgentHeaders(auth *coreauth.Auth) traeauth.AgentHeaders {
 	return traeauth.AgentHeaders{
-		AccessToken: traeCredentialValue(auth, "access_token", "api_key"),
-		UID:         traeCredentialValue(auth, "uid"),
-		MachineID:   traeCredentialValue(auth, "machine_id"),
-		DeviceID:    traeCredentialValue(auth, "device_id"),
+		AccessToken: traeauth.CredentialValue(auth.Attributes, auth.Metadata, "access_token", "api_key"),
+		UID:         traeauth.CredentialValue(auth.Attributes, auth.Metadata, "uid"),
+		MachineID:   traeauth.CredentialValue(auth.Attributes, auth.Metadata, "machine_id"),
+		DeviceID:    traeauth.CredentialValue(auth.Attributes, auth.Metadata, "device_id"),
 	}
-}
-
-// traeCredentialValue reads a credential field from metadata first, then from
-// attributes.
-func traeCredentialValue(auth *coreauth.Auth, keys ...string) string {
-	if auth == nil {
-		return ""
-	}
-	for _, key := range keys {
-		if auth.Metadata != nil {
-			if value, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
-				return strings.TrimSpace(value)
-			}
-		}
-		if auth.Attributes != nil {
-			if value := strings.TrimSpace(auth.Attributes[key]); value != "" {
-				return value
-			}
-		}
-	}
-	return ""
 }
 
 // traeModelsForCatalogue maps a fetched catalogue through the same exclusion,
@@ -246,14 +223,7 @@ func (s *Service) traeModelsForCatalogue(auth *coreauth.Auth, catalogue []traeau
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	models := make([]*ModelInfo, 0, len(catalogue))
-	for _, entry := range catalogue {
-		info := traeCatalogueModelInfo(entry)
-		if info == nil {
-			continue
-		}
-		models = append(models, info)
-	}
+	models := traeCatalogueModels(catalogue)
 	excluded := cfg.OAuthExcludedModels[coreauth.OAuthModelAliasChannel(auth.Provider, auth.AuthKind())]
 	if value := strings.TrimSpace(auth.Attributes["excluded_models"]); value != "" {
 		excluded = strings.Split(value, ",")
@@ -273,6 +243,16 @@ func (s *Service) traeModelsForCatalogue(auth *coreauth.Auth, catalogue []traeau
 	models = s.appendPluginModels(constant.Trae, models, excluded)
 	models = applyOAuthSettingsForAuth(cfg, constant.Trae, auth.AuthKind(), models)
 	return applyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+}
+
+func traeCatalogueModels(catalogue []traeauth.Model) []*ModelInfo {
+	models := make([]*ModelInfo, 0, len(catalogue))
+	for _, entry := range catalogue {
+		if info := traeCatalogueModelInfo(entry); info != nil {
+			models = append(models, info)
+		}
+	}
+	return models
 }
 
 // traeCatalogueModelInfo builds the registry entry for one catalogue row,
@@ -304,56 +284,18 @@ func traeCatalogueModelInfo(entry traeauth.Model) *ModelInfo {
 	if clone.DisplayName == "" {
 		clone.DisplayName = id
 	}
-	if entry.ContextLimit > 0 {
-		clone.ContextLength = entry.ContextLimit
-	}
-	if entry.MaxTokens > 0 {
-		clone.MaxCompletionTokens = entry.MaxTokens
+	route := entry.Route()
+	clone.ContextLength = route.ContextWindow
+	clone.MaxCompletionTokens = route.MaxOutputTokens
+	if len(entry.ReasoningLevels) > 0 {
+		clone.Thinking = &registry.ThinkingSupport{Levels: entry.ReasoningLevels}
 	}
 	if entry.Multimodal {
 		clone.SupportedInputModalities = []string{"text", "image"}
+	} else {
+		clone.SupportedInputModalities = []string{"text"}
 	}
 	return &clone
-}
-
-// traeCatalogueAccountKey resolves the cache key used for catalogue routes.
-func (s *Service) traeCatalogueAccountKey(auth *coreauth.Auth) string {
-	baseURL := ""
-	if auth != nil && auth.Attributes != nil {
-		baseURL = strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/")
-	}
-	if baseURL == "" && auth != nil {
-		baseURL = strings.TrimRight(traeAttribute(auth, "base_url"), "/")
-	}
-	token := ""
-	if auth != nil {
-		token = traeCredentialValue(auth, "access_token", "api_key")
-	}
-	if auth == nil {
-		return ""
-	}
-	return traeauth.CatalogueAccountKey(auth.ID, baseURL, token)
-}
-
-// traeAttribute reads a credential attribute, falling back to metadata. It is
-// used for route settings where the immutable attribute wins.
-func traeAttribute(auth *coreauth.Auth, keys ...string) string {
-	if auth == nil {
-		return ""
-	}
-	for _, key := range keys {
-		if auth.Attributes != nil {
-			if value := strings.TrimSpace(auth.Attributes[key]); value != "" {
-				return value
-			}
-		}
-		if auth.Metadata != nil {
-			if value, ok := auth.Metadata[key].(string); ok && strings.TrimSpace(value) != "" {
-				return strings.TrimSpace(value)
-			}
-		}
-	}
-	return ""
 }
 
 // traeModelFetchProxyURL resolves the proxy used for catalogue fetches.

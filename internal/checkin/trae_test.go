@@ -2,7 +2,6 @@ package checkin
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
+	"github.com/andybalholm/brotli"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -51,20 +52,42 @@ func TestTraeCheckinVerifiesClaimEvidence(t *testing.T) {
 		{"missing_checked_in_is_not_success", `{"code":0,"enable":true}`, "", "", "", OutcomeFailed, 1},
 		{"claim_then_checked_in", `{"enable":true,"checked_in":false}`, `{"code":0}`, `{"code":0,"data":{"checked_in":true}}`, "", OutcomeSuccess, 3},
 		{"claim_then_same_day_pack", `{"enable":true,"checked_in":false}`, `{"code":0}`, `{"checked_in":false}`, pack, OutcomeSuccess, 4},
-		{"device_already_with_same_day_pack", `{"enable":true,"checked_in":false}`, `{"code":9095}`, `{"checked_in":false}`, pack, OutcomeAlreadyDone, 4},
-		{"device_already_alone_is_not_success", `{"enable":true,"checked_in":false}`, `{"code":9095}`, `{"checked_in":false}`, `{"code":0,"data":{}}`, OutcomeFailed, 4},
+		{"device_denial_stops_verification", `{"enable":true,"checked_in":false}`, `{"code":9095}`, `{"checked_in":false}`, pack, OutcomeFailed, 2},
+		{"auth_denial_despite_claim_code_zero", `{"enable":true,"checked_in":false}`, `{"code":0,"message":"Not able to authenticate you"}`, "", "", OutcomeFailed, 2},
+		{"nested_denial_despite_checked_in", `{"code":0,"ResponseMetadata":{"Error":{"Code":"4011"}},"enable":true,"checked_in":true}`, "", "", "", OutcomeFailed, 1},
+		{"explicit_failure_despite_checked_in", `{"success":false,"enable":true,"checked_in":true}`, "", "", "", OutcomeFailed, 1},
+		{"string_status_success", `{"code":"0","enable":true,"checked_in":true}`, "", "", "", OutcomeAlreadyDone, 1},
+		{"string_claim_denial", `{"enable":true,"checked_in":false}`, `{"code":"9074"}`, "", "", OutcomeFailed, 2},
 		{"accepted_claim_alone_is_not_success", `{"enable":true,"checked_in":false}`, `{"code":0}`, `{"checked_in":false}`, `{"code":0,"data":{}}`, OutcomeFailed, 4},
 		{"other_account_pack_is_not_success", `{"enable":true,"checked_in":false}`, `{"code":0}`, `{"checked_in":false}`, strings.ReplaceAll(pack, "user-a", "user-b"), OutcomeFailed, 4},
 		{"old_pack_is_not_success", `{"enable":true,"checked_in":false}`, `{"code":0}`, `{"checked_in":false}`, strings.ReplaceAll(pack, day, "20000101"), OutcomeFailed, 4},
-		{"denied_usage_even_with_pack", `{"enable":true,"checked_in":false}`, `{"code":0}`, `{"code":9,"checked_in":true}`, strings.Replace(pack, `"code":0`, `"code":9`, 1), OutcomeFailed, 4},
+		{"denied_recheck_stops_verification", `{"enable":true,"checked_in":false}`, `{"code":0}`, `{"code":9,"checked_in":true}`, pack, OutcomeFailed, 3},
+		{"denied_usage_even_with_pack", `{"enable":true,"checked_in":false}`, `{"code":0}`, `{"checked_in":false}`, strings.Replace(pack, `"code":0`, `"code":9`, 1), OutcomeFailed, 4},
 		{"9074_never_retries_or_replaces_device", `{"enable":true,"checked_in":false}`, `{"code":9074,"message":"sensitive-upstream-token"}`, "", "", OutcomeFailed, 2},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			requests, statuses := 0, 0
+			var lastRequestID string
 			ctx := traeCheckinContext(t, func(w http.ResponseWriter, r *http.Request) {
 				requests++
 				if r.Method != http.MethodPost || r.Header.Get("Authorization") != "Cloud-IDE-JWT synthetic-token" || r.Header.Get("X-Device-Id") != "1234567890123456" {
 					t.Error("invalid auth, method or device identity")
+				}
+				if r.Header.Get("User-Agent") != "VSCode 1.107.1 (Trae CN)" || r.Header.Get("X-Market-Client-Id") != "VSCode 1.107.1" ||
+					r.Header.Get("App-Version") != "3.4.38" || r.Header.Get("X-App-Version") != "3.4.38" ||
+					r.Header.Get("Accept-Encoding") != "gzip, deflate, br, zstd" || r.Header.Get("Package-Type") != "stable_cn" ||
+					r.Header.Get("X-Lscbd-Aid") != "787976" || r.Header.Get("X-Machine-Id") != strings.Repeat("a", 64) {
+					t.Error("wrong CN desktop identity")
+				}
+				if id := r.Header.Get("X-Request-Id"); id == "" || id == lastRequestID || r.Header.Get("X-Tt-Trace-Id") == "" {
+					t.Error("missing or reused checkin trace")
+				} else {
+					lastRequestID = id
+				}
+				for _, key := range []string{"X-Helios", "X-Medusa", "X-Neptune", "X-Ide-Token"} {
+					if r.Header.Get(key) != "" {
+						t.Errorf("unexpected checkin header %s", key)
+					}
 				}
 				body, _ := io.ReadAll(r.Body)
 				response := ""
@@ -75,12 +98,12 @@ func TestTraeCheckinVerifiesClaimEvidence(t *testing.T) {
 					if statuses > 1 {
 						response = scenario.verified
 					}
-					if string(body) != "{}" {
+					if string(body) != `{"req_source":1}` {
 						t.Error("wrong status payload")
 					}
 				case "/trae/api/v2/ug/checkin_credits/claim":
 					response = scenario.claim
-					if string(body) != "{}" {
+					if string(body) != `{"req_source":1}` {
 						t.Error("wrong claim payload")
 					}
 				case "/trae/api/v2/pay/ide_user_ent_usage":
@@ -89,16 +112,25 @@ func TestTraeCheckinVerifiesClaimEvidence(t *testing.T) {
 						RequireUsage bool `json:"require_usage"`
 						ReqSource    int  `json:"req_source"`
 					}
-					if json.Unmarshal(body, &payload) != nil || !payload.RequireUsage || payload.ReqSource != 2 {
+					if json.Unmarshal(body, &payload) != nil || !payload.RequireUsage || payload.ReqSource != 1 {
 						t.Error("wrong usage payload")
 					}
 				default:
 					t.Errorf("unexpected protocol path %s", r.URL.Path)
 					w.WriteHeader(404)
 				}
-				_, _ = io.WriteString(w, response)
+				if scenario.name == "claim_then_checked_in" {
+					w.Header().Set("Content-Encoding", "br")
+					encoder := brotli.NewWriter(w)
+					_, _ = io.WriteString(encoder, response)
+					if err := encoder.Close(); err != nil {
+						t.Error(err)
+					}
+				} else {
+					_, _ = io.WriteString(w, response)
+				}
 			})
-			auth := &coreauth.Auth{Provider: "trae", Metadata: map[string]any{"access_token": "synthetic-token", "uid": "user-a", "device_id": "1234567890123456", "api_host": "https://api.trae.com.cn", "base_url": "https://trae-api-cn.mchost.guru"}}
+			auth := &coreauth.Auth{Provider: "trae", Metadata: map[string]any{"access_token": "synthetic-token", "uid": "user-a", "device_id": "1234567890123456", "machine_id": strings.Repeat("a", 64), "api_host": "https://api.trae.com.cn", "base_url": "https://trae-api-cn.mchost.guru"}}
 			result := NewTraeAdapter().CheckIn(ctx, nil, auth, nil, "2026-10-15")
 			if result.Outcome != scenario.outcome || requests != scenario.requests {
 				t.Fatalf("result=%+v requests=%d", result, requests)
