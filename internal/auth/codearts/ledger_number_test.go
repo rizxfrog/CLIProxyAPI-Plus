@@ -2,9 +2,10 @@ package codearts
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // TestLedgerNumberAcceptsEveryObservedShape pins that an amount survives the
@@ -57,6 +58,10 @@ func TestLedgerNumberRejectsNonNumericText(t *testing.T) {
 // account holding credits reports the amounts as floats.
 func TestFetchPluginStatisticsReadsAFloatLedger(t *testing.T) {
 	client, server := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == BalancePath {
+			_, _ = w.Write([]byte(`{"error_code":"4000","error_msg":"disabled"}`))
+			return
+		}
 		if r.URL.Path != PluginStatisticsPath {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
@@ -81,10 +86,10 @@ func TestFetchPluginStatisticsReadsAFloatLedger(t *testing.T) {
 		t.Fatalf("credit figures lost: %+v", balance)
 	}
 	if balance.UsedAmount != 0 {
-		t.Fatalf("used = %d, want 0", balance.UsedAmount)
+		t.Fatalf("used = %v, want 0", balance.UsedAmount)
 	}
-	if balance.DailyTokenLimit != 10_000_000 || balance.DailyTokensUsed != 1234 {
-		t.Fatalf("token figures lost: %+v", balance)
+	if balance.DailyTokenLimit != 0 || balance.DailyTokensUsed != 0 || balance.DailyResetAt != 0 {
+		t.Fatalf("unavailable pool replaced with plan tokens: %+v", balance)
 	}
 	if !balance.CreditsKnown {
 		t.Fatal("a successfully read ledger must report credits_known")
@@ -111,6 +116,6 @@ func TestFetchPluginStatisticsAcceptsMixedNumericTypes(t *testing.T) {
 		t.Fatalf("string amount lost: %+v", balance)
 	}
 	if balance.TotalQuota != 0 {
-		t.Fatalf("quota = %d, want 0", balance.TotalQuota)
+		t.Fatalf("quota = %v, want 0", balance.TotalQuota)
 	}
 }

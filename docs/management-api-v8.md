@@ -190,6 +190,7 @@ retain the corresponding business operation's fields.
 | `/credentials/status` | PATCH | Change credential status. |
 | `/credentials/fields` | PATCH | Change credential fields. |
 | `/credentials/refresh` | POST | Refresh credentials. |
+| `/codearts-quota?auth_index=<index>` | GET | Read total credits, `packages` (basic, bonus, ondemand or tokens), and the separate free daily token pool. `period_start`, `period_end`, `credit_reset_at`, `daily_reset_at` and package `expires_at` are Unix milliseconds. A missing daily pool does not mean the subscription is exhausted. |
 | `/credentials/verify` | POST | Run an operator-triggered, account-pinned inference verification using an isolated session and minimal 1-token prompt. |
 | `/oauth/import?provider=vertex` | POST | Import a Vertex service account using a multipart `file` upload. |
 | `/oauth/auth-url?provider=<provider>` | GET, POST | Start built-in or plugin OAuth (supports `name`/`auth_index` for targeted credential recovery and optional `verify` opt-in). |

@@ -2,10 +2,11 @@ package codearts
 
 import (
 	"bytes"
-	"encoding/json"
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // ledgerNumber is a credit amount decoded from the plugin statistics ledger.
@@ -16,10 +17,8 @@ import (
 // but the first. Decoding leniently here keeps a formatting change upstream from
 // turning a readable balance into "invalid plugin statistics response".
 //
-// Only integral amounts are meaningful (credits are whole units), so the value is
-// rounded toward zero. A non-finite number is treated as absent rather than
-// silently becoming a wild balance.
-type ledgerNumber int64
+// Credits can be fractional. Only token counters use Int64.
+type ledgerNumber float64
 
 // UnmarshalJSON accepts a JSON number, a numeric string, or null.
 func (n *ledgerNumber) UnmarshalJSON(data []byte) error {
@@ -60,7 +59,7 @@ func (n *ledgerNumber) setFromText(text string) error {
 		*n = 0
 		return nil
 	}
-	*n = ledgerNumber(int64(float))
+	*n = ledgerNumber(float)
 	return nil
 }
 

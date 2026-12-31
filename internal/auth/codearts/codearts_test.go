@@ -2,12 +2,13 @@ package codearts
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/MoeForge/moego/json"
 )
 
 // newTestClient builds a client pointed at a test server.
@@ -718,12 +719,8 @@ func TestDisabledBenefitGatewayMessageWithoutSwitch(t *testing.T) {
 	}
 }
 
-// TestFetchTokenBalancePrefersPluginStatistics pins the primary credit read: the
-// 0.2.8 desktop client replaced the developer-gateway balance call with
-// snap-manager/v1/statistics/plugin, and that is what the account menu renders.
-// The gateway must not be consulted when this read succeeds.
-func TestFetchTokenBalancePrefersPluginStatistics(t *testing.T) {
-	var gatewayHit bool
+// The gateway supplies daily tokens without overwriting the ledger's credits.
+func TestFetchTokenBalanceMergesIndependentDailyPool(t *testing.T) {
 	client, server := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case PluginStatisticsPath:
@@ -735,16 +732,18 @@ func TestFetchTokenBalancePrefersPluginStatistics(t *testing.T) {
 			}
 			_, _ = w.Write([]byte(`{
 				"metrics":[
-					{"name":"usageTokenChatMessages","usage_token_num":120,"package_token_amount":1000},
-					{"name":"usageTotalPackageCredit","package_credit_amount":500,"package_credit_used":120,
+					{"name":"usageTokenChatMessages","usage_token_num":70611027,"package_token_amount":1},
+					{"name":"usageTotalPackageCredit","package_credit_amount":500,"package_credit_used":999,
 					 "package_credit_remain":380,"package_credit_expiring_amount":40}
 				],
 				"package":{"spec_code":"codearts.agent.individual.trial","status":"normal",
 					"package_name_en":"Trial","is_token_package":false,"is_credit_package":true},
 				"start_date":"2026-10-16","end_date":"2026-11-17"}`))
 		case BalancePath:
-			gatewayHit = true
-			_, _ = w.Write([]byte(`{"error_code":"0000","result":{"total_quota":1}}`))
+			if !signedHeaderPresent(r) {
+				t.Error("unsigned gateway balance")
+			}
+			_, _ = w.Write([]byte(`{"error_code":"0000","result":{"total_quota":1,"daily_token_limit":"1000","daily_tokens_used":120}}`))
 		default:
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
@@ -755,8 +754,8 @@ func TestFetchTokenBalancePrefersPluginStatistics(t *testing.T) {
 	if errBalance != nil {
 		t.Fatalf("balance: %v", errBalance)
 	}
-	if gatewayHit {
-		t.Error("the developer gateway must not be called when the ledger answers")
+	if balance.DailyResetAt <= 0 || balance.DailyResetAt%86400000 != 16*3600000 || len(balance.Packages) != 0 {
+		t.Fatalf("expected a Beijing midnight reset and no token plan: %+v", balance)
 	}
 	if !balance.CreditsKnown {
 		t.Error("credits_known must be set for a ledger read")
@@ -765,7 +764,7 @@ func TestFetchTokenBalancePrefersPluginStatistics(t *testing.T) {
 		t.Fatalf("credit figures not mapped: %+v", balance)
 	}
 	if balance.ExpiringAmount != 40 {
-		t.Fatalf("expiring amount not mapped: %d", balance.ExpiringAmount)
+		t.Fatalf("expiring amount not mapped: %v", balance.ExpiringAmount)
 	}
 	if balance.DailyTokensUsed != 120 || balance.DailyTokenLimit != 1000 {
 		t.Fatalf("token figures not mapped: %+v", balance)

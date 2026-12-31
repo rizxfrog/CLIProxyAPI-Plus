@@ -14,22 +14,26 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-// CodeArtsQuota is the account credit balance returned by the developer
-// gateway, shaped for the management console quota page.
+// CodeArtsQuota combines the subscription ledger and independent free token pools.
 type CodeArtsQuota struct {
-	Channel           string `json:"channel"`
-	TotalQuota        int64  `json:"total_quota"`
-	TotalBalance      int64  `json:"total_balance"`
-	UsedAmount        int64  `json:"used_amount"`
-	DailyTokenLimit   int64  `json:"daily_token_limit"`
-	DailyTokensUsed   int64  `json:"daily_tokens_used"`
-	MonthlyTokenLimit int64  `json:"monthly_token_limit"`
-	MonthlyTokensUsed int64  `json:"monthly_tokens_used"`
-	ExpireTime        int64  `json:"expire_time"`
+	Channel           string                      `json:"channel"`
+	TotalQuota        float64                     `json:"total_quota"`
+	TotalBalance      float64                     `json:"total_balance"`
+	UsedAmount        float64                     `json:"used_amount"`
+	Packages          []codeartsauth.QuotaPackage `json:"packages,omitempty"`
+	PeriodStart       int64                       `json:"period_start,omitempty"`
+	PeriodEnd         int64                       `json:"period_end,omitempty"`
+	CreditResetAt     int64                       `json:"credit_reset_at,omitempty"`
+	DailyResetAt      int64                       `json:"daily_reset_at,omitempty"`
+	DailyTokenLimit   int64                       `json:"daily_token_limit"`
+	DailyTokensUsed   int64                       `json:"daily_tokens_used"`
+	MonthlyTokenLimit int64                       `json:"monthly_token_limit"`
+	MonthlyTokensUsed int64                       `json:"monthly_tokens_used"`
+	ExpireTime        int64                       `json:"expire_time"`
 	// CreditsKnown distinguishes a real zero balance from an unread ledger.
 	CreditsKnown bool `json:"credits_known"`
 	// ExpiringAmount is the credit expiring inside the current window.
-	ExpiringAmount int64 `json:"expiring_amount,omitempty"`
+	ExpiringAmount float64 `json:"expiring_amount,omitempty"`
 	// Package and SpecCode identify the subscription the credits belong to.
 	Package  string `json:"package,omitempty"`
 	SpecCode string `json:"spec_code,omitempty"`
@@ -88,6 +92,11 @@ func (h *Handler) GetCodeArtsQuota(c *gin.Context) {
 		TotalQuota:        balance.TotalQuota,
 		TotalBalance:      balance.TotalBalance,
 		UsedAmount:        balance.UsedAmount,
+		Packages:          balance.Packages,
+		PeriodStart:       balance.PeriodStart,
+		PeriodEnd:         balance.PeriodEnd,
+		CreditResetAt:     balance.CreditResetAt,
+		DailyResetAt:      balance.DailyResetAt,
 		DailyTokenLimit:   balance.DailyTokenLimit,
 		DailyTokensUsed:   balance.DailyTokensUsed,
 		MonthlyTokenLimit: balance.MonthlyTokenLimit,

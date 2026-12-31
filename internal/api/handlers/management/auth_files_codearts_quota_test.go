@@ -2,12 +2,12 @@ package management
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
 
 	codeartsauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codearts"
@@ -153,6 +153,10 @@ func TestCodeArtsCredentialExpired(t *testing.T) {
 func TestGetCodeArtsQuotaReadsAFloatLedger(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == codeartsauth.BalancePath {
+			_, _ = w.Write([]byte(`{"result":{"daily_token_limit":2000,"daily_tokens_used":300}}`))
+			return
+		}
 		if r.URL.Path != codeartsauth.PluginStatisticsPath {
 			http.NotFound(w, r)
 			return
@@ -161,7 +165,8 @@ func TestGetCodeArtsQuotaReadsAFloatLedger(t *testing.T) {
 			"metrics":[
 				{"name":"usageTotalPackageCredit","package_credit_amount":5520.0,"package_credit_used":120.0,
 				 "package_credit_remain":5400.0,"package_credit_expiring_amount":5400.0},
-				{"name":"usageTokenChatMessages","usage_token_num":1000.0,"package_token_amount":10000000.0}
+				{"name":"usageBasicPackageCredit","package_credit_amount":500,"package_credit_remain":380},
+				{"name":"usageTokenChatMessages","usage_token_num":70611027,"package_token_amount":1}
 			],
 			"package":{"spec_code":"codearts.agent.individual.basic","package_name_en":"Basic","is_credit_package":true}
 		}`))
@@ -170,7 +175,7 @@ func TestGetCodeArtsQuotaReadsAFloatLedger(t *testing.T) {
 
 	previous := newCodeArtsBalanceClient
 	newCodeArtsBalanceClient = func(cfg *config.Config, proxyURL string) codeArtsBalanceFetcher {
-		return codeartsauth.NewClientWithProxyURL(cfg, proxyURL).WithSnapHost(upstream.URL)
+		return codeartsauth.NewClientWithProxyURL(cfg, proxyURL).WithSnapHost(upstream.URL).WithBenefitURL(upstream.URL)
 	}
 	t.Cleanup(func() { newCodeArtsBalanceClient = previous })
 
@@ -194,7 +199,10 @@ func TestGetCodeArtsQuotaReadsAFloatLedger(t *testing.T) {
 		t.Fatalf("credit figures lost: %+v", body)
 	}
 	if body.ExpiringAmount != 5400 {
-		t.Fatalf("expiring amount = %d, want 5400", body.ExpiringAmount)
+		t.Fatalf("expiring amount = %v, want 5400", body.ExpiringAmount)
+	}
+	if len(body.Packages) != 1 || body.Packages[0].Used != 120 || body.DailyTokenLimit != 2000 || body.DailyTokensUsed != 300 || body.DailyResetAt == 0 {
+		t.Fatalf("package or daily gateway balance lost: %+v", body)
 	}
 	if !body.CreditsKnown {
 		t.Fatal("credits_known not set for a successful ledger read")

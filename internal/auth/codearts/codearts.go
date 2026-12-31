@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
@@ -564,17 +565,16 @@ func (c *Client) GetUserInfo(ctx context.Context, accessKey, secretKey, security
 	return &UserInfo{UserID: userID, UserName: userName, DomainID: domainID}, nil
 }
 
-// TokenBalance is the credit balance of the signed-in account, returned by the
-// developer gateway token balance endpoint.
+// TokenBalance combines the package ledger and independent gateway token pools.
 type TokenBalance struct {
 	// Channel is the benefit channel ("codearts").
 	Channel string
 	// TotalQuota is the total credit quota granted to the account.
-	TotalQuota int64
+	TotalQuota float64
 	// TotalBalance is the remaining credit balance.
-	TotalBalance int64
+	TotalBalance float64
 	// UsedAmount is the credits consumed so far.
-	UsedAmount int64
+	UsedAmount float64
 	// DailyTokenLimit is the daily token cap (0 means unlimited).
 	DailyTokenLimit int64
 	// DailyTokensUsed is the tokens consumed today.
@@ -590,7 +590,12 @@ type TokenBalance struct {
 	// confused with a failed read.
 	CreditsKnown bool
 	// ExpiringAmount is the credit expiring inside the current window.
-	ExpiringAmount int64
+	ExpiringAmount float64
+	Packages       []QuotaPackage
+	PeriodStart    int64
+	PeriodEnd      int64
+	DailyResetAt   int64
+	CreditResetAt  int64
 	// Package is the subscription name (e.g. "Trial"); empty when unknown.
 	Package string
 	// SpecCode is the upstream package code (e.g.
@@ -598,19 +603,23 @@ type TokenBalance struct {
 	SpecCode string
 }
 
-// FetchTokenBalance reports the account's credit balance.
-//
-// It reads the plugin statistics ledger first: that is what the 0.2.8 desktop
-// client's account menu renders, and it is the only credit surface that still
-// answers. The developer gateway's balance endpoint is kept as a fallback for
-// accounts whose benefit program is still switched on, but it is only consulted
-// when the primary read fails.
+// FetchTokenBalance reads the ledger and the independent free model pool.
+// A disabled pool must not invalidate an otherwise usable subscription.
 func (c *Client) FetchTokenBalance(ctx context.Context, accessKey, secretKey, securityToken string) (*TokenBalance, error) {
-	balance, errStatistics := c.fetchPluginStatistics(ctx, accessKey, secretKey, securityToken)
+	creds := Credentials{AccessKey: accessKey, SecretKey: secretKey, SecurityToken: securityToken}
+	balance, errStatistics := c.fetchPluginStatistics(ctx, creds)
+	gateway, errGateway := c.fetchDeveloperGatewayBalance(ctx, creds, errStatistics != nil)
 	if errStatistics == nil {
+		if errGateway == nil {
+			balance.Channel = gateway.Channel
+			balance.DailyTokenLimit = gateway.DailyTokenLimit
+			balance.DailyTokensUsed = gateway.DailyTokensUsed
+			balance.DailyResetAt = gateway.DailyResetAt
+			balance.MonthlyTokenLimit = gateway.MonthlyTokenLimit
+			balance.MonthlyTokensUsed = gateway.MonthlyTokensUsed
+		}
 		return balance, nil
 	}
-	gateway, errGateway := c.fetchDeveloperGatewayBalance(ctx, accessKey, secretKey, securityToken)
 	if errGateway == nil {
 		return gateway, nil
 	}
@@ -730,75 +739,47 @@ func (e *BalanceReadError) FallbackDisabled() bool {
 	return !e.FallbackOK
 }
 
-// fetchDeveloperGatewayBalance queries the developer gateway for the account's
-// credit balance. It signs the request with the temporary AK/SK triple the same
-// way the inference endpoint does.
-func (c *Client) fetchDeveloperGatewayBalance(ctx context.Context, accessKey, secretKey, securityToken string) (*TokenBalance, error) {
-	endpoint := strings.TrimRight(c.benefitURL, "/") + BalancePath
-	req, errReq := c.signedRequest(ctx, http.MethodGet, endpoint, nil, Credentials{
-		AccessKey:     accessKey,
-		SecretKey:     secretKey,
-		SecurityToken: securityToken,
-	}, map[string]string{"X-Language": "zh-cn"})
-	if errReq != nil {
-		return nil, errReq
+// Only diagnose a disabled gateway when both reads fail. A disabled pool is
+// normal for credit plans and does not warrant an extra configuration probe.
+func (c *Client) fetchDeveloperGatewayBalance(ctx context.Context, creds Credentials, diagnose bool) (*TokenBalance, error) {
+	raw, err := c.signedGetJSON(ctx, strings.TrimRight(c.benefitURL, "/")+BalancePath, creds, map[string]string{"X-Language": "zh-cn"})
+	if err != nil {
+		return nil, err
 	}
-
-	resp, errDo := c.httpClient.Do(req)
-	if errDo != nil {
-		return nil, fmt.Errorf("codearts: token balance request failed: %w", errDo)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	data, errRead := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if errRead != nil {
-		return nil, fmt.Errorf("codearts: read token balance response: %w", errRead)
-	}
-	if resp.StatusCode >= 400 {
-		return nil, &Error{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(data))}
-	}
-
-	var payload struct {
-		ErrorCode string `json:"error_code"`
-		ErrorMsg  string `json:"error_msg"`
-		Result    struct {
-			Channel           string `json:"channel"`
-			TotalQuota        int64  `json:"total_quota"`
-			TotalBalance      int64  `json:"total_balance"`
-			UsedAmount        int64  `json:"used_amount"`
-			DailyTokenLimit   int64  `json:"daily_token_limit"`
-			DailyTokensUsed   int64  `json:"daily_tokens_used"`
-			MonthlyTokenLimit int64  `json:"monthly_token_limit"`
-			MonthlyTokensUsed int64  `json:"monthly_tokens_used"`
-			ExpireTime        int64  `json:"expire_time"`
-		} `json:"result"`
-	}
-	if errUnmarshal := json.Unmarshal(data, &payload); errUnmarshal != nil {
-		return nil, fmt.Errorf("codearts: invalid token balance response: %w", errUnmarshal)
-	}
-	if payload.ErrorCode != "" && payload.ErrorCode != "0000" {
-		if payload.ErrorCode == ErrCodeNoChannelGroup {
-			return nil, c.benefitGatewayDisabled(ctx, Credentials{
-				AccessKey:     accessKey,
-				SecretKey:     secretKey,
-				SecurityToken: securityToken,
-			}, payload.ErrorCode, payload.ErrorMsg)
+	root := ojson.ParseBytes(raw)
+	if code := root.Get("error_code").String(); code != "" && code != "0000" && code != "0" {
+		msg := root.Get("error_msg").String()
+		if diagnose && code == ErrCodeNoChannelGroup {
+			return nil, c.benefitGatewayDisabled(ctx, creds, code, msg)
 		}
-		return nil, &Error{StatusCode: resp.StatusCode, Code: payload.ErrorCode, Message: payload.ErrorMsg}
+		return nil, &Error{StatusCode: http.StatusOK, Code: code, Message: msg}
 	}
-
-	return &TokenBalance{
-		Channel:           payload.Result.Channel,
-		TotalQuota:        payload.Result.TotalQuota,
-		TotalBalance:      payload.Result.TotalBalance,
-		UsedAmount:        payload.Result.UsedAmount,
-		DailyTokenLimit:   payload.Result.DailyTokenLimit,
-		DailyTokensUsed:   payload.Result.DailyTokensUsed,
-		MonthlyTokenLimit: payload.Result.MonthlyTokenLimit,
-		MonthlyTokensUsed: payload.Result.MonthlyTokensUsed,
-		ExpireTime:        payload.Result.ExpireTime,
-	}, nil
+	result := root.Get("result")
+	if !result.IsObject() {
+		result = root.Get("data")
+	}
+	if !result.IsObject() {
+		result = root
+	}
+	if !result.Get("daily_token_limit").Exists() && !result.Get("monthly_token_limit").Exists() && !result.Get("total_quota").Exists() && !result.Get("total_balance").Exists() {
+		return nil, fmt.Errorf("codearts: missing gateway balance")
+	}
+	balance := &TokenBalance{
+		Channel:           result.Get("channel").String(),
+		TotalQuota:        result.Get("total_quota").Float(),
+		TotalBalance:      result.Get("total_balance").Float(),
+		UsedAmount:        result.Get("used_amount").Float(),
+		MonthlyTokenLimit: result.Get("monthly_token_limit").Int(),
+		MonthlyTokensUsed: result.Get("monthly_tokens_used").Int(),
+		ExpireTime:        result.Get("expire_time").Int(),
+	}
+	if limit := result.Get("daily_token_limit").Int(); limit > 0 {
+		balance.DailyTokenLimit = limit
+		balance.DailyTokensUsed = min(limit, max(0, result.Get("daily_tokens_used").Int()))
+		now := time.Now().In(beijing)
+		balance.DailyResetAt = time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, beijing).UnixMilli()
+	}
+	return balance, nil
 }
 
 // urnLeaf extracts the trailing account/user name from a principal URN.
@@ -1003,19 +984,20 @@ func (c *Client) benefitGatewayDisabled(ctx context.Context, creds Credentials, 
 // credit-less account received integers (0), and a strict int64 field turns that
 // into a decode failure for the whole response.
 type pluginStatisticsMetric struct {
-	Name                  string       `json:"name"`
-	Value                 ledgerNumber `json:"value"`
-	UsageTokenNum         ledgerNumber `json:"usage_token_num"`
-	PackageTokenAmount    ledgerNumber `json:"package_token_amount"`
-	PackageCreditAmount   ledgerNumber `json:"package_credit_amount"`
-	PackageCreditUsed     ledgerNumber `json:"package_credit_used"`
-	PackageCreditRemain   ledgerNumber `json:"package_credit_remain"`
-	PackageCreditExpiring ledgerNumber `json:"package_credit_expiring_amount"`
+	Name                  string        `json:"name"`
+	UsageTokenNum         ledgerNumber  `json:"usage_token_num"`
+	PackageTokenAmount    ledgerNumber  `json:"package_token_amount"`
+	PackageCreditAmount   ledgerNumber  `json:"package_credit_amount"`
+	PackageCreditUsed     ledgerNumber  `json:"package_credit_used"`
+	PackageCreditRemain   *ledgerNumber `json:"package_credit_remain"`
+	PackageCreditExpiring ledgerNumber  `json:"package_credit_expiring_amount"`
 }
 
 // pluginStatisticsResponse mirrors GET /snap-manager/v1/statistics/plugin.
 type pluginStatisticsResponse struct {
-	Metrics []pluginStatisticsMetric `json:"metrics"`
+	Code    ledgerNumber              `json:"code"`
+	Data    *pluginStatisticsResponse `json:"data"`
+	Metrics []pluginStatisticsMetric  `json:"metrics"`
 	Package struct {
 		SpecCode        string `json:"spec_code"`
 		Status          string `json:"status"`
@@ -1024,69 +1006,33 @@ type pluginStatisticsResponse struct {
 		IsTokenPackage  bool   `json:"is_token_package"`
 		IsCreditPackage bool   `json:"is_credit_package"`
 	} `json:"package"`
-	StartDate string `json:"start_date"`
-	EndDate   string `json:"end_date"`
+	StartDate any `json:"start_date"`
+	EndDate   any `json:"end_date"`
 }
 
-// Statistics metric names the account menu reads.
-const (
-	// StatisticsMetricTotalCredit is the aggregate credit bucket.
-	StatisticsMetricTotalCredit = "usageTotalPackageCredit"
-	// StatisticsMetricTokenUsage is the chat token bucket.
-	StatisticsMetricTokenUsage = "usageTokenChatMessages"
-)
+// StatisticsMetricTotalCredit is the aggregate credit bucket.
+const StatisticsMetricTotalCredit = "usageTotalPackageCredit"
 
-// fetchPluginStatistics reads the credit ledger the desktop client renders.
-//
-// It sends exactly the headers the client sends -- the snap-manager routes are
-// signature-gated but take no Agent-Type, and adding one is not equivalent.
-func (c *Client) fetchPluginStatistics(ctx context.Context, accessKey, secretKey, securityToken string) (*TokenBalance, error) {
-	endpoint := strings.TrimRight(c.snapHost, "/") + PluginStatisticsPath
-	req, errReq := c.signedRequest(ctx, http.MethodGet, endpoint, nil, Credentials{
-		AccessKey:     accessKey,
-		SecretKey:     secretKey,
-		SecurityToken: securityToken,
-	}, map[string]string{"Content-Type": "application/json"})
-	if errReq != nil {
-		return nil, errReq
+// The statistics route takes no Agent-Type header.
+func (c *Client) fetchPluginStatistics(ctx context.Context, creds Credentials) (*TokenBalance, error) {
+	raw, err := c.signedGetJSON(ctx, strings.TrimRight(c.snapHost, "/")+PluginStatisticsPath, creds, map[string]string{"Content-Type": "application/json"})
+	if err != nil {
+		return nil, err
 	}
-
-	resp, errDo := c.httpClient.Do(req)
-	if errDo != nil {
-		return nil, fmt.Errorf("codearts: plugin statistics request failed: %w", errDo)
-	}
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-	data, errRead := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if errRead != nil {
-		return nil, fmt.Errorf("codearts: read plugin statistics response: %w", errRead)
-	}
-	if resp.StatusCode >= 400 {
-		return nil, &Error{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(data))}
-	}
-
 	var parsed pluginStatisticsResponse
-	if errUnmarshal := json.Unmarshal(data, &parsed); errUnmarshal != nil {
-		return nil, fmt.Errorf("codearts: invalid plugin statistics response: %w", errUnmarshal)
+	if errDecode := json.Unmarshal(raw, &parsed); errDecode != nil {
+		return nil, fmt.Errorf("codearts: invalid plugin statistics response: %w", errDecode)
+	}
+	if parsed.Code != 0 {
+		return nil, fmt.Errorf("codearts: statistics error %v", parsed.Code)
+	}
+	if parsed.Data != nil {
+		parsed = *parsed.Data
 	}
 	if len(parsed.Metrics) == 0 {
 		return nil, fmt.Errorf("codearts: plugin statistics response has no metrics")
 	}
-
-	balance := &TokenBalance{Package: parsed.Package.PackageNameEn, SpecCode: parsed.Package.SpecCode}
-	for _, metric := range parsed.Metrics {
-		switch metric.Name {
-		case StatisticsMetricTotalCredit:
-			balance.TotalQuota = metric.PackageCreditAmount.Int64()
-			balance.UsedAmount = metric.PackageCreditUsed.Int64()
-			balance.TotalBalance = metric.PackageCreditRemain.Int64()
-			balance.ExpiringAmount = metric.PackageCreditExpiring.Int64()
-		case StatisticsMetricTokenUsage:
-			balance.DailyTokenLimit = metric.PackageTokenAmount.Int64()
-			balance.DailyTokensUsed = metric.UsageTokenNum.Int64()
-		}
-	}
-	balance.CreditsKnown = true
+	balance := parsed.balance()
+	c.addCreditExpiries(ctx, creds, balance)
 	return balance, nil
 }
