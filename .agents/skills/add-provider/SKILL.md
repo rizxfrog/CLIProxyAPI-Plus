@@ -31,23 +31,28 @@ This is **not** configuring an AI client to use CLIProxyAPI, adding a model alia
 
 ## Execution sequence
 
-1. **Inventory:** record repository revision/dirty state, supplied artifact versions, and a stable lowercase Provider key. Preserve unrelated changes.
+1. **Inventory:** record the revision and existing changes of each checkout (proxy, panel, Home), supplied artifact versions, and a stable lowercase Provider key. Isolate concurrent work, including shared registration files. Do not stage a nested checkout as part of its parent.
 2. **Recover a protocol contract:** authentication, refresh, inference, streaming, tools, models, reasoning, errors, quota, and account identity. Classify each finding as source-confirmed, runtime-confirmed, inferred, or unknown. Use the worksheet in the guide.
 3. **Select the implementation:** native integration is the default for a built-in channel request. Use plugins only if requested or clearly better for the agreed deployment; document the same lifecycle coverage. Port protocol semantics, not another project's server/router/scheduler.
 4. **Build a vertical slice:** login → persisted auth → restart/load → registered model/executor → one non-streaming request through an existing public frontend.
-5. **Finish the lifecycle:** management OAuth, automatic refresh and rotation persistence, streaming, both requested frontend formats, tools, usage, quota reporting, cooldown/failover/recovery, hot reload/removal, and diagnostics.
-6. **Verify:** run deterministic mock-backed tests, format Go changes, run focused tests and the required server build, then broad regressions and authorized live checks where available. Never call mocked success a live verification.
+5. **Finish the lifecycle:** management login, automatic refresh and rotation persistence, streaming, every requested API format, tools, usage, quota reporting, cooldown/failover/recovery, hot reload/removal, and diagnostics.
+6. **Verify:** use the guide's acceptance matrix. Run focused deterministic tests through public handlers and the real manager, format Go changes, and run the required server build. Exercise changed UI surfaces against a local fixture. Never mistake a mock for live authorization or verification.
 7. **Deliver:** source contract, changed files and registration checklist, login/config/request examples, license notes, command results, capability matrix, and explicit unsupported/blocked/unverified items.
 
 ## Non-negotiable gates
 
 - OAuth and refresh must be reachable from the supported product entrypoints, not merely implemented in an unused helper. If the source only supports cookie import or offers no OAuth flow, stop short of claiming OAuth support and explain the capability gap.
 - Keep Provider identity separate from upstream wire format: a new Provider may reuse an existing translator without impersonating Codex.
-- Register models for the actual credential/plan. A static model list without routing registration is not integration.
+- Publish the actual account's models after load and committed renewal. Prove additions and revocations through listing **and** selection. Distinguish a failed lookup from a successful empty catalog.
+- Use `/v8/management` for new management behavior, not deprecated v0 routes. Keep management-key failures distinct from upstream credential rejection. Verify CLI, embedded SDK, management, TUI and Home entrypoints as applicable.
+- Preserve documented agreement, eligibility and region checks. Disclose suspension and billing risks before live use. Never forward credentials or custom auth headers to an untrusted redirect.
 - Implement the complete current `ProviderExecutor` interface. Do not silently stub refresh, streaming, or token counting as successful empty responses.
 - Preserve thinking's canonical normalization → provider application pipeline.
+- Apply user payload rules exactly once, after all built-in business mutations, on every applicable path. Test that overrides survive and filtered fields stay absent on the wire.
 - Distinguish usage accounting, measured quota, and scheduler cooldown. Unknown quota is not zero or unlimited. Local reset does not reset the upstream subscription.
-- Preserve real error status, retry/reset information, and credential-vs-model scope. Do not retry a partially delivered stream on another account.
+- Trace HTTP, in-band JSON and stream errors through the manager to the selected account and effective retry deadline. Test token expiry separately from service suspension, including renewal during suspension.
+- Never replay partially delivered output. Release upstream queue/session resources on completion, refusal, cancellation and truncation where required by the protocol.
+- For panel changes, exercise login, Auth Files and Quota Management in a browser; check distinct provider identities and actual refresh requests. Drive changed TUI flows in a PTY. Report any unverified surface.
 - Use shared auth, store, proxy, cancellation, usage, and scheduling infrastructure. Do not create a second credential store or account scheduler.
 - Follow repository timeout rules; do not copy arbitrary network deadlines from a reference implementation.
 - New executor helpers belong in `internal/runtime/executor/helps/`. Translator changes must obey the repository's translator-only restriction.
@@ -55,4 +60,4 @@ This is **not** configuring an AI client to use CLIProxyAPI, adding a model alia
 
 ## Completion language
 
-Report one of: **complete and live-verified**, **implemented and mock-verified; live checks pending**, or **partial/blocked**. List evidence separately for OAuth, refresh, both frontend formats, streaming/tools, and quota scheduling. A successful `go build` alone never proves Provider support.
+Report one of: **complete and live-verified**, **implemented and mock-verified; live checks pending**, or **partial/blocked**. List evidence separately for login, refresh, model publication, each API format, streaming/tools, quota observation, scheduling and UI. A successful `go build` alone never proves Provider support.

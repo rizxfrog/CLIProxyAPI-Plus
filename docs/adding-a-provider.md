@@ -88,16 +88,18 @@ Never commit access/refresh tokens, cookies, authorization codes, private keys, 
 
 ## 3. Current source map: use Codex as the lifecycle reference
 
-The following paths and key symbols were inspected at baseline commit `fdb74a39`. This is a navigation map, not a stable interface specification. Re-read the working tree before implementing; preserve unrelated edits. Codex has specialized behavior that a new Provider may not need.
+Use this map for navigation, not as a stable interface specification. Check each checkout's revision and existing changes independently, including a nested `frontend/` or a separate Home repository. Preserve concurrent edits to shared registration files. Verify and report each repository separately. Codex has specialized behavior that a new Provider may not need.
 
 | Responsibility | Read first | What to learn/check |
 | --- | --- | --- |
 | Low-level Codex auth | `internal/auth/codex/` (`openai_auth.go`, `token.go`, `oauth_server.go`) | OAuth exchange/refresh, token representation and callback mechanics |
 | SDK login contract | `sdk/auth/interfaces.go`, `sdk/auth/codex.go`, `sdk/auth/codex_device.go`, `sdk/auth/manager.go` | `Authenticator`, `LoginOptions`, `Login`, `RefreshLead`, shared save path |
 | CLI login wiring | `internal/cmd/auth_manager.go`, `internal/cmd/openai_login.go`, `cmd/server/main.go` | Default authenticators, `DoCodexLogin`, flags and dispatch |
-| Embedded service login wiring | `sdk/cliproxy/service_auth.go` | `newDefaultAuthManager` is a separate registration site from CLI auth |
-| Management login | `internal/api/handlers/management/auth_files_provider_oauth.go` | `RequestCodexToken`: URL/state, pending session, callback, token exchange, `saveTokenRecord` |
-| Management session/callback | `internal/api/handlers/management/oauth_sessions.go`, `internal/api/handlers/management/oauth_callback.go`, `internal/api/server_routes.go`, `internal/api/server_management.go` | Provider normalization, pending-session validation, public callback and protected auth routes |
+| SDK grants and embedded login | `sdk/auth/providers.go`, `sdk/auth/refresh_registry.go`, `sdk/cliproxy/service_auth.go` | `builtInGrants`, `NewDefaultManager`, session names, renewal lead, `BuiltInRefreshReason` and `RefreshCredential`; check CLI registration separately |
+| Management login | `internal/api/server_management_v8.go`, `internal/api/handlers/management/auth_files_v8.go`, `internal/api/handlers/management/auth_files_provider_oauth.go` | Protected v8 routing, `StartOAuthV8` dispatch, exchange and save |
+| Management session/callback | `internal/api/handlers/management/oauth_sessions.go`, `internal/api/handlers/management/oauth_callback.go` | Provider normalization, cancellation, pending-session validation and callback ownership |
+| Dynamic catalog updates | `sdk/cliproxy/service_lifecycle.go`, `sdk/cliproxy/service_auth.go`, `sdk/cliproxy/deveco_models.go`, `sdk/cliproxy/model_registry.go` | Observe committed updates, fence stale publications and refresh scheduler entries |
+| Final request construction | `internal/runtime/executor/helps/deveco.go` | `NewPayloadFinalizer` and `FinalizeDoc` on the translated business payload before transport |
 | SDK management facade | `sdk/api/management.go` | Exposed login methods and shared OAuth session helpers; extend only if the SDK surface requires it |
 | Credential load/watch | `sdk/auth/filestore.go`, `internal/watcher/synthesizer/file.go`, `sdk/cliproxy/service_auth.go` | Auth file schema, metadata-to-runtime conversion, add/update/remove and registration |
 | Executor contract | `sdk/cliproxy/auth/conductor.go`, `sdk/cliproxy/executor/` | `ProviderExecutor`, `Request`, `Options`, `Response`, `StreamResult` |
@@ -149,6 +151,9 @@ These signatures are a contract sketch, not a copy-paste file with import declar
 ### A. OAuth, refresh, and persistence
 
 - Put protocol-specific auth code under `internal/auth/<provider>/` and an SDK authenticator in `sdk/auth/`.
+- Record product agreement, account verification, plan and region prerequisites, and any documented suspension or billing risks. Preserve checks; never create fake consent markers outside isolated test fixtures. Explain risks before asking for live authorization. Accept sensitive imports through protected request bodies or private files, not token-valued CLI arguments or logs.
+- Use `/v8/management` for new management behavior. Do not extend deprecated `/v0/management`. Distinguish shared code callbacks, provider-owned loopback listeners, device polling and credential import. A loopback listener on the proxy is not reachable through a remote user's browser by default. Verify cancel/expiry closes the listener and a late callback cannot save credentials.
+- Restrict credential-bearing requests to the intended HTTPS authority. Reject unsafe redirects, including 307/308, even with an injected client: custom token headers may survive a redirect. Test with a second local origin that must receive no credentials. Redact errors containing temporary-token URLs or raw upstream bodies.
 - Recover the actual flow: authorization code + PKCE, device authorization, or another supported flow. Implement state verification, redirect rules, error responses, cancellation, listener cleanup, and device polling semantics where applicable. An imported cookie is not OAuth.
 - Honor `NoBrowser`, callback-port and manual/headless behavior where the upstream flow allows them. Do not promise arbitrary callback ports if its redirect URI is fixed.
 - Persist through the existing auth manager/store path. Choose collision-resistant account identifiers so two accounts do not overwrite each other. Preserve Provider type, account/tenant/plan metadata, expiry, proxy, disabled/prefix settings and other applicable common fields.
@@ -167,6 +172,18 @@ These signatures are a contract sketch, not a copy-paste file with import declar
 - Prefer verified upstream discovery where available, with a justified static fallback. Do not invent models or publish inaccessible paid models for every plan. Verify model visibility and actual selection through the public model and inference endpoints.
 - Add configuration only where necessary, including example config and serialization/reload tests if new fields are introduced. OAuth-only integration does not require an API-key configuration block merely because Codex has one.
 
+#### Dynamic catalogs after renewal
+
+Test the committed credential, not just the discovery response. A store may suppress watcher events for its own writes. Follow the existing publication path from a committed update to `completeModelRegistrationForAuth` and `RefreshSchedulerEntry` or the provider's equivalent. Do not publish an in-flight network result over a newer credential. If subscribing to manager updates, remove the hook at shutdown and avoid network work inside callbacks.
+
+| Fixture | Expected result |
+| --- | --- |
+| Account A changes from X to Y; B still owns X | A serves Y, never X; X remains routable through B. Check per-account selection, not only `/v1/models`. |
+| Successful authoritative empty list | Remove all prior routes for that account. Do not repopulate from generic defaults. |
+| Transient failure or malformed response | Do not interpret failure as revocation. Retain the last valid same-account snapshot where allowed; never invent initial entitlements. |
+| Account removed, disabled or replaced during discovery | Discard stale work. Do not resurrect routes or overwrite current aliases, exclusions or prefixes. |
+| Restart after renewal | Reload the new catalog and verify model capabilities, not only IDs, survive serialization. |
+
 ### C. Executor and translation
 
 - Start with one non-streaming request through an existing frontend, then implement streaming and the other required frontend formats.
@@ -180,6 +197,17 @@ These signatures are a contract sketch, not a copy-paste file with import declar
 - Do not transparently switch accounts after output has reached the caller; retries must not duplicate text or tool execution. Reuse existing retry policy rather than multiplying retries inside the executor.
 - Implement `CountTokens` with an appropriate tokenizer/estimate or an explicit supported error; never return a fabricated zero-success response. Implement `HttpRequest` with the correct credentials/proxy for its intended use and leave response-body ownership to the caller.
 - Follow `AGENTS.md`: helpers go under `internal/runtime/executor/helps/`, translator edits must be part of the broader integration (or obey the translator-only permission workflow), and no new post-connection network deadlines are allowed. Do not copy arbitrary timeout values from a reference project.
+
+#### Final payload and stream checks
+
+Keep one `*ojson.Doc` across semantic mutations. Translate, resolve the model, normalize thinking, inject defaults and remove unsupported fields **before** applying user payload rules exactly once to the final business payload. Only framing, serialization, signing and read-only validation may follow. Do not restore filtered fields on a retry. For each applicable JSON, SSE, WebSocket, continuation, fallback, image and token-count path, override a built-in default and filter an injected field. Assert on the captured outbound payload or the input to local counting, not just the helper return value.
+
+| Upstream fixture | Required assertion |
+| --- | --- |
+| HTTP refusal, HTTP 200 error object, or first SSE error after a heartbeat | Preserve the equivalent failure classification and retry hints. Only the shared policy may retry before user-visible output. |
+| Error after text or tool deltas | Surface the failure and preserve available usage; no second account may replay the turn. |
+| Assistant content quoting a suspension or quota message | Treat as generated output. Classify only protocol-defined refusal fields or events. |
+| Cancellation during a blocked read, rejection, malformed frame, premature EOF, normal finish | Close bodies and channels. If the protocol allocates a queue slot, assert one release for each acquired slot using the same account, session and task identifiers. |
 
 ### D. Quota management is three separate responsibilities
 
@@ -202,6 +230,25 @@ Requirements:
 
 If CLIProxyAPIHome coordinates credentials/dispatch in the deployment, inspect whether auth refresh, metadata, models and cooldown need corresponding Home changes. If that repository is missing, state the dependency and request its path; local success does not prove coordinated deployment support.
 
+#### Trace the effective scheduling decision
+
+Trace the typed executor error (`StatusCode`, `RetryAfter`, `IsCredentialScoped` where applicable) through non-stream and stream result construction, `MarkResult` / `ApplyCredentialResult`, and `ModelAvailability`. The presence of a retry hint does not prove the manager honors it. For example, an ordinary 403 can receive a fixed 30-minute deadline even when a service explicitly reports a longer suspension. Keep exceptions narrow and test unaffected providers.
+
+Use two accounts and two models. Assert the actual next account and deadline, not just the upstream error. For an account suspension, check both models on A while B continues serving. For a model-only refusal, check that A's other model remains available. Rotate A's token during suspension and confirm the service hold survives. Check immediately before and after recovery with a valid token; separately test an expired token with no service hold. Otherwise an expired token can mask a broken cooldown test.
+
+#### Keep provider authentication separate from management authentication
+
+Exercise the protected router with a configured management secret. A missing or invalid management key must fail before upstream dispatch. An upstream 401 must not log the operator out of the panel. Classify provider-specific error codes first, use shared renewal at most once for a refreshable rejected token, then map failures through `writeQuotaError` or the corresponding management helper. Test that failed and successful probes neither clear cooldowns nor issue chat requests. Switch from credits to token windows only on documented fallback signals, not arbitrary errors. Verify that an actual zero balance remains distinct from missing data.
+
+### E. Management panel and terminal acceptance
+
+When the panel checkout is available, follow an existing native provider through `src/features/oauth`, `src/services/api`, `src/features/authFiles`, `src/features/quota`, the quota store and validators. Check dashboard, timeline, reset scheduling, icons and every supported locale where applicable. Keep distinct account variants separate even if they share a wire protocol or display brand.
+
+1. Serve the built panel with synthetic accounts and same-origin management fixtures. In a browser, exercise login, polling, cancellation, rejected credentials and success. Check the actual provider key, route, method and body without recording secrets.
+2. In **Auth Files**, check All and provider-specific tabs, disabled accounts and single-account refresh. In **Quota Management**, check classification, bulk refresh, loading/error recovery and cached observations. Confirm the requested `auth_index` matches the card.
+3. Render a balance without a total, a real zero, multiple enabled windows and a missing reading. Verify used versus remaining, units, time zones, reset countdowns and observation times. Check that an upstream auth rejection leaves the management session usable.
+4. Run focused UI tests, type checking and the production build. Drive changed TUI flows in a PTY against local fixtures; check `internal/tui/client.go` and `internal/tui/oauth_tab.go` for provider mapping and callback mode. Distinguish local fixture checks from real browser authorization.
+
 ## 6. Acceptance matrix
 
 Use local `httptest` servers or injectable transports and synthetic credentials. Do not depend on internet access or real subscriptions in unit tests. Use controllable clocks and deterministic synchronization, not wall-clock sleeps for expiry/cooldown tests.
@@ -220,16 +267,20 @@ Use local `httptest` servers or injectable transports and synthetic credentials.
 | Quota | Parse units/windows/resets, absent/unknown data, freshness, malformed input, authenticated probe/passive signals |
 | Scheduling | 429/retry hints, model-vs-account scope, failover to second credential, no partial-stream replay, deterministic recovery |
 | Regression | Existing Codex/auth/registry/translator/thinking tests and affected provider paths remain working |
-| Live acceptance | User-assisted OAuth → model listing → both requested frontend formats → real refresh and quota where possible; record each unverified capability |
+| Dynamic models | Renewal changes routes and capabilities; empty, failed and stale discoveries have distinct outcomes (5B) |
+| Payload and cleanup | Wire-level override/filter assertions, no partial replay, protocol-specific cleanup on every exit (5C) |
+| Recovery | Actual sibling-model and second-account selection, deadline across rotation, independent expiry check (5D) |
+| Management surfaces | Protected v8 routes, no upstream-triggered panel logout, browser and PTY evidence for affected surfaces (5D–5E) |
+| Live acceptance | User-assisted login → model listing → each requested API format → real refresh and quota where possible; record each unverified capability |
 
-Run and record commands and outcomes:
+Run and record commands and outcomes. These are examples: select affected packages and test names with `-run`, including callers. Use broader commands only when narrower checks cannot cover the change. Format only the files you changed in a shared checkout:
 
 ```bash
-# When Go files changed; inspect the resulting diff for unrelated formatting.
-gofmt -w .
+# Set provider and changed_go_files (a Bash array including new files) first.
+gofmt -w "${changed_go_files[@]:?supply changed Go files}"
 
 # Adapt package paths to the implemented Provider and touched areas.
-go test ./internal/auth/<provider> ./sdk/auth ./internal/runtime/executor/...
+go test "./internal/auth/${provider:?set provider}" ./sdk/auth ./internal/runtime/executor/...
 go test ./internal/api/... ./internal/watcher/... ./sdk/cliproxy/... ./internal/registry/...
 go test ./internal/translator/... ./internal/thinking/...
 
@@ -256,7 +307,7 @@ Provide runnable smoke examples using this proxy's existing `/v1/models`, `/v1/c
 | Works for an hour, then 401 | Runtime refresh or persisted rotation missing | Executor `Refresh`, refresh lead/scheduling, watcher stale-state handling |
 | Chat works but Messages fails | Missing translator pair/import or wrong response format | Translator registry and frontend-specific fixtures |
 | Stream hangs or tools corrupt | Wrong framing, terminal handling or tool-ID/argument assembly | Fragmented stream fixtures and cancellation tests |
-| Quota UI works but requests hammer an exhausted account | Probe/display not connected to error/cooldown policy | Manager result/error path and two-account regression |
+| Quota UI works but requests hammer an exhausted account | Inference refusal lost its scope or retry deadline | Trace manager results and selection; do not drive cooldown from the display probe |
 | A quota probe failure disables a usable account | Observation confused with scheduler state | Separate snapshot updates from routing policy |
 | Quota reset promises fresh upstream credits | Local reset semantics misrepresented | Correct management/API documentation |
 
