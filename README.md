@@ -22,6 +22,7 @@ Management frontend repository: [Cli-Proxy-API-Management-Center](https://github
 | CodeBuddy CN | `codebuddy-cn` | OAuth / API Key | `--codebuddy-cn-login` or `codebuddy-cn-api-key` (gateway `copilot.tencent.com`) |
 | CodeBuddy International | `codebuddy-ai` | OAuth / API Key | `--codebuddy-ai-login` or `codebuddy-ai-api-key` (gateway `www.codebuddy.ai`) |
 | Devin | `devin` | OAuth | `--devin-login` |
+| [Huawei DevEco Code](docs/providers/deveco-integration.md) | `deveco` | Mainland China HUAWEI ID | `--deveco-login` or `--deveco-jwt-file <path>`; unofficial, account suspension risk |
 | TRAE SOLO CN | `trae` | Desktop client credential | Configure `trae-api-key`; sign-in is initiated from the management panel |
 | DuMate | `dumate` | Desktop client credential | install Dumate on windows and login it, use dumate-creds.py to export the json。i haven't find a fittable OAuth for dumate |
 | DeepSeek Web | `deepseek-web` | Browser session | Configure `deepseek-web-api-key` (copy the userToken from chat.deepseek.com) |

@@ -22,6 +22,7 @@
 | CodeBuddy 中国版 | `codebuddy-cn` | OAuth / API Key | `--codebuddy-cn-login` 或 `codebuddy-cn-api-key`（网关 `copilot.tencent.com`） |
 | CodeBuddy 国际版 | `codebuddy-ai` | OAuth / API Key | `--codebuddy-ai-login` 或 `codebuddy-ai-api-key`（网关 `www.codebuddy.ai`） |
 | Devin | `devin` | OAuth | `--devin-login` |
+| [华为 DevEco Code](docs/providers/deveco-integration.md) | `deveco` | 中国大陆实名华为账号 | `--deveco-login` 或 `--deveco-jwt-file <路径>`；非官方接入，存在停用风险 |
 | TRAE SOLO CN | `trae` | 桌面端凭据 | 配置 `trae-api-key`；登录通过管理面板发起 |
 | 百度搭子 | `dumate` | 桌面端凭据 | 在Windows上安装Dumate并登录后，用脚本dumate-creds.py导出登录凭证json。dumate目前没有合适的OAuth |
 | DeepSeek Web | `deepseek-web` | 浏览器会话 | 配置 `deepseek-web-api-key`（从 chat.deepseek.com 复制 userToken） |

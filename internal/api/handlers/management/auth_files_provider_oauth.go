@@ -1791,7 +1791,7 @@ func (h *Handler) requestTraeToken(c *gin.Context, pkce bool) {
 		return
 	}
 	if pkce {
-		oauthSessions.registerBuiltin(state, "trae", oauthSessionProxyURLFromContext(c), login)
+		oauthSessions.registerBuiltin(state, "trae", oauthSessionProxyURLFromContext(c), oauthSession{traeLogin: login})
 	} else {
 		RegisterOAuthSession(state, "trae")
 	}

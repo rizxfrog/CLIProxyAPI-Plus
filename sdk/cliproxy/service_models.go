@@ -203,6 +203,9 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		models = publication.ApplyExcludedModels(models, excluded)
 	case constant.AirJelly:
 		models = publication.ApplyExcludedModels(registry.GetAirJellyModels(), excluded)
+	case constant.DevEco:
+		allowCustomModels = false
+		models = devEcoModels(a.Metadata)
 	case constant.Dumate:
 		// The Dumate client's local backend exposes no model-list endpoint, so
 		// the embedded catalog is authoritative for this provider.

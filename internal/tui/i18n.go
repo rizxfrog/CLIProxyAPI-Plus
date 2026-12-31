@@ -184,6 +184,7 @@ var zhStrings = map[string]string{
 	"oauth_submit_fail":    "✗ 提交回调失败",
 	"oauth_waiting":        "  等待认证中...",
 	"oauth_user_code":      "  用户码:",
+	"oauth_loopback_hint":  "  请在代理服务器所在的设备上打开上述链接并完成登录，浏览器将自动回调。",
 	"oauth_device_hint":    "  设备码登录：在浏览器打开上述链接并确认授权，无需粘贴回调 URL。",
 	"oauth_device_expires": "  设备码将在 %d 秒后过期。",
 
@@ -341,6 +342,7 @@ var enStrings = map[string]string{
 	"oauth_submit_fail":    "✗ Callback submission failed",
 	"oauth_waiting":        "  Waiting for authentication...",
 	"oauth_user_code":      "  User code:",
+	"oauth_loopback_hint":  "  Open the URL on the proxy host and sign in. The browser will return automatically.",
 	"oauth_device_hint":    "  Device-code login: open the URL above and approve access. No callback URL paste is required.",
 	"oauth_device_expires": "  Device code expires in %d seconds.",
 

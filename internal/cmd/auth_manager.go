@@ -30,6 +30,7 @@ func newAuthManager() *sdkAuth.Manager {
 		sdkAuth.NewTraeAuthenticator(),
 		sdkAuth.NewClineAuthenticator(),
 		sdkAuth.NewDevinAuthenticator(),
+		sdkAuth.NewDevEcoAuthenticator(),
 		sdkAuth.NewMetaAuthenticator(),
 		sdkAuth.NewFloatboatAuthenticator(),
 		sdkAuth.NewLobsteraiServerAuthenticator(),

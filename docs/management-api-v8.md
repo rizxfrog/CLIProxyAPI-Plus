@@ -203,6 +203,8 @@ retain the corresponding business operation's fields.
 | `/cline-auth-callback` | POST | Submit a pasted Cline callback URL or code. |
 | `/xiaohuanxiong-auth-callback` | POST | Submit a pasted Xiaohuanxiong callback URL or code. |
 | `/codearts-auth-callback` | POST | Submit a pasted CodeArts callback URL or code. |
+| `/deveco-login` | POST | Validate a previously authorized DevEco JWT (`{"jwt":"<token>"}`) and save the account. |
+| `/deveco-quota?auth_index=<index>` | GET | Query [DevEco](providers/deveco-integration.md) credits or the account's enabled token windows without sending an inference request. |
 | `/floatboat-auth-callback` | POST | Submit a pasted FloatBoat callback URL. |
 | `/web-login/qwen-web` | POST | Acquire and store a Qwen Web browser session. |
 | `/plugins` | GET | List installed plugins (registered entries include runtime `priority`, `fused`, `artifact_sha256`, `runtime_generation`, and active `management_routes`; disabled or fused plugins advertise empty `management_routes`). |
@@ -282,7 +284,7 @@ Aliases in `models`, plugin defaults and global rules can still apply.
 The login URL is shared by all providers. Set the required `provider` query
 parameter to `claude`, `codex`, `antigravity`, `kimi`, `kimi-ai`,
 `codebuddy-cn`, `codebuddy-ai`, `minimax`, `minimax-cn`, `qoder-cn`,
-`qoder-ai`, `xai`, `trae`, `cline`, `xiaohuanxiong`, `codearts`, `devin`,
+`qoder-ai`, `xai`, `trae`, `cline`, `xiaohuanxiong`, `codearts`, `deveco`, `devin`,
 `google-ultra`, `copilot`, `meta`, `floatboat`, or a registered plugin provider ID. For example:
 
 ```http

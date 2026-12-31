@@ -80,6 +80,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/loomy-quota", s.mgmt.GetLoomyQuota)
 	v8.GET("/airjelly-quota", s.mgmt.GetAirJellyQuota)
 	v8.GET("/codearts-quota", s.mgmt.GetCodeArtsQuota)
+	v8.GET("/deveco-quota", s.mgmt.GetDevEcoQuota)
 	v8.GET("/qoder-cn-quota", s.mgmt.GetQoderCNQuota)
 	v8.GET("/qoder-ai-quota", s.mgmt.GetQoderCNQuota)
 	v8.GET("/minimax-quota", s.mgmt.GetMinimaxQuota)
@@ -128,6 +129,7 @@ func (s *Server) registerManagementV8Routes() {
 	// are separate endpoints instead of the shared oauth/auth-url contract.
 	v8.POST("/loomy-sms-code", s.mgmt.RequestLoomySMSCode)
 	v8.POST("/loomy-login", s.mgmt.PostLoomyLogin)
+	v8.POST("/deveco-login", s.mgmt.PostDevEcoLogin)
 	v8.POST("/airjelly/oauth/start", s.mgmt.StartAirJellyOAuth)
 	v8.POST("/airjelly/oauth/complete", s.mgmt.CompleteAirJellyOAuth)
 	v8.POST("/airjelly/login", s.mgmt.LoginAirJellyPassword)

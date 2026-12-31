@@ -34,6 +34,7 @@ var oauthProviders = []oauthProvider{
 	{"xAI", "xai-auth-url", "⬛", true},
 	{"Xiaohuanxiong (Raccoon)", "xiaohuanxiong-auth-url", "🦝", false},
 	{"CodeArts (Huawei)", "codearts-auth-url", "🟥", false},
+	{"DevEco Code (Huawei)", "deveco-auth-url", "CN", false},
 	{"Meta", "meta-auth-url", "🔵", true},
 	{"Cline", "cline-auth-url", "🟢", false},
 	{"FloatBoat (aoe.chat)", "floatboat-auth-url", "⛵", false},
@@ -311,7 +312,7 @@ func (m oauthTabModel) startOAuth(provider oauthProvider, generation int) tea.Cm
 		userCode := getString(data, "user_code")
 		flow := strings.ToLower(strings.TrimSpace(getString(data, "flow")))
 		expiresIn := int(getFloat(data, "expires_in"))
-		deviceFlow := provider.deviceFlow || flow == "device" || userCode != ""
+		deviceFlow := provider.deviceFlow || flow == "device" || userCode != "" || (flow == "auto" && oauthV8Provider[provider.apiPath] == "deveco")
 
 		// Try to open browser (best effort)
 		_ = openBrowser(authURL)
@@ -614,11 +615,16 @@ func (m oauthTabModel) renderDeviceMode() string {
 		sb.WriteString("  " + codeStyle.Render(m.userCode) + "\n\n")
 	}
 
-	sb.WriteString(helpStyle.Render(T("oauth_device_hint")))
-	sb.WriteString("\n")
-	if m.expiresIn > 0 {
-		sb.WriteString(helpStyle.Render(fmt.Sprintf(T("oauth_device_expires"), m.expiresIn)))
+	if m.providerKey == "deveco" {
+		sb.WriteString(helpStyle.Render(T("oauth_loopback_hint")))
 		sb.WriteString("\n")
+	} else {
+		sb.WriteString(helpStyle.Render(T("oauth_device_hint")))
+		sb.WriteString("\n")
+		if m.expiresIn > 0 {
+			sb.WriteString(helpStyle.Render(fmt.Sprintf(T("oauth_device_expires"), m.expiresIn)))
+			sb.WriteString("\n")
+		}
 	}
 	sb.WriteString("\n")
 	sb.WriteString(warningStyle.Render(T("oauth_waiting")))

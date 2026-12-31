@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/deveco"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/googleultra"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -152,6 +153,14 @@ func RefreshCredential(ctx context.Context, cfg *config.Config, a *cliproxyauth.
 		updated, err = RefreshMeta(ctx, cfg, a, MetaDCAToken(a), client)
 	case "copilot":
 		updated, err = RefreshCopilot(ctx, client, a, grantString(a.Metadata, "refresh_token"))
+	case "deveco":
+		if client == nil && a.ProxyURL == "" && cfg != nil {
+			client, err = deveco.NewClient(cfg.ProxyURL)
+			if err != nil {
+				return GrantRefreshResult{}, err
+			}
+		}
+		updated, err = RefreshDevEco(ctx, client, a)
 	case "google-ultra":
 		updated, err = RefreshGoogleUltra(ctx, cfg, a, client, "")
 	}

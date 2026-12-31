@@ -437,6 +437,8 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		h.RequestCodeArtsToken(c)
 	case "devin":
 		h.requestDevinToken(c, true)
+	case "deveco":
+		h.requestDevEcoToken(c)
 	case "copilot":
 		h.requestCopilotToken(c)
 	case "meta":

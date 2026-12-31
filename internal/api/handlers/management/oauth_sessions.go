@@ -1,6 +1,7 @@
 package management
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
@@ -53,6 +54,7 @@ type oauthRecoveryTarget struct {
 
 type oauthSession struct {
 	traeLogin       *traeauth.LoginSession
+	cancelLogin     context.CancelFunc
 	Provider        string
 	Status          string
 	Source          string
@@ -100,12 +102,20 @@ func newOAuthSessionStore(ttl time.Duration) *oauthSessionStore {
 	}
 }
 
+func (session *oauthSession) stopLogin() {
+	if session.cancelLogin != nil {
+		session.cancelLogin()
+		session.cancelLogin = nil
+	}
+}
+
 func (s *oauthSessionStore) purgeExpiredLocked(now time.Time) {
 	for state, session := range s.sessions {
 		if (session.Completed || (!session.Committing && !session.SIWCCommitting)) && !session.ExpiresAt.IsZero() && now.After(session.ExpiresAt) {
 			if session.SIWC != nil {
 				session.SIWC.cancel()
 			}
+			session.stopLogin()
 			delete(s.sessions, state)
 		}
 	}
@@ -116,10 +126,10 @@ func (s *oauthSessionStore) Register(state, provider string) {
 }
 
 func (s *oauthSessionStore) RegisterWithProxy(state, provider, proxyURL string) {
-	s.registerBuiltin(state, provider, proxyURL, nil)
+	s.registerBuiltin(state, provider, proxyURL, oauthSession{})
 }
 
-func (s *oauthSessionStore) registerBuiltin(state, provider, proxyURL string, login *traeauth.LoginSession) {
+func (s *oauthSessionStore) registerBuiltin(state, provider, proxyURL string, session oauthSession) {
 	state = strings.TrimSpace(state)
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	proxyURL = strings.TrimSpace(proxyURL)
@@ -132,15 +142,12 @@ func (s *oauthSessionStore) registerBuiltin(state, provider, proxyURL string, lo
 	defer s.mu.Unlock()
 
 	s.purgeExpiredLocked(now)
-	s.sessions[state] = oauthSession{
-		traeLogin: login,
-		Provider:  provider,
-		Status:    "",
-		Source:    oauthSessionSourceBuiltin,
-		ProxyURL:  proxyURL,
-		CreatedAt: now,
-		ExpiresAt: now.Add(s.ttl),
-	}
+	session.Provider = provider
+	session.Source = oauthSessionSourceBuiltin
+	session.ProxyURL = proxyURL
+	session.CreatedAt = now
+	session.ExpiresAt = now.Add(s.ttl)
+	s.sessions[state] = session
 }
 
 func (s *oauthSessionStore) RegisterPlugin(state, provider string, metadata map[string]any) error {
@@ -197,6 +204,7 @@ func (s *oauthSessionStore) SetError(state, message string) {
 	if !ok || session.Completed || session.Committing {
 		return
 	}
+	session.stopLogin()
 	session.traeLogin = nil
 	session.Status = redactSessionProxyInString(message, session.ProxyURL)
 	session.ProxyURL = ""
@@ -224,6 +232,7 @@ func (s *oauthSessionStore) FailCommit(state, message string) {
 	if !ok || session.Completed {
 		return
 	}
+	session.stopLogin()
 	session.traeLogin = nil
 	session.Status = redactSessionProxyInString(message, session.ProxyURL)
 	session.ProxyURL = ""
@@ -295,6 +304,7 @@ func (s *oauthSessionStore) CompleteWithOutcome(state, authID, savedGrantHash st
 	session.Status = ""
 	session.ProxyURL = ""
 	session.Metadata = nil
+	session.stopLogin()
 	session.traeLogin = nil
 	session.AuthID = authID
 	session.SavedGrantHash = strings.TrimSpace(savedGrantHash)
@@ -386,6 +396,7 @@ func (s *oauthSessionStore) CompleteProvider(provider string, source string) int
 			session.Status = ""
 			session.ProxyURL = ""
 			session.Metadata = nil
+			session.stopLogin()
 			session.traeLogin = nil
 			session.Committing = false
 			session.SIWCCommitting = false
@@ -484,6 +495,7 @@ func (s *oauthSessionStore) Cancel(state string) bool {
 		session.SIWC.cancel()
 		session.SIWC.pkce = nil
 	}
+	session.stopLogin()
 	delete(s.sessions, state)
 	return true
 }
@@ -789,7 +801,7 @@ func WriteOAuthCallbackFileForPendingSession(authDir, provider, state, code, err
 		if session.SIWC != nil {
 			return "", ErrSIWCCallbackRequiresV8
 		}
-		if session.isXiaohuanxiongQR() {
+		if session.isXiaohuanxiongQR() || (session.Source == oauthSessionSourceBuiltin && session.Provider == "deveco") {
 			return "", errOAuthSessionNotPending
 		}
 	}

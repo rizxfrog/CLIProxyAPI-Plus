@@ -41,6 +41,9 @@ const (
 	// provider identifier (account.minimax.cn / agent.minimax.cn).
 	MinimaxCN = "minimax-cn"
 
+	// DevEco represents Huawei DevEco Studio CodeGenie, not CodeArts.
+	DevEco = "deveco"
+
 	// DeepSeekWeb represents the DeepSeek authenticated web-session provider identifier.
 	DeepSeekWeb = "deepseek-web"
 

@@ -28,6 +28,7 @@ func builtInGrants(register func(Authenticator, string, string, ...string)) {
 	register(NewAntigravityAuthenticator(), "antigravity", "antigravity", "anti-gravity")
 	register(NewXAIAuthenticator(), "xai", "xai", "x-ai", "x.ai", "grok")
 	register(NewDevinAuthenticator(), "devin", "", "cognition")
+	register(NewDevEcoAuthenticator(), "", "deveco")
 	register(NewGoogleUltraAuthenticator(), "google-ultra", "google-ultra", "google_ultra", "google-ai-ultra")
 	register(NewKimiAuthenticator(), "", "kimi")
 	register(NewKimiAIAuthenticator(), "", "kimi")
@@ -79,6 +80,8 @@ func init() {
 	coreauth.RegisterRefreshLeadProvider("kimi.com", NewKimiAuthenticator().RefreshLead)
 	// Standalone management also normalizes the Meta device-session aliases.
 	callbackNames["meta"], callbackNames["muse"] = "meta", "meta"
+	// DevEco receives tempToken on its own loopback, not a shared OAuth code.
+	callbackNames["deveco"] = "deveco"
 }
 
 // LookupOAuthProvider looks up an exact credential provider. Callback aliases

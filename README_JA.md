@@ -22,6 +22,7 @@ CLI のサブスクリプションアカウント（Codex / Claude / Gemini / Gr
 | CodeBuddy 中国版 | `codebuddy-cn` | OAuth / API Key | `--codebuddy-cn-login` または `codebuddy-cn-api-key`（ゲートウェイ `copilot.tencent.com`） |
 | CodeBuddy 国際版 | `codebuddy-ai` | OAuth / API Key | `--codebuddy-ai-login` または `codebuddy-ai-api-key`（ゲートウェイ `www.codebuddy.ai`） |
 | Devin | `devin` | OAuth | `--devin-login` |
+| [Huawei DevEco Code](docs/providers/deveco-integration.md) | `deveco` | 中国本土の本人確認済み HUAWEI ID | `--deveco-login` または `--deveco-jwt-file <パス>`。非公式のためアカウント停止のリスクあり |
 | TRAE SOLO CN | `trae` | デスクトップクライアント資格情報 | `trae-api-key` を設定。ログインは管理パネルから開始 |
 | 百度搭子 | dumate | デスクトップ用の認証情報 | WindowsにDumateをインストールしてログインした後、スクリプトdumate-creds.pyでログイン認証情報のJSONをエクスポートします。dumateには現在適切なOAuthがありません |
 | DeepSeek Web | `deepseek-web` | ブラウザセッション | `deepseek-web-api-key` を設定（chat.deepseek.com から userToken をコピー） |

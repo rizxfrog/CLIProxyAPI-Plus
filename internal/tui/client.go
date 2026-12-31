@@ -1055,6 +1055,7 @@ var oauthV8Provider = map[string]string{
 	"floatboat-auth-url":        "floatboat",
 	"cline-auth-url":            "cline",
 	"codearts-auth-url":         "codearts",
+	"deveco-auth-url":           "deveco",
 	"xiaohuanxiong-auth-url":    "xiaohuanxiong",
 	"qoder-ai-auth-url":         "qoder-ai",
 	"qoder-cn-auth-url":         "qoder-cn",

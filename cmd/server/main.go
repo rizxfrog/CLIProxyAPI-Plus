@@ -129,6 +129,8 @@ func run() (exitStatus int) {
 	var xaiLogin bool
 	var copilotLogin bool
 	var devinLogin bool
+	var devEcoLogin bool
+	var devEcoJWTFile string
 	var metaLogin bool
 	var clineLogin bool
 	var traeLogin bool
@@ -158,6 +160,8 @@ func run() (exitStatus int) {
 	// Register native command-line flags before pre-scanning os.Args so bool
 	// detection always stays aligned with the real FlagSet definition.
 	registerServerFlags(flag.CommandLine, &serverFlagPointers{
+		devEcoLogin:                 &devEcoLogin,
+		devEcoJWTFile:               &devEcoJWTFile,
 		loomyLogin:                  &loomyLogin,
 		lobsteraiServerLogin:        &lobsteraiServerLogin,
 		floatboatLogin:              &floatboatLogin,
@@ -679,7 +683,8 @@ func run() (exitStatus int) {
 		ProxyURL:     loginProxyURL,
 	}
 
-	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || codeBuddyCNLogin || codeBuddyAILogin || minimaxLogin || minimaxCNLogin || qoderCNLogin || qoderAILogin || xaiLogin || devinLogin || metaLogin || clineLogin || traeLogin || floatboatLogin || lobsteraiServerLogin || loomyLogin || googleUltraLogin || copilotLogin
+	devEcoLogin = devEcoLogin || devEcoJWTFile != ""
+	commandMode := vertexImport != "" || siwcBind != "" || antigravityLogin || codexLogin || codexDeviceLogin || claudeLogin || kimiLogin || kimiAILogin || codeBuddyCNLogin || codeBuddyAILogin || minimaxLogin || minimaxCNLogin || qoderCNLogin || qoderAILogin || xaiLogin || devinLogin || devEcoLogin || metaLogin || clineLogin || traeLogin || floatboatLogin || lobsteraiServerLogin || loomyLogin || googleUltraLogin || copilotLogin
 	cloudConfigMissing := isCloudDeploy && !configFileExists
 	homeMode := configLoadedFromHome || (cfg != nil && cfg.Home.Enabled)
 	exampleAPIKeySafeMode := shouldEnableExampleAPIKeySafeMode(cfg, commandMode, tuiMode, standalone, cloudConfigMissing, homeMode)
@@ -771,6 +776,11 @@ func run() (exitStatus int) {
 		cmd.DoCopilotLogin(cfg, options)
 	} else if devinLogin {
 		cmd.DoDevinLogin(cfg, options)
+	} else if devEcoLogin {
+		if errLogin := cmd.DoDevEcoLogin(cfg, options, devEcoJWTFile); errLogin != nil {
+			logStartupErrorf("%v", errLogin)
+			return 1
+		}
 	} else if metaLogin {
 		cmd.DoMetaLogin(cfg, options)
 	} else if traeLogin {
@@ -994,6 +1004,8 @@ func appendCSV(dst *[]string) func(string) error {
 }
 
 type serverFlagPointers struct {
+	devEcoLogin                 *bool
+	devEcoJWTFile               *string
 	loomyLogin                  *bool
 	lobsteraiServerLogin        *bool
 	floatboatLogin              *bool
@@ -1041,6 +1053,8 @@ type serverFlagPointers struct {
 
 func newDiscardServerFlagPointers() *serverFlagPointers {
 	return &serverFlagPointers{
+		devEcoLogin:                 new(bool),
+		devEcoJWTFile:               new(string),
 		loomyLogin:                  new(bool),
 		lobsteraiServerLogin:        new(bool),
 		floatboatLogin:              new(bool),
@@ -1096,6 +1110,8 @@ func registerServerFlags(fs *flag.FlagSet, opts *serverFlagPointers) {
 	fs.BoolVar(opts.qoderAILogin, "qoder-ai-login", false, "Login to Qoder AI (international) using OAuth")
 	fs.BoolVar(opts.clineLogin, "cline-login", false, "Login to Cline (cline.bot) using OAuth")
 	fs.BoolVar(opts.traeLogin, "trae-login", false, "Login to TRAE CN using OAuth")
+	fs.BoolVar(opts.devEcoLogin, "deveco-login", false, "Login to DevEco Code using HUAWEI ID")
+	fs.StringVar(opts.devEcoJWTFile, "deveco-jwt-file", "", "Login to DevEco Code with a file containing a JWT or JWT.json")
 	fs.BoolVar(opts.floatboatLogin, "floatboat-login", false, "Login to FloatBoat (aoe.chat) using the desktop deep-link flow")
 	fs.BoolVar(opts.lobsteraiServerLogin, "lobsterai-server-login", false, "Login to LobsterAI (NetEase/Youdao) using OAuth")
 	fs.BoolVar(opts.loomyLogin, "loomy-login", false, "Login to Loomy (iFlytek) using a phone SMS code")

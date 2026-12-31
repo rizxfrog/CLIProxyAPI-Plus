@@ -315,6 +315,7 @@ func baselineExecutorAuths() []*coreauth.Auth {
 		constant.QoderCN,
 		constant.QoderAI,
 		constant.DeepSeekWeb,
+		constant.DevEco,
 		"kimi-ai",
 		"kimi.ai",
 		"xai",
@@ -434,6 +435,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.registerExecutor(executor.NewLoomyExecutor(cfg))
 	case constant.AirJelly:
 		s.registerExecutor(executor.NewAirJellyExecutor(cfg))
+	case constant.DevEco:
+		s.registerExecutor(executor.NewDevEcoExecutor(cfg))
 	case constant.Dumate:
 		// Dumate's local backend speaks OpenAI Chat Completions, so the
 		// compatibility executor is the whole transport; the credential shape
