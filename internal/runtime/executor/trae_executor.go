@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -27,6 +28,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/httptransport"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
 )
@@ -34,29 +36,9 @@ import (
 // The gateway host, app id and IDE version live in internal/auth/trae so the
 // catalogue probe and the executor authenticate with one definition.
 const (
-	// TraeAgentHost is the SOLO CN agent gateway used by the desktop IDE.
-	TraeAgentHost = traeauth.AgentHost
 	// TraeOAuthHost hosts ExchangeToken / GetUserInfo.
-	TraeOAuthHost = traeauth.OAuthHost
-
-	// TraeClientID is the public OAuth client id shipped with the SOLO desktop client.
-	TraeClientID = traeauth.ClientID
-	// TraeFunction is the SOLO work-lite free chat function.
-	TraeFunction = "solo_work_lite"
-
-	// TraeIdeVersion is the desktop IDE version identifier sent in headers.
-	// The upstream gates newer config_names (e.g. glm-5.3, kimi-k3) on the reported
-	// client build: an outdated version makes the model list omit them and chat
-	// requests answer 4001 "param is invalid". Keep in sync with the shipped
-	// desktop client.
-	TraeIdeVersion = traeauth.IdeVersion
-
-	// TraeChatPath is the llm_utils_chat endpoint path.
-	TraeChatPath = "/api/agent/v3/llm_utils_chat"
-	// TraeExchangePath is the OAuth token exchange endpoint path.
+	TraeOAuthHost    = traeauth.OAuthHost
 	TraeExchangePath = "/cloudide/api/v3/trae/oauth/ExchangeToken"
-	// TraeUserInfoPath is the OAuth GetUserInfo endpoint path.
-	TraeUserInfoPath = "/cloudide/api/v3/trae/GetUserInfo"
 
 	// TraeDefaultModel is used when the client does not supply a model. glm-5.2
 	// was retired upstream (verified: the live solo_work_lite catalogue now
@@ -86,7 +68,7 @@ func (c traeAuthCredentials) agentHeaders() traeauth.AgentHeaders {
 	}
 }
 
-// TraeExecutor bridges CN SOLO and RAW chat streams through OpenAI format.
+// TraeExecutor bridges CN Agent streams through OpenAI format.
 type TraeExecutor struct {
 	cfg *config.Config
 }
@@ -105,15 +87,14 @@ func (e *TraeExecutor) RequestToFormat(_ cliproxyexecutor.Request, _ cliproxyexe
 	return sdktranslator.FormatOpenAI
 }
 
-// PrepareRequest injects Trae SOLO desktop headers into an ad-hoc request.
-// It is primarily useful for management-plane ad-hoc calls; normal chat
-// execution builds headers inline via applyTraeHeaders.
+// PrepareRequest injects desktop credentials into an ad-hoc request.
 func (e *TraeExecutor) PrepareRequest(req *http.Request, auth *cliproxyauth.Auth) error {
 	if req == nil {
 		return nil
 	}
 	creds := traeCredentialsFromAuth(auth)
-	applyTraeChatHeaders(req, auth, creds, true, false, "")
+	traeauth.ApplyAgentHeaders(req, creds.agentHeaders(), true)
+	traeauth.ApplyDesktopHeaders(req, creds.agentHeaders())
 	if auth != nil {
 		util.ApplyCustomHeadersFromAttrs(req, auth.Attributes)
 	}
@@ -194,11 +175,13 @@ func (e *TraeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Aut
 }
 
 type traeRun struct {
-	response *http.Response
-	state    *traeSSEState
-	body     []byte
-	format   sdktranslator.Format
-	reporter *helps.UsageReporter
+	response     *http.Response
+	state        *traeSSEState
+	body         []byte
+	format       sdktranslator.Format
+	reporter     *helps.UsageReporter
+	post         func(context.Context, string, *ojson.Doc) (*http.Response, error)
+	continuation *ojson.Doc
 }
 
 func (e *TraeExecutor) start(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, stream bool) (run *traeRun, err error) {
@@ -240,27 +223,79 @@ func (e *TraeExecutor) start(ctx context.Context, auth *cliproxyauth.Auth, req c
 		}
 		return nil, traeStatusError{code: 400, msg: err.Error()}
 	}
-	doc, err := helps.TraeChatBody(src, creds.agentHeaders(), opts.Headers, route)
+	base := traeBaseURL(auth)
+	if base == "" || base == traeauth.AgentHost {
+		base = traeauth.GenerationHost
+	}
+	identity := creds.agentHeaders()
+	identity.MachineID, identity.DeviceID = traeauth.DesktopIdentity(identity.UID, identity.MachineID, identity.DeviceID)
+	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	upload := func(mime string, data []byte) (string, error) {
+		client := *helps.NewProxyAwareHTTPClient(httptransport.WithoutDecorator(ctx), e.cfg, auth, 0)
+		client.CheckRedirect = noRedirect
+		request := &http.Request{Header: make(http.Header)}
+		traeauth.ApplyGenerationHeaders(request, identity, "")
+		util.ApplyCustomHeadersFromAttrs(request, auth.Attributes)
+		return helps.UploadTraeImage(ctx, &client, base, request.Header, mime, data)
+	}
+	path := traeauth.GeneratePath
+	build := helps.TraeV5Body
+	if os.Getenv("DSH_TRAE_AGENT_V3") == "1" {
+		path, build = traeauth.TaskPath, helps.TraeTaskBody
+	}
+	doc, err := build(src, identity, opts.Headers, route, upload)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		var status interface{ StatusCode() int }
+		if errors.As(err, &status) {
+			return nil, err
+		}
 		return nil, traeStatusError{code: 400, msg: err.Error()}
 	}
-	path := TraeChatPath
-	if route.RawModelName != "" {
-		path = traeauth.RawChatPath
-	}
-	helps.ApplyPayloadConfigWithRequestForExecutorDoc(e.cfg, e.Identifier(), model, to.String(), from.String(), "", doc, original, helps.PayloadRequestedModel(opts, req.Model), helps.PayloadRequestPath(opts), opts.Headers)
-	if doc.Len() > traeauth.MaxRequestBytes {
-		return nil, traeStatusError{code: http.StatusRequestEntityTooLarge, msg: "trae: request exceeds 28,000,000 bytes"}
-	}
-	body := doc.Bytes()
 	reporter.SetTranslatedReasoningEffort(translated, to.String())
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, e.agentEndpoint(auth, path), bytes.NewReader(body))
+	client := *reporter.TrackHTTPClientRoundTripOnly(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	client.CheckRedirect = noRedirect
+	state := newTraeSSEState(route.ModelID)
+	state.aggregate = !stream
+	run = &traeRun{state: state, body: translated, format: cliproxyexecutor.ResponseFormatOrSource(opts), reporter: reporter}
+	if path == traeauth.GeneratePath && doc.Get("run_context.capabilities.mcp_tools.0").Exists() {
+		run.continuation = helps.TraeContinuationBase(doc)
+	}
+	finalize := helps.NewPayloadFinalizer(e.cfg, e.Identifier(), model, to.String(), "", original, req, opts, auth)
+	run.post = func(ctx context.Context, path string, doc *ojson.Doc) (*http.Response, error) {
+		finalize.FinalizeDoc(doc)
+		if doc.Len() > traeauth.MaxRequestBytes || path == traeauth.TaskPath && len(doc.Get("user_input").Raw) > 256<<10 {
+			return nil, traeStatusError{code: http.StatusRequestEntityTooLarge, msg: "trae: request exceeds agent input limit", stop: true}
+		}
+		headers := &http.Request{Header: make(http.Header)}
+		traeauth.ApplyGenerationHeaders(headers, identity, path)
+		util.ApplyCustomHeadersFromAttrs(headers, auth.Attributes)
+		body, errSeal := traeauth.SealGeneration(headers.Header, doc.Bytes())
+		if errSeal != nil {
+			return nil, fmt.Errorf("trae: seal request: %w", errSeal)
+		}
+		request, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, base+path, bytes.NewReader(body))
+		if errRequest != nil {
+			return nil, errRequest
+		}
+		request.Header = headers.Header
+		return doTraeRequest(&client, request)
+	}
+	run.response, err = run.post(ctx, path, doc)
 	if err != nil {
 		return nil, err
 	}
-	applyTraeChatHeaders(request, auth, creds, true, route.RawModelName != "", route.Function)
-	client := *reporter.TrackHTTPClientRoundTripOnly(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if path == traeauth.GeneratePath {
+		state.v5 = helps.NewTraeV5Events(doc)
+	} else {
+		state.task = helps.NewTraeTaskEvents(doc)
+	}
+	return run, nil
+}
+
+func doTraeRequest(client *http.Client, request *http.Request) (*http.Response, error) {
 	response, err := client.Do(request)
 	if err != nil {
 		return nil, err
@@ -277,15 +312,19 @@ func (e *TraeExecutor) start(ctx context.Context, auth *cliproxyauth.Auth, req c
 		_ = response.Body.Close()
 		return nil, err
 	}
-	state := newTraeSSEState(route.ModelID)
-	state.aggregate = !stream
-	return &traeRun{response, state, translated, cliproxyexecutor.ResponseFormatOrSource(opts), reporter}, nil
+	return response, nil
 }
 
 func (r *traeRun) read(ctx context.Context, emit func([]byte) error) (err error) {
 	defer func() {
-		if closeErr := r.response.Body.Close(); closeErr != nil {
-			log.WithError(closeErr).Debug("trae: close response body")
+		if v5 := r.state.v5; ctx.Err() != nil && v5 != nil && v5.ContextID != "" && !r.state.finished {
+			stop := ojson.NewDocString(`{"action":"cancel"}`)
+			_ = stop.Set("context_id", v5.ContextID)
+			go func() {
+				if resp, errStop := r.post(context.WithoutCancel(ctx), traeauth.StopPath, stop); errStop == nil {
+					_ = resp.Body.Close()
+				}
+			}()
 		}
 		if !r.state.finished {
 			r.state.finalizeUsage()
@@ -308,10 +347,34 @@ func (r *traeRun) read(ctx context.Context, emit func([]byte) error) (err error)
 			r.reporter.Publish(ctx, usage)
 		}
 	}()
-	scanner := bufio.NewScanner(r.response.Body)
+	response := r.response
+	for round := 1; ; round++ {
+		r.state.more = false
+		err = r.readRound(ctx, response, emit)
+		if err != nil || !r.state.more || r.state.pending != nil {
+			return err
+		}
+		if round >= 10 || r.continuation == nil || r.state.v5.ContextID == "" {
+			return traeStatusError{code: 502, msg: "trae: cannot continue tool discovery", stop: true}
+		}
+		next := helps.TraeContinuation(r.continuation, r.state.v5)
+		response, err = r.post(ctx, traeauth.GeneratePath, next)
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (r *traeRun) readRound(ctx context.Context, response *http.Response, emit func([]byte) error) (err error) {
+	defer func() {
+		if closeErr := response.Body.Close(); closeErr != nil {
+			log.WithError(closeErr).Debug("trae: close response body")
+		}
+	}()
+	scanner := bufio.NewScanner(response.Body)
 	scanner.Buffer(nil, 16<<20)
 	state := r.state
-	state.headers = r.response.Header
+	state.headers = response.Header
 	dispatch := func(data string) error {
 		frames := state.dispatchEvent(state.event, data)
 		state.event = ""
@@ -338,7 +401,7 @@ func (r *traeRun) read(ctx context.Context, emit func([]byte) error) (err error)
 				return traeStatusError{code: 502, msg: "trae: malformed stream event"}
 			}
 			if state.event != "" {
-				if err = dispatch(""); err != nil || state.finished {
+				if err = dispatch(""); err != nil || state.finished || state.more {
 					return err
 				}
 			}
@@ -357,7 +420,7 @@ func (r *traeRun) read(ctx context.Context, emit func([]byte) error) (err error)
 		case !strings.HasPrefix(line, "{"):
 			continue
 		}
-		// SOLO can split one object over several data lines or send a
+		// Trae can split one object over several data lines or send a
 		// sequence of complete objects without intervening blank lines.
 		if partial.Len() != 0 || strings.HasPrefix(strings.TrimSpace(line), "{") && !json.Valid([]byte(line)) {
 			if partial.Len()+len(line) > 16<<20 {
@@ -370,7 +433,7 @@ func (r *traeRun) read(ctx context.Context, emit func([]byte) error) (err error)
 			line = partial.String()
 			partial.Reset()
 		}
-		if err = dispatch(strings.TrimSpace(line)); err != nil || state.finished {
+		if err = dispatch(strings.TrimSpace(line)); err != nil || state.finished || state.more {
 			return err
 		}
 	}
@@ -413,7 +476,7 @@ func (e *TraeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 	if payload != nil {
 		path = traeauth.ExchangeV3Path
 	} else {
-		payload, _ = json.Marshal(map[string]string{"ClientID": TraeClientID, "RefreshToken": creds.refreshToken, "ClientSecret": "-", "UserID": creds.uid})
+		payload, _ = json.Marshal(map[string]string{"ClientID": traeauth.ClientID, "RefreshToken": creds.refreshToken, "ClientSecret": "-", "UserID": creds.uid})
 	}
 	request, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(host, "/")+path, bytes.NewReader(payload))
 	if errRequest != nil {
@@ -421,7 +484,7 @@ func (e *TraeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*c
 	}
 	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Accept", "application/json")
-	request.Header.Set("User-Agent", "Trae/"+TraeIdeVersion)
+	request.Header.Set("User-Agent", "Trae/"+traeauth.IdeVersion)
 
 	if path == traeauth.ExchangeV3Path && creds.accessToken != "" {
 		request.Header.Set("Authorization", "Cloud-IDE-JWT "+creds.accessToken)
@@ -476,16 +539,6 @@ func (e *TraeExecutor) CountTokens(context.Context, *cliproxyauth.Auth, cliproxy
 	return cliproxyexecutor.Response{}, errors.New("trae executor: count tokens is not supported")
 }
 
-// agentEndpoint resolves the agent gateway from auth attributes, falling back
-// to the public TraeAgentHost.
-func (e *TraeExecutor) agentEndpoint(auth *cliproxyauth.Auth, path string) string {
-	base := traeBaseURL(auth)
-	if base == "" {
-		base = TraeAgentHost
-	}
-	return base + path
-}
-
 // traeCredentialsFromAuth resolves Trae credential fields from auth attributes
 // (immutable) and metadata (mutable runtime state).
 func traeCredentialsFromAuth(auth *cliproxyauth.Auth) traeAuthCredentials {
@@ -511,22 +564,6 @@ func traeBaseURL(auth *cliproxyauth.Auth) string {
 		return ""
 	}
 	return traeauth.GatewayOverride(auth.Attributes, auth.Metadata)
-}
-
-// applyTraeChatHeaders sets the SOLO agent request headers. The desktop
-// identity mirrors the OFM TRAE channel so both clients authenticate as the
-// same shipped desktop build.
-func applyTraeChatHeaders(req *http.Request, auth *cliproxyauth.Auth, creds traeAuthCredentials, stream, raw bool, channel string) {
-	identity := creds.agentHeaders()
-	if raw {
-		traeauth.ApplyRawChatHeaders(req, identity, channel)
-	} else {
-		traeauth.ApplyAgentHeaders(req, identity, stream)
-		traeauth.ApplyDesktopHeaders(req, identity)
-	}
-	if auth != nil {
-		util.ApplyCustomHeadersFromAttrs(req, auth.Attributes)
-	}
 }
 
 // traeResponseError inspects an upstream HTTP response and converts non-2xx
@@ -594,6 +631,10 @@ func traeRefusalPriority(code int64) int {
 
 func traeNumber(value any) int64 {
 	switch v := value.(type) {
+	case int:
+		return int64(v)
+	case int64:
+		return v
 	case float64:
 		if v >= 0 && v <= 1<<53-1 && float64(int64(v)) == v {
 			return int64(v)
@@ -675,7 +716,7 @@ func (f traeErrorFields) failure(status int, headers http.Header) traeStatusErro
 		status, stop = 444, true
 	case businessStatus != http.StatusBadGateway:
 		status = businessStatus
-		stop = stop || code == 1005 || strings.Contains(lower, "access_rejected") || strings.Contains(lower, "[u002]")
+		stop = stop || code == 1005 || code == 4026 || strings.Contains(lower, "access_rejected") || strings.Contains(lower, "[u002]")
 		quota = status == 429 && code == 4008
 	case status < 500 && strings.Contains(lower, "quota"):
 		status, quota = 429, true
@@ -745,6 +786,9 @@ type traeSSEState struct {
 	aggregate, roleEmitted, finished bool
 	hasText, hasReasoning, committed bool
 	err, pending                     error
+	v5                               *helps.TraeV5Events
+	task                             *helps.TraeTaskEvents
+	more                             bool
 }
 
 type traeToolSlot struct {
@@ -758,9 +802,13 @@ func newTraeSSEState(model string) *traeSSEState {
 }
 
 func (s *traeSSEState) dispatchEvent(event, data string) [][]byte {
-	terminal := event == "done" || event == "request_completion"
+	terminal := event == "done" || event == "request_completion" || event == "turn_completion" || event == "chat_done"
 	if data == "[DONE]" || data == "" && terminal {
-		return s.complete()
+		data = "{}"
+		if event == "" {
+			event = "done"
+		}
+		terminal = true
 	}
 	if data == "" && event != "error" {
 		return nil
@@ -774,7 +822,22 @@ func (s *traeSSEState) dispatchEvent(event, data string) [][]byte {
 			return nil
 		}
 	}
-	s.observeUsage(raw)
+	if parent := raw["parent_agent_run_id"]; parent != nil && parent != "" {
+		return nil
+	}
+	if event == "" {
+		event, _ = raw["event"].(string)
+		if event == "" {
+			event, _ = raw["type"].(string)
+		}
+	}
+	if event == "tool_call_delta" || event == "tool_call" {
+		s.committed = true
+	}
+	// V5 usage belongs to the round, not necessarily the initial prompt.
+	if s.v5 == nil || event != "token_usage" || s.pending != nil || raw["prompt_tokens"] == nil && raw["completion_tokens"] == nil {
+		s.observeUsage(raw)
+	}
 	if s.pending != nil {
 		if terminal {
 			return s.complete()
@@ -794,35 +857,55 @@ func (s *traeSSEState) dispatchEvent(event, data string) [][]byte {
 			return nil
 		}
 	}
+	if s.task != nil || s.v5 != nil && event != "" && event != "output" && event != "done" {
+		var err error
+		if s.v5 != nil {
+			event, raw, err = s.v5.Handle(event, raw)
+		} else {
+			event, raw, err = s.task.Handle(event, raw)
+		}
+		if err != nil {
+			s.err = traeStatusError{code: 502, msg: err.Error(), stop: true}
+			return nil
+		}
+		switch event {
+		case "":
+			return nil
+		case "continue":
+			s.more, s.committed = true, true
+			return nil
+		case "error":
+			s.err = traeFields(raw).failure(http.StatusOK, s.headers)
+			s.pending = s.err
+			return nil
+		}
+		terminal = event == "done"
+		s.observeUsage(raw)
+	}
 	if f, ok := raw["finish_reason"].(string); ok && f != "" {
 		s.finish = f
+	}
+	text, _ := raw["response"].(string)
+	reasoning, _ := raw["reasoning_content"].(string)
+	switch calls := raw["tool_calls"].(type) {
+	case []any:
+		for _, item := range calls {
+			if call, ok := item.(map[string]any); ok {
+				s.addCall(call)
+			}
+		}
+	case map[string]any:
+		s.addCall(calls)
 	}
 	if terminal {
 		if _, exists := raw["finish_reason"]; exists && s.finish == "" {
 			s.err = traeStatusError{code: 502, msg: "trae: malformed finish reason"}
 			return nil
 		}
-		return s.complete()
-	}
-	text, _ := raw["response"].(string)
-	reasoning, _ := raw["reasoning_content"].(string)
-	switch event {
-	case "output_text_delta":
-		text, _ = raw["delta"].(string)
-	case "reasoning_delta":
-		reasoning, _ = raw["delta"].(string)
-	case "tool_call_delta":
-		s.addCall(raw, true)
-	}
-	switch calls := raw["tool_calls"].(type) {
-	case []any:
-		for _, item := range calls {
-			if call, ok := item.(map[string]any); ok {
-				s.addCall(call, false)
-			}
+		if s.err != nil {
+			return nil
 		}
-	case map[string]any:
-		s.addCall(calls, false)
+		return s.complete()
 	}
 	s.hasText = s.hasText || strings.TrimSpace(text) != ""
 	s.hasReasoning = s.hasReasoning || strings.TrimSpace(reasoning) != ""
@@ -847,7 +930,7 @@ func (s *traeSSEState) dispatchEvent(event, data string) [][]byte {
 	return s.delta(delta)
 }
 
-func (s *traeSSEState) addCall(c map[string]any, v5 bool) {
+func (s *traeSSEState) addCall(c map[string]any) {
 	id, _ := c["id"].(string)
 	fn, _ := c["function_call"].(map[string]any)
 	if fn == nil {
@@ -861,13 +944,6 @@ func (s *traeSSEState) addCall(c map[string]any, v5 bool) {
 			return
 		}
 		id = tid
-	}
-	if v5 {
-		name, _ = c["tool_name"].(string)
-		arg = c["arguments_delta"]
-		if arg == nil {
-			arg = c["arguments"]
-		}
 	}
 	idx := traeNumber(c["index"])
 	if c["index"] != nil && idx < 0 {
@@ -1081,7 +1157,7 @@ func (s *traeSSEState) complete() [][]byte {
 			} else if slot.snapshot.Len() > 0 && !json.Valid([]byte(args)) {
 				args = slot.snapshot.String()
 			}
-			if name == "" || !json.Valid([]byte(args)) || !strings.HasPrefix(strings.TrimSpace(args), "{") {
+			if name == "" || s.v5 != nil && !s.v5.Declares(name) || !json.Valid([]byte(args)) || !strings.HasPrefix(strings.TrimSpace(args), "{") {
 				s.err = traeStatusError{code: 502, msg: "trae: invalid or undeclared tool call"}
 				return nil
 			}

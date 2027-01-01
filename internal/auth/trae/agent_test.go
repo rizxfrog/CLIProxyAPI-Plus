@@ -259,14 +259,21 @@ func checkDesktopRequest(t *testing.T, h http.Header) {
 	}
 }
 
-func TestRawChatSharesCatalogueBuild(t *testing.T) {
-	r := httptest.NewRequest(http.MethodPost, RawChatPath, nil)
-	ApplyRawChatHeaders(r, AgentHeaders{AccessToken: "test"}, "solo_agent_remote")
-	checkDesktopRequest(t, r.Header)
-	if r.Header.Get("Accept") != "text/event-stream" || r.Header.Get("X-Plugin-Channel") != "desktop" ||
-		r.Header.Get("Referer") != "https://www.trae.cn/" || r.Header.Get("X-App-Function") != "solo_agent_remote" ||
-		r.Header.Get("X-Ide-Function") != "solo_agent_remote" {
-		t.Fatalf("incorrect raw-chat headers: %v", r.Header)
+func TestTraeGenerationHeaders(t *testing.T) {
+	for _, path := range []string{GeneratePath, StopPath, TaskPath, ""} {
+		r := httptest.NewRequest(http.MethodPost, GenerationHost+path, nil)
+		ApplyGenerationHeaders(r, AgentHeaders{AccessToken: "test", UID: "42"}, path)
+		h := r.Header
+		if h.Get("Authorization") != "Cloud-IDE-JWT test" || h.Get("X-Ide-Token") != "test" || h.Get("X-Trae-Request-Id") == "" {
+			t.Fatalf("missing agent authentication or tracing for %s", path)
+		}
+		if path == TaskPath || path == "" {
+			if h.Get("X-Uid") != "42" || h.Get("X-Cloudide-Token") != "test" || h.Get("X-Ide-Version") != IdeVersion {
+				t.Fatalf("wrong task identity for %s", path)
+			}
+		} else if h.Get("X-Ide-Version") != "3.4.44" || h.Get("X-App-Version-Code") != "20261222" || h.Get("Referer") != AgentHost+GeneratePath {
+			t.Fatalf("wrong V5 identity for %s", path)
+		}
 	}
 }
 

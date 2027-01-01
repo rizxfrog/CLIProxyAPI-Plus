@@ -1815,6 +1815,8 @@ plugins:
 # it as api-key. Set refresh-token to enable automatic ExchangeToken rotation.
 #
 # The account catalogue is refreshed every 3 hours via POST /api/ide/v1/batch_get_detail_param.
+# Inference uses Agent V5 by default. Set DSH_TRAE_AGENT_V3=1 for the flat Agent V3 task protocol.
+# An explicit access denial is not retried on the other channel.
 # Set DSH_TRAE_MAX_MODE=1 to opt in to larger windows explicitly available to this account.
 # DSH_TRAE_MAX_MODELS optionally restricts Max to comma-separated upstream model IDs.
 # The built-in catalog is only a fallback until the first fetch succeeds, so
@@ -1826,7 +1828,7 @@ plugins:
 #     machine-id: "hex32"                 # optional: sent as X-Machine-Id
 #     device-id: "hex32"                  # optional: sent as X-Device-Id
 #     api-host: "https://api.trae.com.cn" # optional: ExchangeToken / GetUserInfo host
-#     base-url: "https://trae-api-cn.mchost.guru" # optional: override both chat and catalogue hosts
+#     base-url: "https://api5-normal.mchost.guru" # optional: override generation, uploads and catalogue
 #     weight: 1
 #     prefix: "trae"                      # optional: require trae/glm-5.3
 #     models:

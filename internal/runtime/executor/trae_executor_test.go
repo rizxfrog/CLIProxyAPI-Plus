@@ -3,6 +3,9 @@ package executor
 import (
 	"compress/gzip"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
 	"github.com/MoeForge/moego/ojson"
 	traeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/trae"
@@ -40,24 +44,38 @@ func TestTraeSSEDoneEmitsRawJSONOnly(t *testing.T) {
 	}
 }
 
-func TestTraeNormalizeMessagesMapsDeveloperToSystem(t *testing.T) {
-	body := []byte(`{"model":"glm-5.2","messages":[{"role":"developer","content":"Use the tool."}]}`)
-	doc, errBuild := helps.TraeChatBody(ojson.NewDoc(body), traeauth.AgentHeaders{UID: "1"}, nil, traeauth.Model{ID: "glm-5.2", Function: "solo_work_lite"}.Route())
-	if errBuild != nil {
-		t.Fatal(errBuild)
+// Inspect only synthetic requests sent to our test server. Check the complete
+// transport contract independently of the production sealing helper.
+func traeTestBody(t *testing.T, r *http.Request) *ojson.Doc {
+	t.Helper()
+	bad := func() *ojson.Doc {
+		t.Error("invalid Agent request framing")
+		return ojson.NewDocString(`{}`)
 	}
-	out := doc.Bytes()
-	var payload struct {
-		Messages []struct {
-			Role string `json:"role"`
-		} `json:"messages"`
+	body, err := io.ReadAll(r.Body)
+	if err != nil || r.Method != http.MethodPost {
+		return bad()
 	}
-	if err := json.Unmarshal(out, &payload); err != nil {
-		t.Fatalf("decode normalized body: %v", err)
+	wire, err := base64.StdEncoding.DecodeString(string(body))
+	if err != nil || len(wire) < 28 {
+		return bad()
 	}
-	if len(payload.Messages) != 1 || payload.Messages[0].Role != "system" {
-		t.Fatalf("messages = %+v, want developer mapped to system", payload.Messages)
+	pin, err := hex.DecodeString(r.Header.Get("X-Request-Pin"))
+	at := r.Header.Get("X-Requested-At")
+	if err != nil || len(pin) != 8 || at == "" || !strings.HasPrefix(r.Header.Get("X-Requested-At-Ms"), at) {
+		return bad()
 	}
+	key, _ := hex.DecodeString("6195f24ca4d430f8a4833de7db8dac37d148a084e7464a351ffa68585c16b955")
+	for i, b := range pin {
+		key[i] ^= b
+	}
+	block, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(block)
+	plain, err := gcm.Open(nil, wire[:12], wire[12:], []byte(at))
+	if err != nil || !json.Valid(plain) {
+		return bad()
+	}
+	return ojson.NewDoc(plain)
 }
 
 func TestTraeToolCallFunctionCallMapsToOpenAIFunction(t *testing.T) {
@@ -200,6 +218,7 @@ func runTraeMock(t *testing.T, cfg *config.Config, model, payload string, format
 const traeTestPrompt = `{"model":"glm-5.3","messages":[{"role":"user","content":"hi"}]}`
 
 func TestTraeClientFormats(t *testing.T) {
+	t.Setenv("DSH_TRAE_AGENT_V3", "")
 	for _, tc := range []struct {
 		format     sdktranslator.Format
 		input, end string
@@ -211,16 +230,18 @@ func TestTraeClientFormats(t *testing.T) {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprint(tc.format, stream), func(t *testing.T) {
 				out, err := runTraeMock(t, &config.Config{}, "glm-5.3", tc.input, tc.format, stream, func(w http.ResponseWriter, r *http.Request) {
-					raw, _ := io.ReadAll(r.Body)
-					doc := ojson.NewDoc(raw)
-					if r.URL.Path != TraeChatPath || doc.Get("function").String() != "solo_work_lite" || doc.Get("messages.0.content.0.text").String() != "hi" || len(r.Header.Get("X-Device-Id")) != 15 {
-						t.Errorf("bad request %s", raw)
+					doc := traeTestBody(t, r)
+					if r.URL.Path != traeauth.GeneratePath || doc.Get("input.user_message.messages.0.text_content").String() != "User: hi" || len(r.Header.Get("X-Device-Id")) != 15 || r.Header.Get("X-Ide-Version") != "3.4.44" {
+						t.Error("incorrect V5 turn")
 					}
-					_, _ = io.WriteString(w, `data: {"response":"world"}
+					_, _ = io.WriteString(w, `event: output_text_delta
+data: {"delta":"world"}
 
-data: {"prompt_tokens":5,"completion_tokens":2,"cached_tokens":"3","reasoning_tokens":1}
+event: token_usage
+data: {"prompt_tokens":5,"completion_tokens":2,"cache_read_input_tokens":"3","reasoning_tokens":1}
 
-data: [DONE]
+event: request_completion
+data: {"status":"completed"}
 
 `)
 				})
@@ -239,37 +260,33 @@ data: [DONE]
 }
 
 func TestTraePayloadBoundaryAndTools(t *testing.T) {
+	t.Setenv("DSH_TRAE_AGENT_V3", "")
 	for _, model := range []string{"deepseek-v4.1-flash-1214", "glm-5.4"} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprint(model, stream), func(t *testing.T) {
-				override, filter := "session_id", "request_id"
+				override, filter := "turn.conversation_id", "turn.agent_run_id"
 				match := []config.PayloadModelRule{{Name: "*"}}
 				cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: match, Params: map[string]any{override: "override"}}}, Filter: []config.PayloadFilterRule{{Models: match, Params: []string{filter}}}}}
 				before := helps.PayloadConfigEvaluationCount()
 				input := `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[{"id":"prev","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"prev","content":"result"}],"tools":[{"type":"function","function":{"name":"lookup","parameters":{"type":"object"}}}]}`
 				out, err := runTraeMock(t, cfg, model, input, sdktranslator.FormatOpenAI, stream, func(w http.ResponseWriter, r *http.Request) {
-					raw, _ := io.ReadAll(r.Body)
-					doc := ojson.NewDoc(raw)
+					doc := traeTestBody(t, r)
 					if doc.Get(override).String() != "override" || doc.Get(filter).Exists() {
-						t.Errorf("payload rules lost %s", raw)
+						t.Error("payload rules lost")
 					}
-					if r.URL.Path != TraeChatPath || doc.Get("config_name").String() != model {
-						t.Errorf("request %s", raw)
+					if r.URL.Path != traeauth.GeneratePath || doc.Get("run_context.agent.config_name").String() != model {
+						t.Error("wrong generation route")
 					}
-					if doc.Get("function").String() != "solo_work_lite" || doc.Get("model_name").Exists() {
-						t.Errorf("unexpected route without catalogue: %s", raw)
+					prompt := doc.Get("input.user_message.messages.0.text_content").String()
+					if doc.Get("run_context.capabilities.mcp_tools.0.tools.0.input_schema").Type != ojson.String || !strings.Contains(prompt, "call_id=prev") || !strings.Contains(prompt, "result") {
+						t.Error("missing tool declaration or history")
 					}
-					// SOLO wants tool parameters serialized as a string and tool
-					// calls renamed to function_call.
-					if doc.Get("tools.0.function.parameters").Type != ojson.String || doc.Get("messages.2.name").Exists() || doc.Get("messages.1.tool_calls.0.function_call.name").String() != "lookup" {
-						t.Errorf("tool wire %s", raw)
-					}
-					if doc.Get("context_window_size").Int() != 200000 || doc.Get("prompt_max_tokens").Int() != 200000-doc.Get("max_tokens").Int() {
-						t.Errorf("limits %s", raw)
-					}
-					_, _ = io.WriteString(w, `data: {"tool_calls":[{"index":0,"id":"abc","function_call":{"name":"lookup","arguments":"{"}}]}
-data: {"tool_calls":[{"index":0,"function_call":{"arguments":"}"}}]}
-data: [DONE]
+					_, _ = io.WriteString(w, `event: tool_call_delta
+data: {"tool_call_id":"abc","tool_name":"lookup","arguments_delta":"{"}
+event: tool_call_delta
+data: {"tool_call_id":"abc","arguments_delta":"}"}
+event: request_completion
+data: {"finish_reason":"tool_calls"}
 `)
 				})
 				if err != nil || helps.PayloadConfigEvaluationCount()-before != 1 || !strings.Contains(out, `"name":"lookup"`) || !strings.Contains(out, `"arguments":"{}"`) || !strings.Contains(out, `"finish_reason":"tool_calls"`) {
@@ -305,75 +322,34 @@ func TestTraeRefreshUsesOAuthHost(t *testing.T) {
 	}
 }
 
-func TestTraeSessionAndInlineImages(t *testing.T) {
-	t.Setenv("DSH_TRAE_MAX_COMPLETION_TOKENS", "")
-	src := ojson.NewDocString(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,YWJj"}}]}]}`)
-	headers := http.Header{"Session-Id": []string{"shared"}}
-	build := func(account traeauth.AgentHeaders, route traeauth.ModelRoute) *ojson.Doc {
-		doc, err := helps.TraeChatBody(src, account, headers, route)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return doc
-	}
-	regular := traeauth.Model{ID: "glm-5.3", Function: "solo_work_lite", Multimodal: true}.Route()
-	first, second, other := build(traeauth.AgentHeaders{UID: "a"}, regular), build(traeauth.AgentHeaders{UID: "a"}, regular), build(traeauth.AgentHeaders{UID: "b"}, regular)
-	if first.Get("session_id").String() == "" || first.Get("session_id").String() != second.Get("session_id").String() || first.Get("session_id").String() == other.Get("session_id").String() {
-		t.Fatal("invalid session isolation")
-	}
-	if first.Get("messages.0.content.0.image_url.url").String() != "data:image/png;base64,YWJj" {
-		t.Fatal("missing image")
-	}
-	raw := build(traeauth.AgentHeaders{UID: "a"}, traeauth.Model{ID: "glm-5.3", Function: "solo_agent_remote", RawModelName: "glm-5.3__dev", ContextLimit: 128000, MaxTokens: 65536, Multimodal: true}.Route())
-	if raw.Get("model_name").String() != "glm-5.3__dev" || raw.Get("config_source").Int() != 1 || raw.Get("conversation_id").String() == "" || raw.Get("context_window_size").Int() != 128000 || raw.Get("max_tokens").Int() != 32000 {
-		t.Fatalf("raw route %s", raw)
-	}
-	_ = src.Set("messages.0.content.0.image_url.url", "https://example.invalid/image.png")
-	if _, err := helps.TraeChatBody(src, traeauth.AgentHeaders{UID: "a"}, nil, regular); err == nil {
-		t.Fatal("remote image accepted")
-	}
-}
-
 func TestTraeCatalogueDispatch(t *testing.T) {
 	const model = "deepseek-v4.1-flash-1214"
 	t.Setenv("DSH_TRAE_MAX_COMPLETION_TOKENS", "")
-	t.Setenv("DSH_TRAE_AGENT_V3", "1")
-	t.Setenv("DSH_TRAE_REMOTE_SESSION", "1")
+	t.Setenv("DSH_TRAE_AGENT_V3", "")
 	for _, tc := range []struct {
 		channel, detail string
-		max, raw        bool
+		max             bool
 	}{
-		{"solo_agent", "m__dev", false, true}, {"solo_work_lite", "m__max", true, true},
-		{"code_review_summary", "m__dev", false, false}, {"solo_agent_remote", "", false, false},
+		{"solo_agent", "m__dev", false}, {"solo_work_lite", "m__max", true},
+		{"code_review_summary", "m__dev", false}, {"solo_agent_remote", "", false},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprint(tc.channel, stream), func(t *testing.T) {
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					data, _ := io.ReadAll(r.Body)
-					doc := ojson.NewDoc(data)
-					if r.Header.Get("X-Ide-Version") != "3.4.38" || doc.Get("config_name").String() != model || doc.Get("function").String() != tc.channel || !doc.Get("stream").Bool() {
-						t.Errorf("wrong wire %s", data)
+					doc := traeTestBody(t, r)
+					agent := doc.Get("run_context.agent")
+					if r.URL.Path != traeauth.GeneratePath || agent.Get("config_name").String() != model || agent.Get("model_name").String() != model || agent.Get("function").String() != tc.channel {
+						t.Error("generation must use the catalogue function and config, never the RAW alias")
 					}
-					if tc.raw {
-						if r.URL.Path != traeauth.RawChatPath || doc.Get("model_name").String() != tc.detail || r.Header.Get("X-App-Function") != tc.channel || doc.Get("config_source").Int() != 1 {
-							t.Errorf("wrong RAW %s %s", r.URL.Path, data)
-						}
-					} else if r.URL.Path != TraeChatPath || doc.Get("model_name").Exists() || doc.Get("conversation_id").Exists() || doc.Get("config_source").Exists() {
-						t.Errorf("wrong SOLO %s %s", r.URL.Path, data)
+					if (agent.Get("mode_type").Int() == 2) != tc.max || doc.Get("after_compaction").Bool() != tc.max {
+						t.Error("incorrect Max mode")
 					}
-					if tc.max {
-						if doc.Get("model_auto_selection.strategy").String() != "max" || doc.Get("mode_type").Int() != 1 || doc.Get("context_window_size").Int() != 1000000 || doc.Get("prompt_max_tokens").Int() != 936000 {
-							t.Errorf("Max budget mismatch: %s", data)
-						}
-					} else if doc.Get("mode_type").Exists() || doc.Get("context_window_size").Int() != 200000 || doc.Get("prompt_max_tokens").Int() != 168000 {
-						t.Errorf("Dev budget mismatch: %s", data)
-					}
-					if doc.Get("max_tokens").Int() != 1234 || doc.Get("session_id").Exists() {
-						t.Errorf("payload rule overwritten: %s", data)
+					if doc.Get("options.reasoning_effort_level").String() != "light" || doc.Get("turn.user_message_id").Exists() {
+						t.Error("payload rule overwritten")
 					}
 					w.Header().Set("Content-Encoding", "gzip")
 					gz := gzip.NewWriter(w)
-					_, _ = io.WriteString(gz, "event: output\ndata: {\"response\":\"ok\"}\n\nevent: done\ndata: {}\n\n")
+					_, _ = io.WriteString(gz, "event: output_text_delta\ndata: {\"delta\":\"ok\"}\n\nevent: request_completion\ndata: {}\n\n")
 					if err := gz.Close(); err != nil {
 						t.Error(err)
 					}
@@ -383,7 +359,7 @@ func TestTraeCatalogueDispatch(t *testing.T) {
 				key := traeauth.CatalogueAccountKey(auth.ID, srv.URL, "current")
 				traeauth.RememberModelRoutes(key, []traeauth.Model{{ID: model, Function: tc.channel, RawModelName: tc.detail, MaxMode: tc.max, ContextLimit: 1000000, MaxTokens: 64000}})
 				match := []config.PayloadModelRule{{Name: model}}
-				cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: match, Params: map[string]any{"max_tokens": 1234}}}, Filter: []config.PayloadFilterRule{{Models: match, Params: []string{"session_id"}}}}}
+				cfg := &config.Config{Payload: config.PayloadConfig{Override: []config.PayloadRule{{Models: match, Params: map[string]any{"options.reasoning_effort_level": "light"}}}, Filter: []config.PayloadFilterRule{{Models: match, Params: []string{"turn.user_message_id"}}}}}
 				e := NewTraeExecutor(cfg)
 				req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"model":"deepseek-v4.1-flash-1214","messages":[{"role":"user","content":"你是什么模型？"}],"stream":false}`)}
 				opts := cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: stream, Headers: http.Header{"Session-Id": []string{"shared"}}}

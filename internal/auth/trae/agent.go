@@ -39,13 +39,15 @@ const (
 	UserRegion    = "CN"
 	PluginChannel = "icube-ai"
 
-	// RawChatPath is the raw chat v2 endpoint used when the catalogue publishes
-	// a model_detail_list entry for the selected model.
-	RawChatPath = "/api/ide/v2/llm_raw_chat"
+	// GenerationHost serves both agent protocols and their image upload API.
+	GenerationHost = "https://api5-normal.mchost.guru"
+	GeneratePath   = "/api/agent/v5/generate"
+	StopPath       = "/api/agent/v5/stop"
+	TaskPath       = "/api/agent/v3/create_agent_task"
 
 	// DetailParamPath lists the models a chat function may call.
 	DetailParamPath = "/api/ide/v1/get_detail_param"
-	catalogueHost   = "https://api5-normal.mchost.guru"
+	catalogueHost   = GenerationHost
 	// BatchDetailParamPath returns each function's catalogue in one call.
 	BatchDetailParamPath = "/api/ide/v1/batch_get_detail_param"
 
@@ -157,13 +159,31 @@ func ApplyDesktopHeaders(req *http.Request, id AgentHeaders) {
 	h.Set("X-Device-Id", device)
 }
 
-// ApplyRawChatHeaders uses the same desktop build but the catalogue's function.
-func ApplyRawChatHeaders(req *http.Request, id AgentHeaders, channel string) {
-	ApplyAgentHeaders(req, id, true)
+// ApplyGenerationHeaders keeps the V5 build separate from V3 and catalogue requests.
+func ApplyGenerationHeaders(req *http.Request, id AgentHeaders, path string) {
+	ApplyAgentHeaders(req, id, path != "")
 	ApplyDesktopHeaders(req, id)
-	req.Header.Set("X-Plugin-Channel", "desktop")
-	req.Header.Set("X-App-Function", channel)
-	req.Header.Set("X-Ide-Function", channel)
+	h := req.Header
+	h.Set("X-OS-Version", "Windows 11 Pro")
+	if path == TaskPath || path == "" {
+		h.Set("X-Plugin-Channel", "stable_cn")
+		h.Set("X-Cloudide-Token", id.AccessToken)
+		h.Set("X-Uid", id.UID)
+		h.Set("X-Trae-Request-Id", randomUUID())
+		return
+	}
+	const version, build = "3.4.44", "20261222"
+	h.Set("Accept", "*/*")
+	h.Set("App-Version", version)
+	h.Set("X-App-Version", version)
+	h.Set("X-Ide-Version", version)
+	h.Set("X-Ide-Version-Code", build)
+	h.Set("X-App-Version-Code", build)
+	h.Set("X-Trae-Exec-Review-Capability", "exec_review_v1")
+	h.Set("X-Trae-Request-Id", "req_"+randomHexString(12))
+	h.Set("X-Ss-Dp", "787976")
+	h.Set("Referer", AgentHost+GeneratePath)
+	h.Del("X-Plugin-Channel")
 }
 
 // Model is one routable model from the gateway catalogue. ID is the upstream
