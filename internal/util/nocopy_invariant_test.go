@@ -107,6 +107,7 @@ type reviewedInPlaceByteWrite struct {
 var reviewedInPlaceByteWrites = map[string]reviewedInPlaceByteWrite{
 	"internal/auth/codearts/dpop.go":                                {1, "copies into a newly allocated padding buffer before returning it"},
 	"internal/runtime/executor/helps/deepseek_web_pow.go":           {1, "copies into a new local block array, never into the input or a shared JSON buffer"},
+	"internal/runtime/executor/helps/deveco.go":                     {1, "copies the ID prefix into a private local byte array; no JSON payload is modified"},
 	"internal/kvstore/bolt_store.go":                                {1, "copies into a freshly allocated envelope before publication; no no-copy JSON result can alias the destination"},
 	"internal/translator/common/apply_patch_responses.go":           {1, "shifts [][]byte item references in a private output slice; no byte of any JSON payload is rewritten"},
 	"internal/translator/common/gemini.go":                          {1, "copies [][]byte content references into a freshly allocated output slice; no byte of any JSON payload is rewritten"},
