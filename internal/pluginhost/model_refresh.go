@@ -288,7 +288,7 @@ func (h *Host) RefreshPluginStaticModels(
 			okExecProvider = execProvider != ""
 		}
 		if !okExecProvider {
-			identifier, okIdentifier := h.callExecutorIdentifier(record.id, caps.Executor)
+			identifier, okIdentifier := h.callExecutorIdentifier(record, caps.Executor)
 			if h.isPluginFused(pluginID) {
 				return PluginStaticModelRefresh{}, ErrPluginFused
 			}

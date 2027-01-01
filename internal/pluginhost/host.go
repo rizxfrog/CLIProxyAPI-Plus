@@ -112,6 +112,8 @@ type Host struct {
 	applyMu                            chan struct{}
 	mu                                 sync.Mutex
 	loader                             pluginLoader
+	source                             CapabilitySource
+	sourced                            map[string]capabilityRecord
 	loaded                             map[string]*loadedPlugin
 	retired                            map[string][]*loadedPlugin
 	loading                            map[string]*pluginLoadRequest
@@ -278,7 +280,7 @@ func (h *Host) PluginLoaded(id string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	_, ok := h.loaded[id]
-	if ok {
+	if ok || h.sourced[id].source != nil {
 		return true
 	}
 	return len(h.retired[id]) > 0
@@ -295,7 +297,7 @@ func (h *Host) PluginBusy(id string) bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if _, ok := h.loaded[id]; ok {
+	if _, ok := h.loaded[id]; ok || h.sourced[id].source != nil {
 		return true
 	}
 	if len(h.retired[id]) > 0 {
@@ -317,8 +319,20 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		return
 	}
 
+	var candidates []CapabilityCandidate
+	if h.source != nil && cfg != nil && cfg.Plugins.Enabled {
+		candidates = h.source(ctx, cfg)
+		defer func() {
+			for _, candidate := range candidates {
+				if candidate.Release != nil {
+					candidate.Release()
+				}
+			}
+		}()
+	}
 	rc, errRuntimeConfig := runtimeConfigFromConfig(cfg)
 	if errRuntimeConfig != nil {
+		h.revokeUnselectedSources(ctx, candidates, cfg)
 		log.WithError(errRuntimeConfig).Error("failed to apply plugin runtime config")
 		return
 	}
@@ -342,13 +356,16 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	desiredVersions := desiredPluginVersions(rc.Items)
 	files, errSelect := selectPluginFiles(rc.Dir, desiredVersions)
 	if errSelect != nil {
+		h.revokeUnselectedSources(ctx, candidates, cfg)
 		log.Warnf("pluginhost: failed to select plugin files: %v", errSelect)
 		return
 	}
 	files = h.withLoadedPluginFallbacks(files, rc.Items, desiredVersions)
-	h.detachUnselectedPlugins(ctx, enabledPluginIDs(files, rc.Items))
+	selected := enabledPluginIDs(files, rc.Items)
+	prepared := h.prepareSources(ctx, candidates, selected, rc.Items)
+	h.detachUnselectedPlugins(ctx, selected)
 
-	records := make([]capabilityRecord, 0, len(files))
+	records := make([]capabilityRecord, 0, len(files)+len(prepared))
 	loadedFiles := make([]pluginFile, 0, len(files))
 	hotReloadLogs := make([]log.Fields, 0)
 	readyUsagePluginIDs := make([]string, 0)
@@ -572,8 +589,18 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		loadedFiles = append(loadedFiles, file)
 	}
 
-	sortRecords(records)
-	h.mu.Lock()
+	var retired []*sourceLease
+	if len(prepared) == 0 {
+		sortRecords(records)
+		h.mu.Lock()
+	} else {
+		if ctx.Err() != nil {
+			return
+		}
+		h.mu.Lock()
+		records, retired = h.publishSourcesLocked(records, prepared, candidates)
+		sortRecords(records)
+	}
 	cleanupFiles := h.cleanupFilesPending
 	if len(loadedFiles) > 0 {
 		h.cleanupFilesPending = false
@@ -582,6 +609,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	h.rebuildActivePluginMapsLocked(records)
 	h.snapshot.Store(&Snapshot{enabled: true, records: records, quotaSupportedProviders: make(map[string][]string)})
 	h.mu.Unlock()
+	releaseSources(retired)
 	for _, id := range readyUsagePluginIDs {
 		h.finishUsageReplacement(id)
 	}
@@ -867,6 +895,7 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
 
 	targets := make([]pluginUnloadTarget, 0)
 	h.mu.Lock()
+	source := h.sourced[id]
 	lp := h.loaded[id]
 	if lp != nil {
 		targets = append(targets, pluginUnloadTarget{id: lp.id, name: lp.name, path: lp.path, version: lp.version, client: lp.client, callbackInstance: lp.callbackInstance})
@@ -879,9 +908,13 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
 	}
 	request := h.loading[id]
 	instances := markPluginLoadClosedLocked(request)
-	if len(targets) == 0 && request == nil {
+	if len(targets) == 0 && request == nil && source.source == nil {
 		h.mu.Unlock()
 		return false
+	}
+	if source.source != nil {
+		delete(h.sourced, id)
+		delete(h.pluginFileVersions, cleanPluginPath(source.path))
 	}
 	delete(h.loaded, id)
 	delete(h.retired, id)
@@ -895,6 +928,9 @@ func (h *Host) detachPlugin(ctx context.Context, id string) bool {
 	h.removePluginRuntimeStateLocked(id)
 	h.snapshot.Store(&Snapshot{enabled: enabled, records: records})
 	h.mu.Unlock()
+	if source.source != nil {
+		source.source.release()
+	}
 
 	h.finishSchedulerReload(id)
 	h.clearUsageReplacement(id)
@@ -929,7 +965,10 @@ func (h *Host) detachUnselectedPlugins(ctx context.Context, selected map[string]
 		return
 	}
 	h.mu.Lock()
-	ids := make([]string, 0, len(h.loaded)+len(h.retired)+len(h.loading))
+	ids := make([]string, 0, len(h.loaded)+len(h.retired)+len(h.loading)+len(h.sourced))
+	for id := range h.sourced {
+		ids = append(ids, id)
+	}
 	for id := range h.loaded {
 		ids = append(ids, id)
 	}
@@ -994,6 +1033,8 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	// Drain queued explicit session-binding releases and retain h.mu atomically
 	// into teardown so no release can slip in between drain completion and unload.
 	h.drainSessionBindingRestoreReleasesAndLock(ctx)
+	sourced := h.sourced
+	h.sourced = nil
 	loading = make(map[string]*pluginLoadRequest, len(h.loading))
 	for id, request := range h.loading {
 		loading[id] = request
@@ -1059,6 +1100,9 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 	h.snapshot.Store(emptySnapshot())
 	h.mu.Unlock()
 
+	for _, record := range sourced {
+		record.source.release()
+	}
 	if prevOutcomeCancel != nil {
 		prevOutcomeCancel()
 	}

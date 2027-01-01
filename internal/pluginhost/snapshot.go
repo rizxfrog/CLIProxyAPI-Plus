@@ -18,6 +18,7 @@ type capabilityRecord struct {
 	meta             pluginapi.Metadata
 	plugin           pluginapi.Plugin
 	loaded           *loadedPlugin
+	source           *sourceLease
 }
 
 type Snapshot struct {
@@ -126,7 +127,10 @@ func (h *Host) registeredPluginRuntimeMetadataLocked(records []capabilityRecord)
 		meta := registeredPluginRuntimeMeta{
 			fused: fused,
 		}
-		if lp != nil {
+		if record.source != nil {
+			meta.artifactSHA256 = record.source.digest
+			meta.runtimeGeneration = record.source.generation
+		} else if lp != nil {
 			meta.artifactSHA256 = lp.artifactSHA256
 			meta.runtimeGeneration = lp.runtimeGeneration
 		}

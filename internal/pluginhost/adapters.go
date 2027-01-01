@@ -454,7 +454,7 @@ func (h *Host) callModelRegistrar(ctx context.Context, record capabilityRecord, 
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.id, "ModelRegistrar.RegisterModels", recovered)
+			h.fusePluginForGeneration(record.id, record.runtimeGeneration(), "ModelRegistrar.RegisterModels", recovered)
 			resp = pluginapi.ModelRegistrationResponse{}
 			err = fmt.Errorf("model registrar panic: %v", recovered)
 		}
@@ -471,7 +471,7 @@ func (h *Host) callModelProviderStaticModels(ctx context.Context, record capabil
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.id, "ModelProvider.StaticModels", recovered)
+			h.fusePluginForGeneration(record.id, record.runtimeGeneration(), "ModelProvider.StaticModels", recovered)
 			resp = pluginapi.ModelResponse{}
 			err = fmt.Errorf("model provider panic: %v", recovered)
 		}
@@ -489,7 +489,7 @@ func (h *Host) callModelsForAuth(ctx context.Context, record capabilityRecord, p
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(record.id, "ModelProvider.ModelsForAuth", recovered)
+			h.fusePluginForGeneration(record.id, record.runtimeGeneration(), "ModelProvider.ModelsForAuth", recovered)
 			resp = pluginapi.ModelResponse{}
 			err = fmt.Errorf("model provider per-auth models panic: %v", recovered)
 		}

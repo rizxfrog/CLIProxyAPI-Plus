@@ -112,7 +112,8 @@ func (h *Host) fusePluginForGeneration(id string, generation uint64, method stri
 	}
 	fusedCurrent := false
 	h.mu.Lock()
-	if generation == 0 {
+	source := h.sourced[id].source
+	if generation == 0 || (source != nil && source.generation == generation) {
 		h.fused[id] = fmt.Sprintf("%s panic: %v", method, recovered)
 		fusedCurrent = true
 	} else if lp := h.loaded[id]; lp != nil && lp.runtimeGeneration == generation {
@@ -123,6 +124,9 @@ func (h *Host) fusePluginForGeneration(id string, generation uint64, method stri
 		thinking.UnregisterPluginProviders(id)
 	}
 	h.mu.Unlock()
+	if fusedCurrent && source != nil {
+		source.release()
+	}
 	log.WithField("plugin_id", id).
 		WithField("runtime_generation", generation).
 		WithField("fused_current", fusedCurrent).

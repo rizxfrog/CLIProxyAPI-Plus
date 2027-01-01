@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-23T09:00:43Z",
-  "updated_at": "2027-01-01T14:37:29Z",
+  "updated_at": "2027-01-01T15:06:37Z",
   "files": {
     ".agents/skills/add-provider/SKILL.md": {
       "role": "index",
@@ -179,9 +179,9 @@
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "7aceee431b13b1ac0b448e1a5b288caa18258c9cfb6e3488fb3363578ec4679b",
-      "size": 681206,
-      "normalized_sha256": "7aceee431b13b1ac0b448e1a5b288caa18258c9cfb6e3488fb3363578ec4679b"
+      "sha256": "f1e51d96b591a7811f47f94287384cd1662867e6675aabf1b844d6bb394d0f34",
+      "size": 683352,
+      "normalized_sha256": "f1e51d96b591a7811f47f94287384cd1662867e6675aabf1b844d6bb394d0f34"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -675,6 +675,12 @@
       "sha256": "61fd0c59849f986998c6bdab914fccf50f35a1bbb2fb7ca0d0396b1b60a78319",
       "size": 24649,
       "normalized_sha256": "61fd0c59849f986998c6bdab914fccf50f35a1bbb2fb7ca0d0396b1b60a78319"
+    },
+    "docs/providers/magpie-p0_CN.md": {
+      "role": "index",
+      "sha256": "ee4c7a71b552ca6a5d84733bd4c7ffe4570c7e985ab90f8e5a54967ef1f2ba90",
+      "size": 6666,
+      "normalized_sha256": "ee4c7a71b552ca6a5d84733bd4c7ffe4570c7e985ab90f8e5a54967ef1f2ba90"
     },
     "docs/providers/minimax-integration.md": {
       "role": "index",
@@ -9304,6 +9310,58 @@
       "format_sha256": "409efa83150a34b3f6f3462b266db6fa50f9673e516d113136bde7f99095d6a8",
       "format_kind": "gofmt"
     },
+    "internal/magpie/bridge_test.go": {
+      "role": "observe",
+      "sha256": "03e2afd39e80cb890d7b395b240229dd8704bbc6fb2005a82803645aca6c3cd0",
+      "size": 9269,
+      "normalized_sha256": "03e2afd39e80cb890d7b395b240229dd8704bbc6fb2005a82803645aca6c3cd0",
+      "format_sha256": "03e2afd39e80cb890d7b395b240229dd8704bbc6fb2005a82803645aca6c3cd0",
+      "format_kind": "gofmt"
+    },
+    "internal/magpie/lifecycle_test.go": {
+      "role": "observe",
+      "sha256": "b1f30baaf16b021b22f05b92f563165fa53cd5b85dddfaa654055083c1975c94",
+      "size": 13083,
+      "normalized_sha256": "b1f30baaf16b021b22f05b92f563165fa53cd5b85dddfaa654055083c1975c94",
+      "format_sha256": "b1f30baaf16b021b22f05b92f563165fa53cd5b85dddfaa654055083c1975c94",
+      "format_kind": "gofmt"
+    },
+    "internal/magpie/packages_test.go": {
+      "role": "observe",
+      "sha256": "129952924a2fb21882d6ebbefa73e8ab79ddfab3284c78764cff2ccb35d97410",
+      "size": 7110,
+      "normalized_sha256": "129952924a2fb21882d6ebbefa73e8ab79ddfab3284c78764cff2ccb35d97410",
+      "format_sha256": "129952924a2fb21882d6ebbefa73e8ab79ddfab3284c78764cff2ccb35d97410",
+      "format_kind": "gofmt"
+    },
+    "internal/magpie/provider.mjs": {
+      "role": "index",
+      "sha256": "bf53243c18651e246df7ea6ced0660f2485ba32ac679ad9d91d5613b799d9d35",
+      "size": 3251,
+      "normalized_sha256": "bf53243c18651e246df7ea6ced0660f2485ba32ac679ad9d91d5613b799d9d35"
+    },
+    "internal/magpie/reference_test.go": {
+      "role": "observe",
+      "sha256": "5012e0844c09078b1afe29f0ca6b79462be5a55201a2c19a0e22f1e6ee1a4fd7",
+      "size": 5376,
+      "normalized_sha256": "5012e0844c09078b1afe29f0ca6b79462be5a55201a2c19a0e22f1e6ee1a4fd7",
+      "format_sha256": "5012e0844c09078b1afe29f0ca6b79462be5a55201a2c19a0e22f1e6ee1a4fd7",
+      "format_kind": "gofmt"
+    },
+    "internal/magpie/transport_test.go": {
+      "role": "observe",
+      "sha256": "e10a33a697358c9e0c2c08b918c55cc59238596addacbe33ad830a128778f2cb",
+      "size": 6272,
+      "normalized_sha256": "e10a33a697358c9e0c2c08b918c55cc59238596addacbe33ad830a128778f2cb",
+      "format_sha256": "e10a33a697358c9e0c2c08b918c55cc59238596addacbe33ad830a128778f2cb",
+      "format_kind": "gofmt"
+    },
+    "internal/magpie/worker.mjs": {
+      "role": "index",
+      "sha256": "dc7d062112ff43dabd16d90f359c12321d76c112501b4eceadd57da83145a077",
+      "size": 4137,
+      "normalized_sha256": "dc7d062112ff43dabd16d90f359c12321d76c112501b4eceadd57da83145a077"
+    },
     "internal/managementasset/updater.go": {
       "role": "index",
       "sha256": "a52c015852a828ebf05fee94b541a5c68db9a4d29f4c0744b35371da8bd63dd5",
@@ -9440,10 +9498,10 @@
     },
     "internal/pluginhost/adapters.go": {
       "role": "index",
-      "sha256": "00d0840c73479d3eab147ca9b4be21244f5ca5ac4e907708f984663274487d34",
-      "size": 15735,
-      "normalized_sha256": "00d0840c73479d3eab147ca9b4be21244f5ca5ac4e907708f984663274487d34",
-      "format_sha256": "00d0840c73479d3eab147ca9b4be21244f5ca5ac4e907708f984663274487d34",
+      "sha256": "4eeefff7d3cdc359cb5293a8c170527b68dd926f934e7ca512a4d443e26cbe0a",
+      "size": 15858,
+      "normalized_sha256": "4eeefff7d3cdc359cb5293a8c170527b68dd926f934e7ca512a4d443e26cbe0a",
+      "format_sha256": "4eeefff7d3cdc359cb5293a8c170527b68dd926f934e7ca512a4d443e26cbe0a",
       "format_kind": "gofmt"
     },
     "internal/pluginhost/adapters_auth.go": {
@@ -9480,10 +9538,10 @@
     },
     "internal/pluginhost/adapters_executors.go": {
       "role": "index",
-      "sha256": "f10187b7badf8b0da76eef1f8ebcb6d88a0fa71dee84bb8fb8671d07c96627b6",
-      "size": 74261,
-      "normalized_sha256": "f10187b7badf8b0da76eef1f8ebcb6d88a0fa71dee84bb8fb8671d07c96627b6",
-      "format_sha256": "f10187b7badf8b0da76eef1f8ebcb6d88a0fa71dee84bb8fb8671d07c96627b6",
+      "sha256": "60a42c765bc793ca140e5c06d716745060bc2bea13a07f2863a952f4d1ea4df5",
+      "size": 74531,
+      "normalized_sha256": "60a42c765bc793ca140e5c06d716745060bc2bea13a07f2863a952f4d1ea4df5",
+      "format_sha256": "60a42c765bc793ca140e5c06d716745060bc2bea13a07f2863a952f4d1ea4df5",
       "format_kind": "gofmt"
     },
     "internal/pluginhost/adapters_executors_compaction.go": {
@@ -9576,10 +9634,10 @@
     },
     "internal/pluginhost/adapters_usage_translation.go": {
       "role": "index",
-      "sha256": "0ff36d3aaa49d435923df9839ad8d454ec5c567584b9683a78d2af6e5b9127da",
-      "size": 32301,
-      "normalized_sha256": "0ff36d3aaa49d435923df9839ad8d454ec5c567584b9683a78d2af6e5b9127da",
-      "format_sha256": "0ff36d3aaa49d435923df9839ad8d454ec5c567584b9683a78d2af6e5b9127da",
+      "sha256": "d312052984c185290d87717f29cc2860c7b51d6d43ed2baa6c48bd81d0953b3c",
+      "size": 32445,
+      "normalized_sha256": "d312052984c185290d87717f29cc2860c7b51d6d43ed2baa6c48bd81d0953b3c",
+      "format_sha256": "d312052984c185290d87717f29cc2860c7b51d6d43ed2baa6c48bd81d0953b3c",
       "format_kind": "gofmt"
     },
     "internal/pluginhost/adapters_usage_translation_capability_test.go": {
@@ -9726,6 +9784,22 @@
       "format_sha256": "d7efe394e8e0681bb98d5fe98bf1152ffae4b044187075014b2a0eba99081e0e",
       "format_kind": "gofmt"
     },
+    "internal/pluginhost/capability_source.go": {
+      "role": "index",
+      "sha256": "f3e6a0b7ebd9f28397cc146c7c2ccc0830718142c40f8c2f303e7a9f513b367f",
+      "size": 5878,
+      "normalized_sha256": "f3e6a0b7ebd9f28397cc146c7c2ccc0830718142c40f8c2f303e7a9f513b367f",
+      "format_sha256": "f3e6a0b7ebd9f28397cc146c7c2ccc0830718142c40f8c2f303e7a9f513b367f",
+      "format_kind": "gofmt"
+    },
+    "internal/pluginhost/capability_source_test.go": {
+      "role": "observe",
+      "sha256": "fef784f9c827c6901b95476f42f50b86ced0b68b1dd438fe6028609dac1ff7de",
+      "size": 5577,
+      "normalized_sha256": "fef784f9c827c6901b95476f42f50b86ced0b68b1dd438fe6028609dac1ff7de",
+      "format_sha256": "fef784f9c827c6901b95476f42f50b86ced0b68b1dd438fe6028609dac1ff7de",
+      "format_kind": "gofmt"
+    },
     "internal/pluginhost/client_guard.go": {
       "role": "index",
       "sha256": "ee918a13dd36825473ece1fc287c2f34767bdb4b24e65b0a783bdae2cf955f07",
@@ -9864,10 +9938,10 @@
     },
     "internal/pluginhost/host.go": {
       "role": "index",
-      "sha256": "3b54ec75a80e9ed192cd3c42f5c31f4b17d797ace16a354c1e6123a8ca0471ef",
-      "size": 55020,
-      "normalized_sha256": "3b54ec75a80e9ed192cd3c42f5c31f4b17d797ace16a354c1e6123a8ca0471ef",
-      "format_sha256": "3b54ec75a80e9ed192cd3c42f5c31f4b17d797ace16a354c1e6123a8ca0471ef",
+      "sha256": "cb8e057344e8214ce0bee7a829a1026c2bdbd7fc106916934401dba056ce8f80",
+      "size": 56307,
+      "normalized_sha256": "cb8e057344e8214ce0bee7a829a1026c2bdbd7fc106916934401dba056ce8f80",
+      "format_sha256": "cb8e057344e8214ce0bee7a829a1026c2bdbd7fc106916934401dba056ce8f80",
       "format_kind": "gofmt"
     },
     "internal/pluginhost/host_callbacks.go": {
@@ -10096,10 +10170,10 @@
     },
     "internal/pluginhost/management.go": {
       "role": "index",
-      "sha256": "fa2ce4611d2e12c13d0044b21b73040112c7f80beaf2732484bea1fd968fed53",
-      "size": 26037,
-      "normalized_sha256": "fa2ce4611d2e12c13d0044b21b73040112c7f80beaf2732484bea1fd968fed53",
-      "format_sha256": "fa2ce4611d2e12c13d0044b21b73040112c7f80beaf2732484bea1fd968fed53",
+      "sha256": "acbed61a504371c480e4af7656180b1b704625a18735a2e1ab322dffd98d9e78",
+      "size": 26113,
+      "normalized_sha256": "acbed61a504371c480e4af7656180b1b704625a18735a2e1ab322dffd98d9e78",
+      "format_sha256": "acbed61a504371c480e4af7656180b1b704625a18735a2e1ab322dffd98d9e78",
       "format_kind": "gofmt"
     },
     "internal/pluginhost/management_test.go": {
@@ -10136,10 +10210,10 @@
     },
     "internal/pluginhost/model_refresh.go": {
       "role": "index",
-      "sha256": "662091ca01703ff0156eca01958a6f05b6ac95c91d7312a0063ebdeba3e1416e",
-      "size": 41714,
-      "normalized_sha256": "662091ca01703ff0156eca01958a6f05b6ac95c91d7312a0063ebdeba3e1416e",
-      "format_sha256": "662091ca01703ff0156eca01958a6f05b6ac95c91d7312a0063ebdeba3e1416e",
+      "sha256": "a0e8bad45d65ba733997d67059b6ca62bc1916e8c8b1915736f894c977938dba",
+      "size": 41711,
+      "normalized_sha256": "a0e8bad45d65ba733997d67059b6ca62bc1916e8c8b1915736f894c977938dba",
+      "format_sha256": "a0e8bad45d65ba733997d67059b6ca62bc1916e8c8b1915736f894c977938dba",
       "format_kind": "gofmt"
     },
     "internal/pluginhost/model_refresh_priority_test.go": {
@@ -10424,10 +10498,10 @@
     },
     "internal/pluginhost/snapshot.go": {
       "role": "index",
-      "sha256": "f134344beb09d13b17168b64ace570627a13423ca5bebf6f66446c69e06e5ef9",
-      "size": 8786,
-      "normalized_sha256": "f134344beb09d13b17168b64ace570627a13423ca5bebf6f66446c69e06e5ef9",
-      "format_sha256": "f134344beb09d13b17168b64ace570627a13423ca5bebf6f66446c69e06e5ef9",
+      "sha256": "d03b0827e2c1ce956388baa89ea6c77922402af9cfbe67c15900728254b702c9",
+      "size": 8951,
+      "normalized_sha256": "d03b0827e2c1ce956388baa89ea6c77922402af9cfbe67c15900728254b702c9",
+      "format_sha256": "d03b0827e2c1ce956388baa89ea6c77922402af9cfbe67c15900728254b702c9",
       "format_kind": "gofmt"
     },
     "internal/pluginhost/stream_bridge.go": {

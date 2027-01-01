@@ -297,7 +297,7 @@ func (h *Host) RegisterExecutors(manager executorManager, modelRegistry modelPro
 			provider = modelProviderByPlugin[record.id]
 		}
 		if provider == "" {
-			identifier, okIdentifier := h.callExecutorIdentifier(record.id, executor)
+			identifier, okIdentifier := h.callExecutorIdentifier(record, executor)
 			if !okIdentifier || h.isPluginFused(record.id) {
 				fused[record.id] = true
 				continue
@@ -473,6 +473,7 @@ func newExecutorAdapterRegistration(h *Host, record capabilityRecord, provider s
 		adapter: &executorAdapter{
 			host:              h,
 			pluginID:          record.id,
+			generation:        record.runtimeGeneration(),
 			path:              record.path,
 			version:           record.version,
 			provider:          provider,
@@ -591,7 +592,7 @@ func (h *Host) executorProvider(record capabilityRecord, executor pluginapi.Prov
 		provider = h.modelProvider(record.id)
 	}
 	if provider == "" {
-		identifier, okIdentifier := h.callExecutorIdentifier(record.id, executor)
+		identifier, okIdentifier := h.callExecutorIdentifier(record, executor)
 		if !okIdentifier {
 			return "", false
 		}
@@ -604,13 +605,13 @@ func (h *Host) executorProvider(record capabilityRecord, executor pluginapi.Prov
 	return provider, provider != ""
 }
 
-func (h *Host) callExecutorIdentifier(pluginID string, executor pluginapi.ProviderExecutor) (provider string, ok bool) {
-	if h == nil || executor == nil || h.isPluginFused(pluginID) {
+func (h *Host) callExecutorIdentifier(record capabilityRecord, executor pluginapi.ProviderExecutor) (provider string, ok bool) {
+	if h == nil || executor == nil || h.isPluginFused(record.id) {
 		return "", false
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			h.fusePlugin(pluginID, "Executor.Identifier", recovered)
+			h.fusePluginForGeneration(record.id, record.runtimeGeneration(), "Executor.Identifier", recovered)
 			provider = ""
 			ok = false
 		}
@@ -773,6 +774,7 @@ func (h *Host) modelProvidersForPlugin(pluginID string) []string {
 
 type executorAdapter struct {
 	host              *Host
+	generation        uint64
 	pluginID          string
 	path              string
 	version           string
@@ -1412,7 +1414,7 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			a.host.fusePlugin(a.pluginID, "Executor.Execute", recovered)
+			a.host.fusePluginForGeneration(a.pluginID, a.generation, "Executor.Execute", recovered)
 			resp = coreexecutor.Response{}
 			attribution = nil
 			if a.homeAuthProvider != "" {
@@ -1554,7 +1556,7 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			a.host.fusePlugin(a.pluginID, "Executor.ExecuteStream", recovered)
+			a.host.fusePluginForGeneration(a.pluginID, a.generation, "Executor.ExecuteStream", recovered)
 			result = nil
 			attribution = nil
 			if a.homeAuthProvider != "" {
@@ -1852,7 +1854,7 @@ func (a *executorAdapter) Refresh(ctx context.Context, auth *coreauth.Auth) (ref
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			a.host.fusePlugin(record.id, "AuthProvider.RefreshAuth", recovered)
+			a.host.fusePluginForGeneration(record.id, record.runtimeGeneration(), "AuthProvider.RefreshAuth", recovered)
 			refreshed = nil
 			err = fmt.Errorf("plugin executor %s refresh panic: %v", a.Identifier(), recovered)
 		}
@@ -1947,7 +1949,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			a.host.fusePlugin(a.pluginID, "Executor.CountTokens", recovered)
+			a.host.fusePluginForGeneration(a.pluginID, a.generation, "Executor.CountTokens", recovered)
 			resp = coreexecutor.Response{}
 			if a.homeAuthProvider != "" {
 				err = a.homeExecutorUnavailableError()
@@ -2053,7 +2055,7 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			a.host.fusePlugin(a.pluginID, "Executor.HttpRequest", recovered)
+			a.host.fusePluginForGeneration(a.pluginID, a.generation, "Executor.HttpRequest", recovered)
 			resp = nil
 			err = fmt.Errorf("plugin executor %s http request panic: %v", a.Identifier(), recovered)
 		}

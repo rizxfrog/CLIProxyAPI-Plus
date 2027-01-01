@@ -188,8 +188,8 @@ func (h *Host) RegisterManagementRoutes(ctx context.Context, reserved map[string
 			continue
 		}
 		if routeRecord.runtimeGeneration != 0 {
-			lp := h.loaded[routeRecord.pluginID]
-			if lp == nil || lp.runtimeGeneration != routeRecord.runtimeGeneration {
+			generation, _ := h.runtimeIdentityLocked(routeRecord.pluginID)
+			if generation != routeRecord.runtimeGeneration {
 				delete(nextRoutes, key)
 			}
 		}
@@ -359,6 +359,9 @@ func matchReservedManagementPattern(patternPath, candidatePath string) bool {
 }
 
 func (h *Host) pluginRuntimeIdentity(record capabilityRecord) (uint64, string) {
+	if record.source != nil {
+		return record.source.generation, record.source.digest
+	}
 	if record.loaded != nil {
 		return record.loaded.runtimeGeneration, record.loaded.artifactSHA256
 	}
@@ -593,15 +596,15 @@ func (h *Host) resolveScopedManagementRecordLocked(key, method, fullPath, plugin
 			Message:    "plugin is fused",
 		}
 	}
-	lp := h.loaded[record.pluginID]
-	if lp == nil || !h.pluginIdentityCurrentLocked(record.pluginID, record.path, record.version) {
+	generation, digest := h.runtimeIdentityLocked(record.pluginID)
+	if generation == 0 || !h.pluginIdentityCurrentLocked(record.pluginID, record.path, record.version) {
 		return managementRouteRecord{}, &ScopedManagementError{
 			StatusCode: http.StatusConflict,
 			Code:       ScopedManagementErrGenerationMismatch,
 			Message:    "plugin runtime instance changed",
 		}
 	}
-	if lp.runtimeGeneration == 0 || lp.runtimeGeneration != expectedGeneration || record.runtimeGeneration != expectedGeneration {
+	if generation != expectedGeneration || record.runtimeGeneration != expectedGeneration {
 		return managementRouteRecord{}, &ScopedManagementError{
 			StatusCode: http.StatusConflict,
 			Code:       ScopedManagementErrGenerationMismatch,
@@ -609,7 +612,7 @@ func (h *Host) resolveScopedManagementRecordLocked(key, method, fullPath, plugin
 		}
 	}
 	if expectedSHA256 != "" {
-		activeDigest := strings.ToLower(strings.TrimSpace(lp.artifactSHA256))
+		activeDigest := strings.ToLower(strings.TrimSpace(digest))
 		recordDigest := strings.ToLower(strings.TrimSpace(record.artifactSHA256))
 		if activeDigest == "" || activeDigest != expectedSHA256 || (recordDigest != "" && recordDigest != expectedSHA256) {
 			return managementRouteRecord{}, &ScopedManagementError{
