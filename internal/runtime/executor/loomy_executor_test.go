@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -434,7 +435,11 @@ func TestLoomyErrorDetails(t *testing.T) {
 		{200, `{"error":{"code":402,"msg":"quota"}}`, 402, false, "quota"},
 		{200, `{"code":100001,"desc":"bad parameter"}`, 400, true, "100001"},
 		{200, `{"error":{"code":429,"message":"limited"}}`, 429, true, "429"},
-		{403, `{"error":{"message":"forbidden"}}`, 403, true, "forbidden"},
+		{403, `{"error":{"message":"forbidden"}}`, 502, false, "forbidden"},
+		{401, `proxy denied`, 502, false, "proxy denied"},
+		{403, `{"code":"020002","desc":"expired"}`, 401, false, "020002"},
+		{401, `{"code":"100002","desc":"expired"}`, 401, false, "100002"},
+		{403, `{"desc":"restricted","code":"account_restricted"}`, 403, true, "restricted"},
 		{200, `{"error":{"code":"risk_control","message":"restricted"}}`, 403, true, "risk_control"},
 		{200, `{"code":999,"desc":"积分不足"}`, 402, false, "999"},
 	} {
@@ -443,6 +448,106 @@ func TestLoomyErrorDetails(t *testing.T) {
 		if !ok || se.StatusCode() != tc.want || se.IsRequestStop() != tc.stop || !strings.Contains(se.Error(), tc.code) || se.RetryAfter() == nil || *se.RetryAfter() != 23*time.Second {
 			t.Errorf("%s: %#v", tc.body, err)
 		}
+	}
+}
+
+func TestLoomyBodySizeRefusal(t *testing.T) {
+	const boundary = 3<<20 - 4096
+	for _, tc := range []struct {
+		status, sent int
+		message      string
+		want         int
+	}{
+		{400, boundary, "请求有误，请重试", 400},
+		{400, boundary + 1, "请求有误，请重试", 413},
+		{422, boundary + 1, "若多次出现请更新应用版本", 413},
+		{422, boundary + 1, "bad model", 422},
+		{413, 123, "entity too large", 413},
+		{503, boundary + 1, "请求有误，请重试", 503},
+	} {
+		got := loomyChatRejection(tc.status, nil, []byte(tc.message), tc.sent).(statusErr)
+		if got.StatusCode() != tc.want || tc.want == 413 && (!got.IsRequestStop() || !got.requestScoped || got.credentialScoped) {
+			t.Errorf("%+v: %+v", tc, got)
+		}
+	}
+}
+
+func TestLoomyGatewayDenialAndLargeRequestThroughManager(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+	}{{"proxy", 403}, {"oversized", 400}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var attempts []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				mu.Lock()
+				defer mu.Unlock()
+				attempts = append(attempts, r.Header.Get("token"))
+				if len(attempts) == 1 {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, `{"message":"请求有误，请重试"}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+			}))
+			defer server.Close()
+			const model = "loomy-gateway-test"
+			manager := cliproxyauth.NewManager(nil, &cliproxyauth.RoundRobinSelector{}, nil)
+			manager.RegisterExecutor(NewLoomyExecutor(&config.Config{}))
+			for _, id := range []string{t.Name() + "-a", t.Name() + "-b"} {
+				a := &cliproxyauth.Auth{ID: id, Provider: constant.Loomy, Status: cliproxyauth.StatusActive, Attributes: map[string]string{"access_token": id, "base_url": server.URL}}
+				if _, err := manager.Register(t.Context(), a); err != nil {
+					t.Fatal(err)
+				}
+				registry.GetGlobalRegistry().RegisterClient(id, constant.Loomy, []*registry.ModelInfo{{ID: model}})
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(id) })
+			}
+			content := "hi"
+			if tc.status == 400 {
+				content = strings.Repeat("x", 3<<20)
+			}
+			req := cliproxyexecutor.Request{Model: model, Payload: []byte(`{"model":"loomy-gateway-test","messages":[{"role":"user","content":"` + content + `"}]}`)}
+			resp, err := manager.Execute(t.Context(), []string{constant.Loomy}, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI})
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.status == 403 {
+				if err != nil || len(attempts) != 2 || attempts[0] == attempts[1] || ojson.GetBytes(resp.Payload, "choices.0.message.content").String() != "ok" {
+					t.Fatalf("attempts=%v err=%v", attempts, err)
+				}
+				return
+			}
+			var status cliproxyexecutor.StatusError
+			if !errors.As(err, &status) || status.StatusCode() != 413 || len(attempts) != 1 {
+				t.Fatalf("attempts=%v err=%v", attempts, err)
+			}
+			first, _ := manager.GetByID(attempts[0])
+			if blocked, reason, _ := cliproxyauth.ModelAvailability(first, model, time.Now()); blocked {
+				t.Fatalf("request error blocked account: %s", reason)
+			}
+		})
+	}
+}
+
+func TestLoomyRedirectDoesNotForwardSession(t *testing.T) {
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("followed gateway redirect") }))
+	defer other.Close()
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, other.URL, 307) }))
+	defer gateway.Close()
+	req, err := http.NewRequest(http.MethodGet, gateway.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := NewLoomyExecutor(&config.Config{}).HttpRequest(t.Context(), &cliproxyauth.Auth{Attributes: map[string]string{"access_token": "synthetic"}}, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Error(err)
+	}
+	if resp.StatusCode != 307 {
+		t.Fatalf("unexpected status %d", resp.StatusCode)
 	}
 }
 
@@ -476,7 +581,7 @@ func TestLoomyEstimatedExpiryThroughManager(t *testing.T) {
 	}{
 		{"live", `{"code":"000000","data":{}}`, 200, 200},
 		{"expired", `{"code":"020002","desc":"expired"}`, 200, 401},
-		{"denied", `{"code":"000000","data":{}}`, 403, 403},
+		{"denied", `{"code":"000000","data":{}}`, 403, 502},
 		{"rate limit", "limited", 429, 429},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

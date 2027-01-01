@@ -72,6 +72,27 @@ func adjustExecutionProvidersForEntryProtocol(entryProtocol string, providers []
 }
 
 func filterExecutionProvidersForOpenAIImage(entryProtocol, normalizedModel, originalRequestedModel string, providers []string, explicitProvider bool) ([]string, *interfaces.ErrorMessage) {
+	// Loomy publishes chat, image and video models together. Filter providers,
+	// not model IDs: another provider can expose the same name for chat.
+	if slices.Contains(providers, Loomy) {
+		info := registry.GetGlobalRegistry().GetModelInfo(normalizedModel, Loomy)
+		if info == nil {
+			if base := thinking.ParseSuffix(normalizedModel).ModelName; base != normalizedModel {
+				info = registry.GetGlobalRegistry().GetModelInfo(base, Loomy)
+			}
+		}
+		image := info != nil && info.Type == registry.OpenAIImageModelType
+		video := info != nil && slices.Contains(info.SupportedOutputModalities, "video")
+		switch {
+		case entryProtocol == "openai-video" && video:
+			return []string{Loomy}, nil
+		case image != (entryProtocol == registry.OpenAIImageModelType) || video != (entryProtocol == "openai-video"):
+			providers = excludeExecutionProvider(providers, Loomy)
+			if len(providers) == 0 {
+				return nil, &interfaces.ErrorMessage{StatusCode: http.StatusBadRequest, Error: fmt.Errorf("Loomy model %s is not supported on this endpoint", originalRequestedModel)}
+			}
+		}
+	}
 	if !strings.EqualFold(strings.TrimSpace(entryProtocol), registry.OpenAIImageModelType) || explicitProvider || len(providers) == 0 {
 		return providers, nil
 	}

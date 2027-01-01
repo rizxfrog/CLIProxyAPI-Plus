@@ -203,6 +203,12 @@ retain the corresponding business operation's fields.
 | `/cline-auth-callback` | POST | Submit a pasted Cline callback URL or code. |
 | `/xiaohuanxiong-auth-callback` | POST | Submit a pasted Xiaohuanxiong callback URL or code. |
 | `/codearts-auth-callback` | POST | Submit a pasted CodeArts callback URL or code. |
+| `/loomy-sms-code`, `/loomy-login` | POST | Start and complete phone verification. Login does not claim points. |
+| `/loomy-import` | POST | Send `input` as session text or serialized account JSON. Inspect `imported`, `failed` and per-entry `results` even on HTTP 200. |
+| `/loomy-wechat` | POST | `action: start` returns a QR image and short-lived `state`. Include state with `poll`, `send` (phone), `verify` (code) or `cancel`. |
+| `/loomy-quota?auth_index=<index>` | GET | Read available points and optional daily window, reset time and `web_session_configured`. No automatic claim. |
+| `/loomy-web-session` | POST | Set `web_session` for `auth_index`; an explicit empty string removes the web credential. |
+| `/loomy-checkin` | POST | Request today's [Loomy](providers/loomy-integration.md) check-in using `auth_index`. `done` confirms today's state, not a newly issued credit. |
 | `/deveco-login` | POST | Validate a previously authorized DevEco JWT (`{"jwt":"<token>"}`) and save the account. |
 | `/deveco-quota?auth_index=<index>` | GET | Query [DevEco](providers/deveco-integration.md) credits or the account's enabled token windows without sending an inference request. |
 | `/floatboat-auth-callback` | POST | Submit a pasted FloatBoat callback URL. |

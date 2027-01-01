@@ -200,9 +200,7 @@ func TestSendSMSCodeSignsVerbatimBody(t *testing.T) {
 	}
 }
 
-// TestFetchModelsKeepsChatEntriesOnly verifies the type filter and capability
-// mapping, including that an image-capable chat model is not dropped.
-func TestFetchModelsKeepsChatEntriesOnly(t *testing.T) {
+func TestFetchModelsDistinguishesImageInputFromOutput(t *testing.T) {
 	payload := `{"code":"000000","data":[
 		{"id":"spark-x","type":"chat","name":"Spark X2.5 · x0.1","context_length":1048576,
 		 "reasoning_efforts":["none","low","high"],
@@ -219,8 +217,8 @@ func TestFetchModelsKeepsChatEntriesOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchModels failed: %v", err)
 	}
-	if len(models) != 1 {
-		t.Fatalf("model count = %d, want 1: %+v", len(models), models)
+	if len(models) != 2 || len(models[1].OutputModalities) != 1 || models[1].OutputModalities[0] != "image" {
+		t.Fatalf("missing image generation model: %+v", models)
 	}
 	model := models[0]
 	if model.ID != "spark-x" || model.ContextLimit != 1048576 {
@@ -236,7 +234,7 @@ func TestFetchModelsKeepsChatEntriesOnly(t *testing.T) {
 
 func TestFetchModelsAcceptsCurrentOpenAIList(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/models" || r.Header.Get("token") != "session" || r.Header.Get("Authorization") != "" {
+		if r.URL.Path != "/models" || r.Header.Get("token") != "session" || r.Header.Get("Authorization") != "Bearer session" {
 			t.Errorf("unexpected model request path or headers")
 		}
 		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"DeepSeek-V4.1-Flash","type":"chat","name":"DeepSeek V4.1 Flash","context_length":1048576},{"id":"image-gen","type":"image"}]}`))
@@ -248,7 +246,7 @@ func TestFetchModelsAcceptsCurrentOpenAIList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchModels failed: %v", err)
 	}
-	if len(models) != 1 || models[0].ID != "DeepSeek-V4.1-Flash" {
+	if len(models) != 2 || models[0].ID != "DeepSeek-V4.1-Flash" || models[1].ID != "image-gen" {
 		t.Fatalf("unexpected models: %+v", models)
 	}
 }

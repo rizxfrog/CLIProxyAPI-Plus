@@ -57,9 +57,10 @@ type xaiVideoCreateMetadata struct {
 }
 
 type videoAuthBinding struct {
-	authID    string
-	model     string
-	expiresAt time.Time
+	authID     string
+	model      string
+	upstreamID string
+	expiresAt  time.Time
 }
 
 type videoAuthBindingStore struct {
@@ -74,10 +75,10 @@ func newVideoAuthBindingStore() *videoAuthBindingStore {
 }
 
 func (s *videoAuthBindingStore) set(videoID string, authID string, ttl time.Duration) {
-	s.setWithModel(videoID, authID, "", ttl)
+	s.setBinding(videoID, authID, "", "", ttl)
 }
 
-func (s *videoAuthBindingStore) setWithModel(videoID string, authID string, model string, ttl time.Duration) {
+func (s *videoAuthBindingStore) setBinding(videoID string, authID string, model, upstreamID string, ttl time.Duration) {
 	if s == nil {
 		return
 	}
@@ -93,9 +94,10 @@ func (s *videoAuthBindingStore) setWithModel(videoID string, authID string, mode
 	s.mu.Lock()
 	s.cleanupExpiredLocked(now)
 	s.entries[videoID] = videoAuthBinding{
-		authID:    authID,
-		model:     strings.TrimSpace(model),
-		expiresAt: now.Add(ttl),
+		authID:     authID,
+		model:      strings.TrimSpace(model),
+		upstreamID: upstreamID,
+		expiresAt:  now.Add(ttl),
 	}
 	s.mu.Unlock()
 }
@@ -288,6 +290,11 @@ func videosCreateRequestFromForm(c *gin.Context) ([]byte, error) {
 			_ = rawDoc.Set("reference_image_urls.-1", ref)
 		}
 	}
+	if isLoomyVideosModel(rawDoc.Get("model").String()) {
+		if err := loomyVideoForm(c, rawDoc); err != nil {
+			return nil, err
+		}
+	}
 	return rawDoc.Bytes(), nil
 }
 
@@ -408,8 +415,9 @@ func videoIDFromPayload(payload []byte) string {
 }
 
 type sharedVideoBinding struct {
-	AuthID string `json:"auth_id"`
-	Model  string `json:"model"`
+	AuthID     string `json:"auth_id"`
+	Model      string `json:"model"`
+	UpstreamID string `json:"upstream_id,omitempty"`
 }
 
 func videoBindingKey(videoID string) string {
@@ -417,14 +425,17 @@ func videoBindingKey(videoID string) string {
 }
 
 func (h *OpenAIAPIHandler) bindVideoAuthID(ctx context.Context, videoID, authID, model string) {
+	h.saveVideoBinding(ctx, videoID, authID, routingXAIVideosModel(model), "")
+}
+
+func (h *OpenAIAPIHandler) saveVideoBinding(ctx context.Context, videoID, authID, model, upstreamID string) {
 	videoID = strings.TrimSpace(videoID)
 	authID = strings.TrimSpace(authID)
 	if videoID == "" || authID == "" {
 		return
 	}
 	ttl := h.videoAuthBindingTTL()
-	model = routingXAIVideosModel(model)
-	videoAuthBindings.setWithModel(videoID, authID, model, ttl)
+	videoAuthBindings.setBinding(videoID, authID, model, upstreamID, ttl)
 
 	// Keep the upstream result usable locally even when Home cannot persist it.
 	client, active, err := kvstore.CurrentHomeKVClient()
@@ -435,7 +446,7 @@ func (h *OpenAIAPIHandler) bindVideoAuthID(ctx context.Context, videoID, authID,
 		log.Warn("video: Home KV unavailable; using local binding")
 		return
 	}
-	raw, errMarshal := json.Marshal(sharedVideoBinding{AuthID: authID, Model: model})
+	raw, errMarshal := json.Marshal(sharedVideoBinding{AuthID: authID, Model: model, UpstreamID: upstreamID})
 	if errMarshal != nil {
 		log.Warn("video: failed to encode binding for Home KV")
 		return
@@ -459,7 +470,13 @@ func lookupVideoBinding(ctx context.Context, videoID string) (videoAuthBinding, 
 		return videoAuthBinding{}, errGet
 	}
 	var shared sharedVideoBinding
-	if json.Unmarshal(raw, &shared) != nil || strings.TrimSpace(shared.AuthID) == "" || !isXAIVideosModel(shared.Model) {
+	if json.Unmarshal(raw, &shared) != nil || strings.TrimSpace(shared.AuthID) == "" {
+		return videoAuthBinding{}, fmt.Errorf("invalid video binding")
+	}
+	if strings.HasPrefix(videoID, loomyVideoPrefix) && helps.ValidLoomyVideoID(shared.UpstreamID) && shared.Model != "" {
+		return videoAuthBinding{authID: strings.TrimSpace(shared.AuthID), model: shared.Model, upstreamID: shared.UpstreamID}, nil
+	}
+	if !isXAIVideosModel(shared.Model) || shared.UpstreamID != "" {
 		return videoAuthBinding{}, fmt.Errorf("invalid video binding")
 	}
 	return videoAuthBinding{authID: strings.TrimSpace(shared.AuthID), model: routingXAIVideosModel(shared.Model)}, nil
@@ -471,6 +488,9 @@ func (h *OpenAIAPIHandler) executeVideoRetrieve(ctx context.Context, videoID str
 	if err != nil {
 		// A failed lookup is not a cache miss: never guess a different account.
 		return nil, nil, "", &interfaces.ErrorMessage{StatusCode: http.StatusServiceUnavailable, Error: fmt.Errorf("video binding unavailable")}
+	}
+	if strings.HasPrefix(videoID, loomyVideoPrefix) {
+		return nil, nil, "", &interfaces.ErrorMessage{StatusCode: http.StatusNotFound, Error: fmt.Errorf("unknown xAI video task")}
 	}
 	if binding.authID != "" {
 		ctx = handlers.WithPinnedAuthID(ctx, binding.authID)
@@ -855,6 +875,10 @@ func (h *OpenAIAPIHandler) VideosCreate(c *gin.Context) {
 	if videoModel == "" {
 		videoModel = defaultXAIVideosModel
 	}
+	if isLoomyVideosModel(videoModel) {
+		h.createLoomyVideo(c, videoModel, rawJSON)
+		return
+	}
 	if rejectUnsupportedVideosModel(c, videoModel) {
 		return
 	}
@@ -935,6 +959,10 @@ func (h *OpenAIAPIHandler) VideosRetrieve(c *gin.Context) {
 		})
 		return
 	}
+	if strings.HasPrefix(videoID, loomyVideoPrefix) {
+		h.readLoomyVideo(c, videoID, false)
+		return
+	}
 	h.collectVideosRetrieve(c, videoID, true)
 }
 
@@ -988,13 +1016,17 @@ func (h *OpenAIAPIHandler) VideosContent(c *gin.Context) {
 	if variant != "video" {
 		c.JSON(http.StatusBadRequest, handlers.ErrorResponse{
 			Error: handlers.ErrorDetail{
-				Message: fmt.Sprintf("Invalid request: variant %q is not available for xAI video downloads", variant),
+				Message: fmt.Sprintf("Invalid request: variant %q is not available for video downloads", variant),
 				Type:    "invalid_request_error",
 			},
 		})
 		return
 	}
 
+	if strings.HasPrefix(videoID, loomyVideoPrefix) {
+		h.readLoomyVideo(c, videoID, true)
+		return
+	}
 	cliCtx, cliCancel := h.GetContextWithCancel(h, c, context.Background())
 	stopKeepAlive := h.StartNonStreamingKeepAlive(c, cliCtx)
 	resp, _, _, errMsg := h.executeVideoRetrieve(cliCtx, videoID)

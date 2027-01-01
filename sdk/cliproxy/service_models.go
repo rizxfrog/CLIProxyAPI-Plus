@@ -197,9 +197,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		models = registry.GetLobsteraiServerModels()
 		models = publication.ApplyExcludedModels(models, excluded)
 	case constant.Loomy:
-		// The business gateway owns the real per-account catalogue; this is the
-		// fallback list published until (or unless) the probe succeeds.
-		models = registry.GetLoomyModels()
+		models = loomyModelsForAuth(a)
 		models = publication.ApplyExcludedModels(models, excluded)
 	case constant.AirJelly:
 		models = publication.ApplyExcludedModels(registry.GetAirJellyModels(), excluded)
@@ -511,7 +509,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			s.asyncProbeLobsteraiServerCatalogue(ctx, a, key)
 		}
 		if strings.EqualFold(strings.TrimSpace(a.Provider), constant.Loomy) {
-			s.asyncProbeLoomyCatalogue(ctx, a, key)
+			s.asyncProbeLoomyCatalogue(ctx, a)
 		}
 		if strings.EqualFold(strings.TrimSpace(a.Provider), constant.CodeArts) {
 			// The account's CodeAgent owns the real model list; the static
@@ -548,7 +546,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		s.asyncProbeLobsteraiServerCatalogue(ctx, a, key)
 	}
 	if provider == constant.Loomy {
-		s.asyncProbeLoomyCatalogue(ctx, a, key)
+		s.asyncProbeLoomyCatalogue(ctx, a)
 	}
 	if provider == constant.CodeArts {
 		s.asyncProbeCodeArtsCatalogue(ctx, a, key)

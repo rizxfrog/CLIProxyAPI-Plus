@@ -4,7 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/modelcatalog/publication"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -13,7 +13,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -33,6 +32,8 @@ const (
 type loomyCatalogueEntry struct {
 	expiresAt time.Time
 	nextRetry time.Time
+	catalogue []loomyauth.Model
+	inFlight  bool
 }
 
 var (
@@ -50,22 +51,14 @@ func loomyCatalogueKey(auth *coreauth.Auth) string {
 	if auth == nil {
 		return ""
 	}
-	baseURL := ""
-	session := ""
-	if auth.Attributes != nil {
-		baseURL = strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/")
-		session = strings.TrimSpace(auth.Attributes["access_token"])
-	}
-	if session == "" {
-		session = loomyAttribute(auth, "access_token")
-	}
-	return fmt.Sprintf("%s|%s|%x", auth.ID, baseURL, sha256.Sum256([]byte(session)))
+	baseURL := strings.TrimRight(loomyAttribute(auth, "base_url"), "/")
+	return fmt.Sprintf("%s|%s|%x", auth.ID, baseURL, sha256.Sum256([]byte(loomyAttribute(auth, "access_token"))))
 }
 
 // asyncProbeLoomyCatalogue launches a bounded detached fetch for one account.
 // The caller's context only gates admission: a request-scoped context would
 // cancel the probe as soon as the registration call returns.
-func (s *Service) asyncProbeLoomyCatalogue(ctx context.Context, auth *coreauth.Auth, providerKey string) {
+func (s *Service) asyncProbeLoomyCatalogue(ctx context.Context, auth *coreauth.Auth) {
 	if s == nil || auth == nil || auth.ID == "" || auth.Disabled {
 		return
 	}
@@ -78,18 +71,34 @@ func (s *Service) asyncProbeLoomyCatalogue(ctx context.Context, auth *coreauth.A
 	if pluginHostHasAuthModelProvider(s.pluginHost, auth.Provider) {
 		return
 	}
-	snapshot := auth.Clone()
-	snapshotKey := loomyCatalogueKey(snapshot)
-	regEpoch := snapshot.RegistrationEpoch
 	s.cfgMu.RLock()
 	lifetime := s.antigravityContext
 	s.cfgMu.RUnlock()
 	if lifetime != nil && lifetime.Err() != nil {
 		return
 	}
+	snapshotKey := loomyCatalogueKey(auth)
+	now := loomyNowFunc()
+	loomyCatalogueMu.Lock()
+	entry := loomyCatalogue[snapshotKey]
+	if entry.inFlight || now.Before(entry.expiresAt) || now.Before(entry.nextRetry) {
+		loomyCatalogueMu.Unlock()
+		return
+	}
+	entry.inFlight = true
+	loomyCatalogue[snapshotKey] = entry
+	loomyCatalogueMu.Unlock()
+	snapshot := auth.Clone()
 	loomyProbeWg.Add(1)
 	go func() {
 		defer loomyProbeWg.Done()
+		defer func() {
+			loomyCatalogueMu.Lock()
+			entry := loomyCatalogue[snapshotKey]
+			entry.inFlight = false
+			loomyCatalogue[snapshotKey] = entry
+			loomyCatalogueMu.Unlock()
+		}()
 		loomyProbeSlots <- struct{}{}
 		defer func() { <-loomyProbeSlots }()
 		probeCtx, cancel := context.WithCancel(context.Background())
@@ -101,55 +110,45 @@ func (s *Service) asyncProbeLoomyCatalogue(ctx context.Context, auth *coreauth.A
 				return
 			}
 		}
-		s.executeLoomyCatalogueProbe(probeCtx, snapshot, providerKey, snapshotKey, regEpoch)
+		s.executeLoomyCatalogueProbe(probeCtx, snapshot, snapshotKey)
 	}()
 }
 
 // executeLoomyCatalogueProbe fetches the account's model catalogue and
 // republishes the account's registered models when the fetch succeeds.
-func (s *Service) executeLoomyCatalogueProbe(ctx context.Context, auth *coreauth.Auth, providerKey, snapshotKey string, regEpoch uint64) {
+func (s *Service) executeLoomyCatalogueProbe(ctx context.Context, auth *coreauth.Auth, snapshotKey string) {
 	catalogue, errFetch := s.fetchLoomyCatalogue(ctx, auth)
-	if errFetch != nil {
-		if ctx.Err() == nil {
-			log.Debugf("loomy: catalogue probe for %s failed: %v", auth.ID, errFetch)
-		}
-		s.deferLoomyCatalogueRetry(snapshotKey)
-		return
-	}
-	if len(catalogue) == 0 {
-		// An empty catalogue leaves the credential unusable if every fallback row
-		// were revoked, so the fallback list stays published and a retry is
-		// scheduled instead.
-		log.Debugf("loomy: catalogue for %s is empty; keeping fallback models", auth.ID)
-		s.deferLoomyCatalogueRetry(snapshotKey)
+	if ctx.Err() != nil {
 		return
 	}
 	if s.coreManager != nil {
 		current, exists := s.coreManager.GetByID(auth.ID)
-		if !exists || current == nil || current.Disabled || current.Provider != auth.Provider || current.RegistrationEpoch != regEpoch {
+		if !exists || current == nil || current.Disabled || current.Provider != auth.Provider || current.RegistrationEpoch != auth.RegistrationEpoch || loomyCatalogueKey(current) != snapshotKey {
 			return
 		}
 	}
-	models := s.loomyModelsForCatalogue(auth, catalogue)
-	if len(models) == 0 {
-		return
-	}
-	s.registerResolvedModelsForAuth(auth, providerKey, models)
-	loomyCatalogueMu.Lock()
-	loomyCatalogue[snapshotKey] = loomyCatalogueEntry{
-		expiresAt: loomyNowFunc().Add(loomyModelRefreshInterval),
-	}
-	loomyCatalogueMu.Unlock()
-}
-
-// deferLoomyCatalogueRetry schedules a bounded retry after a failed or empty
-// fetch.
-func (s *Service) deferLoomyCatalogueRetry(snapshotKey string) {
 	loomyCatalogueMu.Lock()
 	entry := loomyCatalogue[snapshotKey]
-	entry.nextRetry = loomyNowFunc().Add(loomyModelRetryInterval)
+	if errFetch != nil {
+		entry.nextRetry = loomyNowFunc().Add(loomyModelRetryInterval)
+	} else {
+		entry.expiresAt = loomyNowFunc().Add(loomyModelRefreshInterval)
+		entry.nextRetry = time.Time{}
+		entry.catalogue = catalogue
+	}
 	loomyCatalogue[snapshotKey] = entry
 	loomyCatalogueMu.Unlock()
+	if errFetch != nil {
+		log.Debugf("loomy: catalogue probe for %s failed: %v", auth.ID, errFetch)
+		return
+	}
+	// Reuse normal registration for overlays, aliases, exclusions, fencing and
+	// scheduler refresh. The fresh cache prevents a recursive network probe.
+	if s.coreManager != nil {
+		s.completeModelRegistrationForAuth(ctx, auth)
+	} else {
+		s.registerModelsForAuth(ctx, auth)
+	}
 }
 
 // fetchLoomyCatalogue reads the account's model catalogue with its session.
@@ -169,32 +168,21 @@ func (s *Service) fetchLoomyCatalogue(ctx context.Context, auth *coreauth.Auth) 
 	return client.FetchModels(ctx, session)
 }
 
-// loomyModelsForCatalogue maps a fetched catalogue through the same exclusion,
-// alias, plugin and prefix pipeline the static registration uses.
-func (s *Service) loomyModelsForCatalogue(auth *coreauth.Auth, catalogue []loomyauth.Model) []*ModelInfo {
-	s.cfgMu.RLock()
-	cfg := s.cfg
-	s.cfgMu.RUnlock()
-	if cfg == nil {
-		cfg = &config.Config{}
+func loomyModelsForAuth(auth *coreauth.Auth) []*ModelInfo {
+	key := loomyCatalogueKey(auth)
+	loomyCatalogueMu.RLock()
+	catalogue := loomyCatalogue[key].catalogue
+	loomyCatalogueMu.RUnlock()
+	if catalogue == nil {
+		return registry.GetLoomyModels()
 	}
 	models := make([]*ModelInfo, 0, len(catalogue))
 	for _, entry := range catalogue {
-		info := loomyCatalogueModelInfo(entry)
-		if info == nil {
-			continue
+		if info := loomyCatalogueModelInfo(entry); info != nil {
+			models = append(models, info)
 		}
-		models = append(models, info)
 	}
-	excluded := cfg.OAuthExcludedModels[coreauth.OAuthModelAliasChannel(auth.Provider, auth.AuthKind())]
-	if value := strings.TrimSpace(auth.Attributes["excluded_models"]); value != "" {
-		excluded = strings.Split(value, ",")
-	}
-	models = publication.ApplyExcludedModels(models, excluded)
-	models = applyOAuthModelAliasForAuth(cfg, constant.Loomy, auth.AuthKind(), auth.Attributes, models)
-	models = s.appendPluginModels(constant.Loomy, models, excluded)
-	models = applyOAuthSettingsForAuth(cfg, constant.Loomy, auth.AuthKind(), models)
-	return publication.ApplyModelPrefixes(models, auth.Prefix, cfg.ForceModelPrefix)
+	return models
 }
 
 // loomyCatalogueModelInfo builds the registry entry for one catalogue row,
@@ -205,9 +193,6 @@ func loomyCatalogueModelInfo(entry loomyauth.Model) *ModelInfo {
 		return nil
 	}
 	info := registry.LookupStaticModelInfoByChannel(id, constant.Loomy)
-	if info == nil {
-		info = registry.LookupStaticModelInfo(id)
-	}
 	if info == nil {
 		info = &ModelInfo{Object: "model", Created: loomyModelCreatedAt, OwnedBy: "iflytek"}
 	}
@@ -231,7 +216,13 @@ func loomyCatalogueModelInfo(entry loomyauth.Model) *ModelInfo {
 	if entry.ContextLimit > 0 {
 		clone.ContextLength = entry.ContextLimit
 	}
-	if len(entry.ReasoningLevels) > 0 {
+	if entry.OutputLimit > 0 {
+		clone.MaxCompletionTokens = entry.OutputLimit
+		clone.OutputTokenLimit = entry.OutputLimit
+	}
+	if entry.ReasoningKnown && !entry.SupportsReason {
+		clone.Thinking = nil
+	} else if len(entry.ReasoningLevels) > 0 {
 		zeroAllowed := false
 		for _, level := range entry.ReasoningLevels {
 			if strings.EqualFold(level, "none") {
@@ -240,9 +231,46 @@ func loomyCatalogueModelInfo(entry loomyauth.Model) *ModelInfo {
 			}
 		}
 		clone.Thinking = &registry.ThinkingSupport{ZeroAllowed: zeroAllowed, Levels: append([]string(nil), entry.ReasoningLevels...)}
+	} else if entry.SupportsReason && clone.Thinking == nil {
+		clone.Thinking = &registry.ThinkingSupport{}
 	}
-	if entry.SupportsImage {
-		clone.SupportedInputModalities = []string{"text", "image"}
+	if entry.FunctionCalling != nil {
+		if *entry.FunctionCalling && !slices.Contains(clone.SupportedParameters, "tools") {
+			clone.SupportedParameters = append(clone.SupportedParameters, "tools")
+		} else if !*entry.FunctionCalling {
+			clone.SupportedParameters = slices.DeleteFunc(clone.SupportedParameters, func(p string) bool { return p == "tools" || p == "tool_choice" })
+		}
+	}
+	inputs := clone.SupportedInputModalities
+	if entry.InputModalities != nil && !entry.AdditiveInputs {
+		inputs = slices.Clone(entry.InputModalities)
+	} else {
+		if len(inputs) == 0 {
+			inputs = []string{"text"}
+		}
+		for _, kind := range entry.InputModalities {
+			if !slices.Contains(inputs, kind) {
+				inputs = append(inputs, kind)
+			}
+		}
+	}
+	if entry.Vision != nil && !*entry.Vision {
+		inputs = slices.DeleteFunc(inputs, func(kind string) bool { return kind == "image" })
+	} else if entry.SupportsImage && !slices.Contains(inputs, "image") {
+		inputs = append(inputs, "image")
+	}
+	clone.SupportedInputModalities = inputs
+	if entry.OutputModalities != nil {
+		clone.SupportedOutputModalities = entry.OutputModalities
+	} else if len(clone.SupportedOutputModalities) == 0 {
+		clone.SupportedOutputModalities = []string{"text"}
+	}
+	switch {
+	case slices.Contains(clone.SupportedOutputModalities, "video"):
+	case slices.Contains(clone.SupportedOutputModalities, "image"):
+		clone.Type = registry.OpenAIImageModelType
+	case !slices.Contains(clone.SupportedOutputModalities, "text"):
+		return nil
 	}
 	return &clone
 }
@@ -291,7 +319,6 @@ func (s *Service) refreshLoomyCatalogues(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	now := loomyNowFunc()
 	for _, auth := range s.coreManager.List() {
 		if ctx.Err() != nil {
 			return
@@ -299,15 +326,7 @@ func (s *Service) refreshLoomyCatalogues(ctx context.Context) {
 		if auth == nil || auth.Disabled || !strings.EqualFold(auth.Provider, constant.Loomy) {
 			continue
 		}
-		snapshot := auth.Clone()
-		key := loomyCatalogueKey(snapshot)
-		loomyCatalogueMu.RLock()
-		entry := loomyCatalogue[key]
-		loomyCatalogueMu.RUnlock()
-		if now.Before(entry.expiresAt) || now.Before(entry.nextRetry) {
-			continue
-		}
-		s.asyncProbeLoomyCatalogue(ctx, snapshot, constant.Loomy)
+		s.asyncProbeLoomyCatalogue(ctx, auth)
 	}
 }
 

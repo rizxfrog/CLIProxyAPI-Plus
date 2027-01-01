@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -370,7 +371,22 @@ func isGeminiImagesModel(model string) bool {
 	return helps.IsGeminiGenerateContentImageModelForProvider("", trimmed, base)
 }
 
+func onlyLoomyImageModel(model string) bool {
+	base := thinking.ParseSuffix(model).ModelName
+	reg := registry.GetGlobalRegistry()
+	providers := reg.GetModelProviders(base)
+	if len(providers) != 1 || providers[0] != constant.Loomy {
+		return false
+	}
+	info := reg.GetModelInfo(base, constant.Loomy)
+	return info != nil && info.Type == registry.OpenAIImageModelType
+}
+
 func rejectUnsupportedImagesModel(c *gin.Context, model string) bool {
+	if strings.HasSuffix(c.Request.URL.Path, "/images/edits") && onlyLoomyImageModel(model) {
+		c.JSON(http.StatusBadRequest, handlers.ErrorResponse{Error: handlers.ErrorDetail{Type: "invalid_request_error", Message: "Loomy image models only support /v1/images/generations"}})
+		return true
+	}
 	if isSupportedImagesModel(model) {
 		return false
 	}
@@ -870,6 +886,17 @@ func (h *OpenAIAPIHandler) ImagesGenerations(c *gin.Context) {
 				Type:    "invalid_request_error",
 			},
 		})
+		return
+	}
+
+	// Loomy accepts a plain OpenAI image request and returns a JSON result
+	// including the billed points. Do not translate it into a Responses tool.
+	if onlyLoomyImageModel(imageModel) {
+		if ojson.GetBytesNoCopy(rawJSON, "stream").Bool() {
+			c.JSON(http.StatusBadRequest, handlers.ErrorResponse{Error: handlers.ErrorDetail{Type: "invalid_request_error", Message: "Loomy image generation does not support streaming"}})
+			return
+		}
+		h.collectRoutedImages(c, rawJSON, imageModel)
 		return
 	}
 

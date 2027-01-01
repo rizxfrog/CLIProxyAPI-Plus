@@ -68,9 +68,6 @@ func (h *Handler) RequestLoomySMSCode(c *gin.Context) {
 }
 
 // PostLoomyLogin completes the SMS login and persists the credential.
-//
-// A failed daily-allowance initialisation never fails the login: the session is
-// already valid and the allowance is a separate, optional grant.
 func (h *Handler) PostLoomyLogin(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 16*1024)
@@ -92,14 +89,11 @@ func (h *Handler) PostLoomyLogin(c *gin.Context) {
 	token, errLogin := client.LoginWithSMSCode(ctx, phone, code, msgID)
 	if errLogin != nil {
 		status := http.StatusBadGateway
-		if upstream, ok := errLogin.(*loomyauth.Error); ok && upstream.StatusCode != 0 {
+		if upstream, ok := errLogin.(*loomyauth.Error); ok && upstream.StatusCode >= 400 && upstream.StatusCode != http.StatusUnauthorized {
 			status = upstream.StatusCode
 		}
 		c.JSON(status, gin.H{"status": "error", "error": errLogin.Error()})
 		return
-	}
-	if _, errClaim := client.ClaimDailyQuota(ctx, token.Session); errClaim != nil {
-		log.Warnf("loomy: daily quota initialisation failed (login unaffected): %v", errClaim)
 	}
 
 	record := sdkauth.LoomySessionRecord(h.cfg, token, loomyauth.APIBase)
@@ -107,12 +101,25 @@ func (h *Handler) PostLoomyLogin(c *gin.Context) {
 	// login for the same iFlytek account overwrites instead of duplicating.
 	record.FileName = loomyAuthFileName(token)
 	record.ID = record.FileName
-	if _, errSave := h.saveTokenRecord(ctx, record); errSave != nil {
+	if errSave := h.persistLoomyLogin(ctx, record); errSave != nil {
 		log.Errorf("loomy: save authentication failed: %v", errSave)
 		c.JSON(http.StatusInternalServerError, gin.H{"status": "error", "error": "could not save Loomy authentication"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "provider": constant.Loomy, "id": record.FileName, "label": record.Label})
+}
+
+// Renewing the gateway session does not revoke the independent website cookie.
+func (h *Handler) persistLoomyLogin(ctx context.Context, record *coreauth.Auth) error {
+	if h.authManager != nil && record.Metadata["web_session"] == nil {
+		if current, ok := h.authManager.GetByID(record.ID); ok && current.Provider == constant.Loomy {
+			if cookie := loomyWebSession(current); cookie != "" {
+				record.Metadata["web_session"] = cookie
+			}
+		}
+	}
+	_, err := h.saveTokenRecord(ctx, record)
+	return err
 }
 
 // loomyAuthFileName derives a stable file name from the iFlytek account id.
@@ -127,19 +134,11 @@ func loomyAuthFileName(token *loomyauth.TokenData) string {
 
 // GetLoomyQuota returns the read-only points view for one Loomy credential.
 //
-// Two pools are reported separately because Loomy computes them separately:
-// permanent points and a daily allowance that does not refill after
-// consumption. `daily_quota_known` distinguishes "not returned by a read" from
-// "zero", and an unreadable response is an error rather than a zero balance.
+// Missing wallet fields stay absent rather than being reported as zero.
 func (h *Handler) GetLoomyQuota(c *gin.Context) {
-	authIndex := strings.TrimSpace(c.Query("auth_index"))
-	if authIndex == "" {
-		writeQuotaError(c, http.StatusBadRequest, "auth_index is required")
-		return
-	}
-	auth := h.authByIndex(authIndex)
-	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), constant.Loomy) {
-		writeQuotaError(c, http.StatusNotFound, "loomy credential not found")
+	c.Header("Cache-Control", "no-store")
+	auth := h.loomyWalletAuth(c, c.Query("auth_index"))
+	if auth == nil {
 		return
 	}
 	session := loomyQuotaSession(auth)
@@ -162,17 +161,25 @@ func (h *Handler) GetLoomyQuota(c *gin.Context) {
 		writeQuotaError(c, status, errQuota.Error())
 		return
 	}
+	now := time.Now()
 	out := gin.H{
-		"permanent": detail.Permanent,
-		"daily":     detail.Daily,
-		"total":     detail.Total,
+		"total":                  detail.Total,
+		"observed_at":            now.UTC().Format(time.RFC3339),
+		"web_session_configured": loomyWebSession(auth) != "",
+	}
+	if detail.PermanentKnown {
+		out["permanent"] = detail.Permanent
+	}
+	if detail.DailyKnown {
+		out["daily"] = detail.Daily
+		out["daily_reset_at"] = loomyauth.NextDailyReset(now).Format(time.RFC3339)
 	}
 	// The daily window fields only exist on responses that report them. Omitting
 	// them keeps "unknown" distinct from a real zero.
 	if detail.DailyQuotaKnown {
 		out["daily_quota"] = detail.DailyQuota
 	}
-	if detail.DailyConsumed > 0 || detail.DailyQuotaKnown {
+	if detail.DailyConsumedKnown {
 		out["daily_consumed"] = detail.DailyConsumed
 	}
 	if detail.DailyCycleDate != "" {

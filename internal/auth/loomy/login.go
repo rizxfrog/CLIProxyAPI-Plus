@@ -422,10 +422,7 @@ func (c *Client) WeChatBindCheckCode(ctx context.Context, rcode, code, msgID str
 	return tokenFromData(data)
 }
 
-// FetchModels reads the business model catalogue, keeping chat entries only.
-//
-// The filter is `type == "chat"`. Input modalities are not a filter: several
-// chat models accept images, which does not make them image-generation models.
+// FetchModels reads the account's catalogue. A valid empty list revokes all routes.
 func (c *Client) FetchModels(ctx context.Context, session string) ([]Model, error) {
 	data, err := c.fetchModelList(ctx, session)
 	if err != nil {
@@ -441,11 +438,14 @@ func (c *Client) FetchModels(ctx context.Context, session string) ([]Model, erro
 		}
 		rows = wrapper.Data
 	}
+	if rows == nil {
+		return nil, &Error{Message: "model list is not an array"}
+	}
 	models := make([]Model, 0, len(rows))
 	for _, row := range rows {
 		model, ok := modelFromRow(row)
 		if !ok {
-			continue
+			return nil, &Error{Message: "invalid model list entry"}
 		}
 		models = append(models, model)
 	}
@@ -464,6 +464,7 @@ func (c *Client) fetchModelList(ctx context.Context, session string) (json.RawMe
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("token", session)
+	req.Header.Set("Authorization", "Bearer "+session)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, &Error{Message: err.Error()}
@@ -474,11 +475,18 @@ func (c *Client) fetchModelList(ctx context.Context, session string) (json.RawMe
 		return nil, &Error{StatusCode: resp.StatusCode, Message: err.Error()}
 	}
 	var wrapper struct {
-		Code *string         `json:"code"`
-		Data json.RawMessage `json:"data"`
+		Code  *string         `json:"code"`
+		Data  json.RawMessage `json:"data"`
+		Error json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &wrapper); err != nil {
 		return nil, &Error{StatusCode: resp.StatusCode, Message: "model list is not a JSON object"}
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, &Error{StatusCode: resp.StatusCode, Message: "model list request failed"}
+	}
+	if len(wrapper.Error) > 0 && string(wrapper.Error) != "null" {
+		return nil, &Error{StatusCode: http.StatusBadGateway, Message: "model list request rejected"}
 	}
 	if wrapper.Code != nil {
 		env, err := ParseEnvelope(raw)
@@ -487,60 +495,16 @@ func (c *Client) fetchModelList(ctx context.Context, session string) (json.RawMe
 		}
 		return env.Data, nil
 	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, &Error{StatusCode: resp.StatusCode, Message: "model list request failed"}
-	}
 	if len(wrapper.Data) == 0 || string(wrapper.Data) == "null" {
 		return nil, &Error{StatusCode: resp.StatusCode, Message: "model list has no data"}
 	}
 	return wrapper.Data, nil
 }
 
-// modelFromRow maps one catalogue row, reporting false for non-chat entries.
-func modelFromRow(row map[string]any) (Model, bool) {
-	id, _ := row["id"].(string)
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return Model{}, false
-	}
-	if kind, _ := row["type"].(string); kind != "chat" {
-		return Model{}, false
-	}
-	model := Model{ID: id}
-	if name, _ := row["name"].(string); strings.TrimSpace(name) != "" {
-		model.DisplayName = strings.TrimSpace(name)
-	} else {
-		model.DisplayName = id
-	}
-	if contextLength, ok := numberValue(row["context_length"]); ok && contextLength > 0 {
-		model.ContextLimit = int(contextLength)
-	}
-	if raw, ok := row["reasoning_efforts"].([]any); ok {
-		for _, entry := range raw {
-			if level, okLevel := entry.(string); okLevel && strings.TrimSpace(level) != "" {
-				model.ReasoningLevels = append(model.ReasoningLevels, strings.TrimSpace(level))
-			}
-		}
-	}
-	if capabilities, ok := row["capabilities"].(map[string]any); ok {
-		if reasoning, okReasoning := capabilities["reasoning"].(bool); okReasoning {
-			model.SupportsReason = reasoning
-		}
-		if raw, okModality := capabilities["input_modalities"].([]any); okModality {
-			for _, entry := range raw {
-				if modality, okString := entry.(string); okString && strings.EqualFold(modality, "image") {
-					model.SupportsImage = true
-				}
-			}
-		}
-	}
-	return model, true
-}
-
 // FetchCreditDetail reads both points pools. It returns nil when the response
 // shape is unusable, which callers must render as unknown rather than zero.
 func (c *Client) FetchCreditDetail(ctx context.Context, session string) (*CreditDetail, error) {
-	data, err := c.BusinessGET(ctx, session, "/points/records?pageNo=1&pageSize=1&recordType=all")
+	data, err := c.pointsRecords(ctx, session)
 	if err != nil {
 		return nil, err
 	}
@@ -548,42 +512,41 @@ func (c *Client) FetchCreditDetail(ctx context.Context, session string) (*Credit
 	if errUnmarshal := json.Unmarshal(data, &payload); errUnmarshal != nil {
 		return nil, &Error{Message: "points response is not a JSON object"}
 	}
-	permanent, okPermanent := numberValue(payload["balance"])
-	if !okPermanent {
+	if nested, ok := payload["data"].(map[string]any); ok {
+		payload = nested
+	}
+	detail := &CreditDetail{}
+	detail.Permanent, detail.PermanentKnown = numberValue(payload["balance"])
+	limit, hasLimit := numberValue(payload["dailyLimitPoints"])
+	remaining, hasRemaining := numberValue(payload["dailyRemainingPoints"])
+	if hasLimit && limit >= 0 && hasRemaining {
+		detail.Daily, detail.DailyKnown = remaining, true
+		detail.DailyQuota, detail.DailyQuotaKnown = limit, true
+		detail.DailyConsumed, detail.DailyConsumedKnown = limit-min(limit, max(0, remaining)), true
+	} else {
+		detail.Daily, detail.DailyKnown = numberValue(payload["dailyBalance"])
+		detail.DailyQuota, detail.DailyQuotaKnown = numberValue(payload["dailyQuota"])
+		detail.DailyConsumed, detail.DailyConsumedKnown = numberValue(payload["dailyConsumed"])
+	}
+	if !detail.PermanentKnown && !detail.DailyKnown {
 		return nil, &Error{Message: "points response carries no balance"}
 	}
-	daily, okDaily := numberValue(payload["dailyBalance"])
-	if !okDaily {
-		daily = 0
-	}
-	total, okTotal := numberValue(payload["availableBalance"])
-	if !okTotal {
-		total = permanent + daily
-	}
-	detail := &CreditDetail{Permanent: permanent, Daily: daily, Total: total}
-	if quota, okQuota := numberValue(payload["dailyQuota"]); okQuota {
-		detail.DailyQuota = quota
-		detail.DailyQuotaKnown = true
-	}
-	if consumed, okConsumed := numberValue(payload["dailyConsumed"]); okConsumed {
-		detail.DailyConsumed = consumed
-	}
-	if cycle, okCycle := payload["dailyCycleDate"].(string); okCycle {
-		detail.DailyCycleDate = cycle
+	detail.Total = max(0, detail.Permanent) + max(0, detail.Daily)
+	if cycle, ok := payload["dailyCycleDate"].(string); ok {
+		if _, errDate := time.Parse(time.DateOnly, cycle); errDate == nil {
+			detail.DailyCycleDate = cycle
+		}
 	}
 	return detail, nil
-}
-
-// ClaimDailyQuota triggers the daily allowance grant. The endpoint is a write,
-// so it is never called from a read path.
-func (c *Client) ClaimDailyQuota(ctx context.Context, session string) (json.RawMessage, error) {
-	return c.businessRequest(ctx, http.MethodPost, session, "/points/first-login", map[string]any{})
 }
 
 // numberValue reads a JSON number (or numeric string) without inventing zero.
 func numberValue(value any) (int64, bool) {
 	switch typed := value.(type) {
 	case float64:
+		if float64(int64(typed)) != typed {
+			return 0, false
+		}
 		return int64(typed), true
 	case int64:
 		return typed, true

@@ -5,6 +5,14 @@ Provider key: `loomy`
 `internal/auth/loomy`、`sdk/auth/loomy.go`、`internal/runtime/executor/loomy_executor.go`。
 Live coverage is recorded per update below. Login was not exercised in the inference checks.
 
+## 2027-01-01 Loomy protocol update
+
+- Baselines: CPA `ce81017ba`, panel `8b3f6473`, local Magpie `packages/loomy` 0.1.27 at `6d00135f5be57d7df778be40f5f15b434650baae` (MIT, notice below). Source-confirmed in `index.mjs`: `parseLoomyEntry`, `catalogModel`, `bodyCapRefusal`, `deniedStatus`, `loomyVideoBody`, image forwarding and the usage/check-in handlers. The WeChat flow comes from CPA's existing client, not Magpie. No new live upstream verification. Earlier observations below are historical.
+- Only use authorized accounts. Unofficial use can lead to restrictions; generation may spend points. No synthetic desktop device or activity headers. Use the protected [v8 management endpoints](../management-api-v8.md) over a trusted connection. Treat auth files, including exported files, as secrets.
+- Import a session or account JSON from the login page. Check each result: one invalid entry need not invalidate the batch. A session fingerprint identifies an import, not an unverified user ID. A new session can create another record.
+- `POST /v1/images/generations` accepts a discovered image model and a prompt. Image edits and streaming image generation are unsupported. Video uses `POST /openai/v1/videos`, then `GET /openai/v1/videos/{id}` and `GET /openai/v1/videos/{id}/content` with the returned ID. The unprefixed `/v1/videos` route is not this API. Use a discovered video model, one optional first frame and 4–15 seconds. Fast/Mini/Flash are limited to 720p.
+- A gateway 401/403 without a recognized session failure is not proof of expiry. Preserve explicit account restrictions, insufficient points and rate limits. For oversized chat bodies, classify the gateway's ambiguous upgrade message as 413 only near the measured 3 MiB boundary. Reduce history and tool schemas instead of switching credentials.
+
 ## 2026-12-25 OFM inference worksheet
 
 - Baseline CLIProxyAPI `025d48523`, local `dsh-our-free-model` `781ecae3`
@@ -89,7 +97,7 @@ POST {accountBase}/login/phone/checkCode    {base, param:{ccode:"86", phone, mco
   AccessKey ID/Secret 随客户端分发（`loomy-product.ts`），泄露不涉及用户数据
   （**source-confirmed**，`loomy-product.ts` 模块头）。
 
-### 3.2 微信扫码（协议已恢复，本仓库未接线为入口）
+### 3.2 微信扫码（管理面板）
 
 ```
 GET open.weixin.qq.com/connect/qrconnect?appid=…&redirect_uri=<官方地址>&…   → HTML 内嵌二维码 uuid
@@ -114,15 +122,13 @@ POST {accountBase}/login/thirdAccount/bind/checkCode {rcode, mcode, msgid, expir
 `redirect_uri` 必须是官方地址 `https://loomy.xunfei.cn/oauth/wechat/callback`（微信校验域名白名单）；
 该页实测 404 且**不需要可达**，code 来自长轮询（**runtime-confirmed**，参考实现）。
 
-本仓库实现了 `FetchWeChatUUID` / `FetchWeChatQRImage` / `PollWeChat` / `BindWeChat*`
-（库层完整、有单测），但**未**接线为管理端或 CLI 入口：微信扫码需要一个承载二维码页面的
-本地 HTTP 服务，属于面板职责。见 §9。
+管理面板通过受保护的 `POST /v8/management/loomy-wechat` 发起扫码、轮询、绑定手机号或取消。CLI 继续使用短信登录。
 
 ## 4. 刷新 (Refresh) — 不存在
 
 - **没有 refresh 端点**（**source-confirmed**，`loomy.ts` 模块头明确「没有 refresh 端点」）。
 - 实现口径：`LoomyExecutor.Refresh` 只用一次最廉价的只读请求探测存活
-  （`GET /points/records?pageNo=1&pageSize=1&recordType=all`，无副作用、不消耗积分）。
+  （只读积分查询，不签到、不消耗推理积分）。
 - 收到业务码 `100002` 或 `020002` → 返回 `401 unauthorized`，让管理器停止选号（而非每次冷却后重试）；
   传输失败**不**判死，原样上抛（网络抖动不该让用户重新登录）。
 - `RefreshLead()` 返回 `nil`：探活无法推进固定窗口，注册 lead 会让自动刷新循环每轮立即到期
@@ -161,12 +167,11 @@ POST {accountBase}/login/thirdAccount/bind/checkCode {rcode, mcode, msgid, expir
 
 ## 6. 模型 (Models)
 
-- 目录来源：`GET {apiBase}/models`（**source-confirmed**），按 `type === "chat"` 过滤；
-  **不能**用输入模态过滤（5 个 chat 模型支持图片输入，与生图模型无关）。
+- 目录来源：`GET {apiBase}/models`。区分 `chat`、`image`、`video`。图片输入能力不等于生图能力。兼容顶层 `input_modalities`、`max_output_tokens` 和嵌套能力。
 - 字段映射：`name` → 展示名；`context_length` → 上下文；`reasoning_efforts` → 档位；
   `capabilities.reasoning` → 是否声明推理；`capabilities.input_modalities` 含 `image` → 视觉。
 - 兜底目录：`internal/registry/models/models.json` 的 `loomy` 分节（2026-09-26 实测 chat 切片的重新生成版，当前 6 条）。
-  远端拉取失败或为空时保留兜底表并延期重试，**不**撤销全部模型（那会让凭据不可用）。
+  临时拉取失败不能当作上游成功返回空目录。
 - 已知分歧：`spark-x` 远端声明 1048576，Loomy 客户端本地表强制 262144；兜底表**采信远端**，
   并在描述中记录该分歧。
 
@@ -204,9 +209,8 @@ POST {accountBase}/login/thirdAccount/bind/checkCode {rcode, mcode, msgid, expir
 | 额度观测 | `GET /points/records?…`（只读） | 两个池分别返回：`permanent`、`daily`；读接口不返回的每日窗口字段（`daily_quota`/`daily_consumed`/`daily_cycle_date`）**缺省**，未知与 0 严格区分 |
 | 调度/冷却 | 上游 402/`积分不足` → `402 + credentialScoped` | 冷却凭据而非单个模型；本地 `POST /quota/reset` 只清路由状态，不清上游积分 |
 
-- `POST /points/first-login` 是**写**端点（每日额度初始化，幂等，判据 `alreadyProcessed`），
-  只在登录后尽力调用一次，**不**在面板打开时调用（**source-confirmed**，`loomy-credits.ts`）。
-- `dailyQuota` 只在写端点响应里出现；读接口缺省时**不**硬编码 5000。
+- 默认查询 `/api/v2/points/records?pageNo=1&pageSize=1&direction=debit&granularity=chat`，使用 `dailyLimitPoints` 和 `dailyRemainingPoints` 计算消耗。余额缺省不当作零，无上限不绘制进度。每日窗口于北京时间次日零点重置。
+- 登录和查询均不再调用 `first-login`。如需签到，在对应账号上单独设置同一账号的 `loomy_web_session` Cookie 值，再手动签到。网页会话和推理凭据不能互换。签到结果仅确认当天已领取，不代表本次新增积分。网页会话过期后单独更新，不必重登客户端。
 
 ### 7.1 客户端逆向证据（Loomy-0.9.39-win，2026-11-06）
 
@@ -261,20 +265,39 @@ POST {accountBase}/login/thirdAccount/bind/checkCode {rcode, mcode, msgid, expir
 
 ## 9. 未实现 / 未验证
 
-1. **管理面板 UI**：已实现于 `frontend/`（独立仓库 `Cli-Proxy-API-Management-Center` 的检出，本仓库不跟踪其内容）。
-   - 登录页 `src/pages/OAuthPage.tsx` 新增 Loomy 卡片：手机号 → `POST /loomy-sms-code`，验证码 →
-     `POST /loomy-login`；不走共享的 `oauth/auth-url` 流程（`startAuth` 对 `loomy` 直接转短信步骤）。
-     客户端模块 `src/services/api/loomy.ts` 只持有 `msg_id`，登录响应只有 auth 文件名，凭据不进页面。
-   - 额度页 `src/features/quota/providers/loomy/` 读取 `loomy-quota`，两个池分列；
-     `daily_quota`/`daily_consumed` 缺省即「该读接口不返回」，渲染时省略该行而非显示 0。
-   - 该检出与后端分开提交/发布；后端不依赖其产物（`dist/` 由发布流程生成 `management.html`）。
-2. **微信扫码入口**：库层完整（含 404/405 状态机单测），但没有承载二维码页面的本地服务，
-   因此没有对外入口。若需要，应在管理面板侧实现（参考实现的弹窗页是它自己的做法）。
+1. **管理面板 UI**：`frontend/` 为独立仓库，需单独发布。使用 OAuth 页登录或导入，额度卡片管理网页会话及签到。
+2. **微信扫码入口**：仅管理面板，未验证真实扫码和绑定。
 3. **TUI**：TUI 的登录页只支持 URL / 设备码流程（`qwen-web` 的表单登录同样不在其中），
    Loomy 沿用同一先例，未加入 TUI。
 4. **live 验证**：已验证已有会话的探活和推理。未验证真实登录、额度统计和冷却恢复。
 5. **Home 协调**：本地 CLIProxyAPIHome 依赖 CLIProxyAPI v7.2.83，当前 SDK 为 v8。
    尚未验证 Home 迁移到 v8 后的行为。
+
+### Magpie notice
+
+```text
+MIT License
+
+Copyright (c) 2026 magpie-community contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ## 10. 验证命令与结果
 

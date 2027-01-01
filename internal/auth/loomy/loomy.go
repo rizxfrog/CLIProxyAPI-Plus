@@ -28,7 +28,6 @@
 package loomy
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -145,28 +144,28 @@ type TokenData struct {
 
 // Model is one entry of the business model catalogue.
 type Model struct {
-	ID              string
-	DisplayName     string
-	ContextLimit    int
-	ReasoningLevels []string
-	SupportsImage   bool
-	SupportsReason  bool
+	ID               string
+	DisplayName      string
+	ContextLimit     int
+	OutputLimit      int
+	InputModalities  []string
+	OutputModalities []string
+	AdditiveInputs   bool
+	Vision           *bool
+	FunctionCalling  *bool
+	ReasoningKnown   bool
+	ReasoningLevels  []string
+	SupportsImage    bool
+	SupportsReason   bool
 }
 
-// CreditDetail is the read-only points view.
-//
-// Loomy keeps two pools: permanent points (`balance`) and a daily allowance
-// pool (`dailyBalance`) that is granted per business day and does not refill
-// after consumption. `dailyQuota` is only returned by the write endpoint, so it
-// is absent for a pure read and must not be assumed.
+// CreditDetail distinguishes omitted wallet readings from measured zeroes.
 type CreditDetail struct {
-	Permanent       int64
-	Daily           int64
-	Total           int64
-	DailyQuota      int64
-	DailyQuotaKnown bool
-	DailyConsumed   int64
-	DailyCycleDate  string
+	Permanent, Daily, Total             int64
+	PermanentKnown, DailyKnown          bool
+	DailyQuota, DailyConsumed           int64
+	DailyQuotaKnown, DailyConsumedKnown bool
+	DailyCycleDate                      string
 }
 
 // Client performs Loomy account and business requests.
@@ -190,7 +189,7 @@ func NewClientWithProxyURL(cfg *config.Config, proxyURL string) *Client {
 // NewClientWithBaseURLs creates a client against explicit origins. It exists so
 // tests and self-hosted deployments can point at a different host.
 func NewClientWithBaseURLs(cfg *config.Config, proxyURL, apiBase, accountBase string) *Client {
-	httpClient := &http.Client{Timeout: DefaultHTTPTimeout}
+	httpClient := &http.Client{Timeout: DefaultHTTPTimeout, CheckRedirect: rejectRedirect}
 	var sdkCfg config.SDKConfig
 	if cfg != nil {
 		sdkCfg = cfg.SDKConfig
@@ -218,9 +217,15 @@ func (c *Client) WithHTTPClient(httpClient *http.Client) *Client {
 	if c == nil || httpClient == nil {
 		return c
 	}
-	c.httpClient = httpClient
+	// Never forward token headers or mix website cookies with gateway calls.
+	isolated := *httpClient
+	isolated.CheckRedirect = rejectRedirect
+	isolated.Jar = nil
+	c.httpClient = &isolated
 	return c
 }
+
+func rejectRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // WithWeChatOrigin points the QR long-poll at another origin. It exists so the
 // poll state machine can be exercised against a local server.
@@ -289,53 +294,62 @@ func ParseEnvelope(payload []byte) (Envelope, error) {
 
 // BusinessGET performs a read-only business request with the `token` header.
 func (c *Client) BusinessGET(ctx context.Context, session, path string) (json.RawMessage, error) {
-	return c.businessRequest(ctx, http.MethodGet, session, path, nil)
+	return c.businessGET(ctx, session, c.APIBaseURL()+path)
 }
 
-// businessRequest performs one business call and unwraps the envelope.
-func (c *Client) businessRequest(ctx context.Context, method, session, path string, body any) (json.RawMessage, error) {
+func (c *Client) businessGET(ctx context.Context, session, endpoint string) (json.RawMessage, error) {
 	if strings.TrimSpace(session) == "" {
 		return nil, &Error{StatusCode: http.StatusUnauthorized, Message: "loomy session is empty"}
 	}
-	var payload []byte
-	if body != nil {
-		raw, errMarshal := json.Marshal(body)
-		if errMarshal != nil {
-			return nil, errMarshal
-		}
-		payload = raw
-	}
-	req, errRequest := http.NewRequestWithContext(ctx, method, c.APIBaseURL()+path, bytes.NewReader(payload))
+	req, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if errRequest != nil {
-		return nil, errRequest
+		return nil, &Error{Message: "invalid business endpoint"}
 	}
 	req.Header.Set("Accept", "application/json")
 	// Business endpoints only accept the lowercase `token` header; sending
 	// Bearer instead is answered with `100002 (missing token)`.
 	req.Header.Set("token", session)
-	if len(payload) > 0 {
-		req.Header.Set("Content-Type", "application/json")
-	}
 	resp, errDo := c.httpClient.Do(req)
 	if errDo != nil {
-		return nil, &Error{Message: errDo.Error()}
+		return nil, &Error{Message: "business request failed"}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, errRead := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if errRead != nil {
-		return nil, &Error{StatusCode: resp.StatusCode, Message: errRead.Error()}
+		return nil, &Error{Message: "business response read failed"}
 	}
 	env, errEnvelope := ParseEnvelope(raw)
 	if errEnvelope != nil {
-		if upstream, ok := errEnvelope.(*Error); ok && (resp.StatusCode >= 400 || upstream.StatusCode == 0) {
-			upstream.StatusCode = resp.StatusCode
+		// Do not expose arbitrary upstream error text or reflected credentials.
+		switch env.Code {
+		case AuthErrorCode, SessionErrorCode:
+			return nil, &Error{StatusCode: http.StatusUnauthorized, Code: env.Code, Message: "session expired; sign in again"}
+		case BadRequestCode:
+			return nil, &Error{StatusCode: http.StatusBadRequest, Code: env.Code, Message: "invalid business request"}
 		}
-		return nil, errEnvelope
+		status := resp.StatusCode
+		if status >= 200 && status < 300 {
+			status = http.StatusBadGateway
+		}
+		return nil, &Error{StatusCode: status, Message: "business request rejected"}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, &Error{StatusCode: resp.StatusCode, Message: http.StatusText(resp.StatusCode)}
 	}
 	return env.Data, nil
+}
+
+// pointsRecords shares one read-only endpoint selection policy with Probe.
+func (c *Client) pointsRecords(ctx context.Context, session string) (json.RawMessage, error) {
+	// Unversioned custom deployments already supply their own API root.
+	if root, versioned := strings.CutSuffix(c.APIBaseURL(), "/api/v1"); versioned {
+		data, err := c.businessGET(ctx, session, root+"/api/v2/points/records?pageNo=1&pageSize=1&direction=debit&granularity=chat")
+		var upstream *Error
+		if !errors.As(err, &upstream) || (upstream.StatusCode != http.StatusNotFound && upstream.StatusCode != http.StatusMethodNotAllowed && upstream.StatusCode != http.StatusNotImplemented) {
+			return data, err
+		}
+	}
+	return c.BusinessGET(ctx, session, "/points/records?pageNo=1&pageSize=1&recordType=all")
 }
 
 // Probe reports whether the session is still accepted.
@@ -344,14 +358,7 @@ func (c *Client) businessRequest(ctx context.Context, method, session, path stri
 // or consumes points. A transport failure is returned as a non-auth error: a
 // network blip must not force the operator to log in again.
 func (c *Client) Probe(ctx context.Context, session string) error {
-	_, err := c.BusinessGET(ctx, session, "/points/records?pageNo=1&pageSize=1&recordType=all")
-	if err == nil {
-		return nil
-	}
-	var upstream *Error
-	if errors.As(err, &upstream) && (upstream.Code == AuthErrorCode || upstream.Code == SessionErrorCode) {
-		return &Error{StatusCode: http.StatusUnauthorized, Code: upstream.Code, Message: "session expired; sign in again"}
-	}
+	_, err := c.pointsRecords(ctx, session)
 	return err
 }
 

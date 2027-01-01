@@ -10,7 +10,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	log "github.com/sirupsen/logrus"
 )
 
 // LoomyAuthenticator implements the iFlytek Loomy phone SMS login flow.
@@ -78,11 +77,6 @@ func (a LoomyAuthenticator) Login(ctx context.Context, cfg *config.Config, opts 
 	token, errLogin := client.LoginWithSMSCode(ctx, phone, code, msgID)
 	if errLogin != nil {
 		return nil, fmt.Errorf("loomy login: SMS login failed: %w", errLogin)
-	}
-	// Best-effort daily allowance initialisation, matching the desktop client.
-	// A failure here must not fail the login: the credential is already valid.
-	if _, errClaim := client.ClaimDailyQuota(ctx, token.Session); errClaim != nil {
-		log.Warnf("loomy: daily quota initialisation failed (login unaffected): %v", errClaim)
 	}
 
 	return loomyAuthRecord(cfg, token), nil

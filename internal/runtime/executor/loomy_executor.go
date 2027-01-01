@@ -99,8 +99,14 @@ func (e *LoomyExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.Auth
 	if errPrepare := e.PrepareRequest(httpReq, auth); errPrepare != nil {
 		return nil, errPrepare
 	}
-	httpClient := helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
-	return httpClient.Do(httpReq)
+	return e.loomyHTTPClient(ctx, auth, nil).Do(httpReq)
+}
+
+// Never forward the custom token header to a redirected origin.
+func (e *LoomyExecutor) loomyHTTPClient(ctx context.Context, auth *cliproxyauth.Auth, reporter *helps.UsageReporter) *http.Client {
+	client := *helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0)
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return reporter.TrackHTTPClient(&client)
 }
 
 // request builds both wire modes through the same final payload barrier.
@@ -152,7 +158,7 @@ func (e *LoomyExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, re
 		}
 	}
 	e.recordRequest(ctx, url, call.Header.Clone(), body, auth)
-	client := reporter.TrackHTTPClient(helps.NewProxyAwareHTTPClient(ctx, e.cfg, auth, 0))
+	client := e.loomyHTTPClient(ctx, auth, reporter)
 	response, errDo := client.Do(call)
 	if errDo != nil {
 		helps.RecordAPIResponseError(ctx, e.cfg, errDo)
@@ -165,7 +171,7 @@ func (e *LoomyExecutor) request(ctx context.Context, auth *cliproxyauth.Auth, re
 			log.WithError(errClose).Warn("loomy: closing error response")
 		}
 		helps.AppendAPIResponseChunk(ctx, e.cfg, raw)
-		return nil, nil, loomyUpstreamError(response.StatusCode, response.Header, raw)
+		return nil, nil, loomyChatRejection(response.StatusCode, response.Header, raw, len(body))
 	}
 	return response, body, nil
 }
@@ -175,6 +181,12 @@ func (e *LoomyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
+	if opts.SourceFormat.String() == "openai-video" {
+		return e.executeVideo(ctx, auth, req, opts, reporter)
+	}
+	if path := openAICompatImageEndpointPath(opts); path != "" {
+		return e.executeImages(ctx, auth, req, opts, path, reporter)
+	}
 	response, body, err := e.request(ctx, auth, req, opts, reporter)
 	if err != nil {
 		return resp, err
@@ -244,6 +256,12 @@ func (e *LoomyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	reporter := helps.NewExecutorUsageReporter(ctx, e, thinking.ParseSuffix(req.Model).ModelName, auth)
 	defer reporter.TrackFailure(ctx, &err)
+	if opts.SourceFormat.String() == "openai-video" {
+		return e.streamVideoContent(ctx, auth, req, opts, reporter)
+	}
+	if openAICompatImageEndpointPath(opts) != "" {
+		return nil, statusErr{code: http.StatusBadRequest, msg: "loomy: streaming media generation is not supported", requestScoped: true, requestStop: true}
+	}
 	response, body, err := e.request(ctx, auth, req, opts, reporter)
 	if err != nil {
 		return nil, err
@@ -389,7 +407,9 @@ func (e *LoomyExecutor) probeSession(ctx context.Context, auth *cliproxyauth.Aut
 			return statusErr{code: http.StatusUnauthorized, msg: "loomy session expired; sign in again", credentialScoped: true, requestStop: true}
 		}
 		switch upstream.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return loomyUpstreamError(upstream.StatusCode, nil, []byte(upstream.Message))
+		case http.StatusTooManyRequests:
 			return statusErr{code: upstream.StatusCode, msg: "loomy: session probe rejected", requestStop: true}
 		}
 	}
@@ -478,6 +498,18 @@ func loomyAttribute(auth *cliproxyauth.Auth, key string) string {
 	return ""
 }
 
+// The gateway also uses this vague upgrade message for small invalid requests.
+// Only reinterpret it with evidence from the final serialized request size.
+func loomyChatRejection(status int, headers http.Header, raw []byte, sent int) error {
+	if status == 400 || status == 413 || status == 422 {
+		const nearGatewayLimit = 3<<20 - 4096
+		if status == 413 || sent > nearGatewayLimit && (bytes.Contains(raw, []byte("请求有误，请重试")) || bytes.Contains(raw, []byte("若多次出现请更新应用版本"))) {
+			return statusErr{code: http.StatusRequestEntityTooLarge, msg: fmt.Sprintf("loomy: request body too large (%d bytes); reduce messages or tool schemas", sent), requestScoped: true, requestStop: true}
+		}
+	}
+	return loomyUpstreamError(status, headers, raw)
+}
+
 // loomyUpstreamError classifies the same rejection consistently across HTTP,
 // JSON and SSE. A request-stop marker prevents retries across credentials.
 func loomyUpstreamError(status int, headers http.Header, body []byte) error {
@@ -488,7 +520,7 @@ func loomyUpstreamError(status int, headers http.Header, body []byte) error {
 		}
 		message = strings.TrimSpace(string(body))
 	}
-	if status >= 200 && status < 300 {
+	if status >= 200 && status < 400 {
 		status = http.StatusBadGateway
 	}
 	text := strings.ToLower(code + " " + message)
@@ -500,7 +532,7 @@ func loomyUpstreamError(status int, headers http.Header, body []byte) error {
 			break
 		}
 	}
-	scoped, stop := false, status == http.StatusForbidden || status == http.StatusTooManyRequests
+	scoped, stop := false, status == http.StatusTooManyRequests
 	switch {
 	case restricted:
 		status, scoped, stop = http.StatusForbidden, true, true
@@ -510,10 +542,11 @@ func loomyUpstreamError(status int, headers http.Header, body []byte) error {
 		status, scoped = http.StatusUnauthorized, true
 	case code == loomyauth.BadRequestCode:
 		status, stop = http.StatusBadRequest, true
-	case status == http.StatusForbidden || code == "403":
-		status, stop = http.StatusForbidden, true
 	case status == http.StatusTooManyRequests || code == "429" || code == "rate_limit_exceeded":
 		status, stop = http.StatusTooManyRequests, true
+	case status == http.StatusForbidden || status == http.StatusUnauthorized:
+		// An intermediary may deny access without invalidating the session.
+		status = http.StatusBadGateway
 	}
 	if code != "" {
 		message = fmt.Sprintf("loomy [%s]: %s", code, message)

@@ -78,6 +78,8 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/xiaohuanxiong-quota", s.mgmt.GetXiaohuanxiongQuota)
 	v8.GET("/lobsterai-server-quota", s.mgmt.GetLobsteraiServerQuota)
 	v8.GET("/loomy-quota", s.mgmt.GetLoomyQuota)
+	v8.POST("/loomy-web-session", s.mgmt.PostLoomyWebSession)
+	v8.POST("/loomy-checkin", s.mgmt.PostLoomyCheckIn)
 	v8.GET("/airjelly-quota", s.mgmt.GetAirJellyQuota)
 	v8.GET("/codearts-quota", s.mgmt.GetCodeArtsQuota)
 	v8.GET("/deveco-quota", s.mgmt.GetDevEcoQuota)
@@ -125,10 +127,11 @@ func (s *Server) registerManagementV8Routes() {
 	// Web-session login persists a credential like any other acquisition flow, so
 	// it belongs to the same authenticated v8 surface the panel calls.
 	v8.POST("/web-login/qwen-web", s.mgmt.LoginQwenWeb)
-	// Loomy signs in with a phone SMS code rather than a URL, so its two steps
-	// are separate endpoints instead of the shared oauth/auth-url contract.
+	// Loomy uses SMS, validated session imports or a server-polled WeChat QR.
 	v8.POST("/loomy-sms-code", s.mgmt.RequestLoomySMSCode)
 	v8.POST("/loomy-login", s.mgmt.PostLoomyLogin)
+	v8.POST("/loomy-import", s.mgmt.PostLoomyImport)
+	v8.POST("/loomy-wechat", s.mgmt.LoomyWeChatHandler())
 	v8.POST("/deveco-login", s.mgmt.PostDevEcoLogin)
 	v8.POST("/airjelly/oauth/start", s.mgmt.StartAirJellyOAuth)
 	v8.POST("/airjelly/oauth/complete", s.mgmt.CompleteAirJellyOAuth)
