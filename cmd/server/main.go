@@ -26,8 +26,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/home"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/magpie"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/safemode"
@@ -242,9 +242,13 @@ func run() (exitStatus int) {
 		})
 	}
 
-	pluginHost := pluginhost.New()
+	pluginHost := magpie.NewHost()
+	defer pluginHost.ShutdownAll()
 	if !isDiscoverMode && !isCheckConfigMode {
 		if bootstrapCfg := loadPluginBootstrapConfig(pluginBootstrapConfigPath(os.Args[1:], DefaultConfigPath)); bootstrapCfg != nil {
+			// Flag discovery precedes the final config and Home selection.
+			// Only native plugins can contribute command-line flags.
+			bootstrapCfg.Plugins.Runtimes.Bun.Enabled = false
 			pluginHost.ApplyConfig(context.Background(), bootstrapCfg)
 			pluginHost.RegisterCommandLineFlags(context.Background(), flag.CommandLine)
 		}
@@ -708,7 +712,13 @@ func run() (exitStatus int) {
 
 	// Register built-in access providers before constructing services.
 	configaccess.Register(&cfg.SDKConfig)
-	pluginHost.ApplyConfig(context.Background(), cfg)
+	pluginConfig := cfg
+	if cfg.Plugins.Runtimes.Bun.Enabled && (homeMode || commandMode || pluginHost.HasTriggeredCommandLineFlags() || (tuiMode && !standalone)) {
+		local := *cfg
+		local.Plugins.Runtimes.Bun.Enabled = false
+		pluginConfig = &local
+	}
+	pluginHost.ApplyConfig(context.Background(), pluginConfig)
 	if configLoadedFromHome && homePluginStatusReady {
 		errHomePluginLoad := homeplugins.MarkLoadResults(&homePluginSyncReport, pluginHost)
 		errReportPlugins := home.ReportPluginStatus(context.Background(), homeClient, cfg.Home.NodeID, homePluginSyncReport)

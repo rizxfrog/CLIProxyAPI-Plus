@@ -1,23 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs'
-import { isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
-
-// Trusted local checkouts only. Select the file before evaluating anything:
-// a failed import must never re-run initialization through another entry.
-function entry(directory) {
-  if (!isAbsolute(directory)) throw new Error('expected an absolute package directory')
-  const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8'))
-  const candidates = [
-    manifest.exports?.['./server'], manifest.main, manifest.exports?.['.'], manifest.exports,
-    'index.ts', 'index.tsx', 'index.js', 'index.mjs', 'index.cjs',
-  ]
-  for (const target of candidates) {
-    if (typeof target !== 'string' || !target) continue
-    const file = resolve(directory, target)
-    if (existsSync(file)) return pathToFileURL(file).href
-  }
-  throw new Error('no usable package entry')
-}
+import { entry, factories } from './supervisor.mjs'
 
 // Input: packageDir (absolute), options (optional factory options). Omit provider
 // for discovery; otherwise supply provider (JS ID), auth (synthetic snapshot),
@@ -25,16 +7,11 @@ function entry(directory) {
 // Only the module is cached. Each call owns its factories and loader closures.
 export async function run(input, signal) {
   signal.throwIfAborted()
-  const mod = await import(entry(input.packageDir))
-  const exports = mod.default?.id && typeof mod.default.server === 'function'
-    ? [['default', mod.default]] : Object.entries(mod)
+  const mod = await import(pathToFileURL(entry(input.packageDir)).href)
   const directory = process.cwd()
   const providers = new Map()
   const tools = []
-  for (const [name, value] of exports) {
-    if (name === '_internal') continue
-    const factory = typeof value === 'function' ? value : value?.server
-    if (typeof factory !== 'function') continue
+  for (const factory of factories(mod)) {
     const hooks = await factory({ directory, worktree: directory }, input.options ?? {})
     const id = hooks?.auth?.provider
     if (id) {

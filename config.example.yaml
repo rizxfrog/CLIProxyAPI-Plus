@@ -1570,6 +1570,14 @@ observability:
 plugins:
   enabled: false
   dir: "plugins"
+  # Optional trusted local Magpie provider discovery. Requires a separate
+  # CLIPROXY_BUN_POLICY file, Bun >=1.4 and <2, and explicitly enabled instances.
+  # No remote installs, sign-in, or inference. See docs/providers/magpie-p1_CN.md.
+  # runtimes:
+  #   bun:
+  #     enabled: true
+  #     isolation: trust-group
+  #     network: host-http
   # Additional plugin store registries. The built-in official registry is always included.
   # store-sources:
   #   - "https://example.com/cliproxy-plugins/registry.json"
@@ -1603,6 +1611,14 @@ plugins:
   # auth-revision: 0
 
   configs:
+    # js-loomy:
+    #   enabled: true
+    #   runtime: bun
+    #   package: loomy
+    #   version: "0.1.27"
+    #   trust-group: reviewed
+    #   providers: {loomy: magpie-loomy}
+    #   options: {}
     example:
       enabled: true
       priority: 1

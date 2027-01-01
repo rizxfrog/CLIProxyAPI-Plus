@@ -38,6 +38,8 @@ type PluginsConfig struct {
 	StoreAuth []sdkpluginstore.AuthConfig `yaml:"store-auth,omitempty" json:"store-auth,omitempty"`
 	// AuthRevision changes when Home-managed plugin credentials change.
 	AuthRevision int64 `yaml:"auth-revision,omitempty" json:"auth-revision,omitempty"`
+	// Runtimes opts into non-native hosts. It cannot authorize a package by itself.
+	Runtimes PluginRuntimes `yaml:"runtimes,omitempty" json:"runtimes,omitzero"`
 	// Configs stores per-plugin instance configuration by plugin ID.
 	Configs map[string]PluginInstanceConfig `yaml:"configs" json:"configs"`
 }

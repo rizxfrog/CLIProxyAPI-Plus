@@ -52,7 +52,7 @@ func TestCapabilitySourceNativeCoexistenceAndRefresh(t *testing.T) {
 			catalogCandidate("alpha", catalog, func() { conflicts++ }),
 			catalogCandidate("beta", catalog, func() { released++ }),
 		}
-	})
+	}, nil)
 	h.loader = loader
 	t.Cleanup(h.ShutdownAll)
 	h.ApplyConfig(ctx, cfg)
@@ -113,7 +113,7 @@ func TestCapabilitySourceRevocationAndShutdown(t *testing.T) {
 			h.PluginStatus("beta") // release must run outside Host.mu
 			released++
 		})}
-	})
+	}, nil)
 	t.Cleanup(h.ShutdownAll)
 	h.ApplyConfig(ctx, cfg)
 	cfg.Plugins.Dir = badDir

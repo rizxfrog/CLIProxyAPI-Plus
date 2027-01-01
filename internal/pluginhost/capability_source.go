@@ -34,9 +34,12 @@ type CapabilityCandidate struct {
 }
 
 // NewWithCapabilitySource adds an opt-in source to normal native discovery.
-func NewWithCapabilitySource(source CapabilitySource) *Host {
+// An optional drain waits for asynchronous releases during shutdown, outside
+// the snapshot lock and after all published leases have stopped admission.
+func NewWithCapabilitySource(source CapabilitySource, drain func(context.Context)) *Host {
 	h := New()
 	h.source = source
+	h.drainSource = drain
 	return h
 }
 
@@ -87,7 +90,9 @@ func (h *Host) revokeUnselectedSources(ctx context.Context, candidates []Capabil
 		approved := false
 		if !configured || (item.Enabled != nil && *item.Enabled) {
 			for _, candidate := range candidates {
-				if candidate.ID == id {
+				// Only explicit retention authorizes this generation. A
+				// replacement may carry an entirely different local grant.
+				if candidate.ID == id && candidate.Release == nil {
 					approved = true
 					break
 				}

@@ -113,6 +113,7 @@ type Host struct {
 	mu                                 sync.Mutex
 	loader                             pluginLoader
 	source                             CapabilitySource
+	drainSource                        func(context.Context)
 	sourced                            map[string]capabilityRecord
 	loaded                             map[string]*loadedPlugin
 	retired                            map[string][]*loadedPlugin
@@ -383,7 +384,7 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		if !ok {
 			item = defaultRuntimeItemConfig(file.ID)
 		}
-		if !item.Enabled {
+		if !item.Enabled || item.External {
 			continue
 		}
 		h.mu.Lock()
@@ -1005,7 +1006,7 @@ func enabledPluginIDs(files []pluginFile, items map[string]runtimeItemConfig) ma
 		if !ok {
 			item = defaultRuntimeItemConfig(id)
 		}
-		if !item.Enabled {
+		if !item.Enabled || item.External {
 			continue
 		}
 		ids[id] = struct{}{}
@@ -1102,6 +1103,9 @@ func (h *Host) ShutdownAllContext(ctx context.Context) {
 
 	for _, record := range sourced {
 		record.source.release()
+	}
+	if h.drainSource != nil {
+		h.drainSource(ctx)
 	}
 	if prevOutcomeCancel != nil {
 		prevOutcomeCancel()

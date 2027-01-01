@@ -8,6 +8,35 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestRuntimeConfigBunNeverEnablesNativeArtifact(t *testing.T) {
+	var cfg config.Config
+	if err := yaml.Unmarshal([]byte(`plugins:
+  enabled: true
+  configs:
+    alpha: {runtime: bun, enabled: true, priority: 9, package: demo}
+    native: {runtime: custom, enabled: true, package: keep}
+`), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Plugins.Dir = makePluginDir(t, "alpha")
+	rc, err := runtimeConfigFromConfig(&cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rc.Items["alpha"].External || len(rc.Items["alpha"].ConfigYAML) != 0 || !strings.Contains(string(rc.Items["native"].ConfigYAML), "package: keep") {
+		t.Fatal("Bun and native configuration were not separated")
+	}
+	h := New()
+	defer h.ShutdownAll()
+	loader := newTestSymbolLoader()
+	loader.lookups["alpha"] = newTestSymbolLookup(&testPlugin{registerResult: catalogCandidate("alpha", &mutableStaticCatalog{}, nil).Plugin})
+	h.loader = loader
+	h.ApplyConfig(t.Context(), &cfg)
+	if h.PluginLoaded("alpha") {
+		t.Fatal("an enabled Bun instance started its namesake native artifact")
+	}
+}
+
 func TestRuntimeConfigYAMLAddsHostDefaultsToRawPluginConfig(t *testing.T) {
 	var node yaml.Node
 	if errDecode := yaml.Unmarshal([]byte("config1: true\nconfig2: value\n"), &node); errDecode != nil {

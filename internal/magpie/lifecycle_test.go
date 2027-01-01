@@ -191,7 +191,7 @@ func TestOriginalCatalogLifecycle(t *testing.T) {
 			Metadata:     pluginapi.Metadata{Name: "Zen", Version: "0.1.42", Author: "magpie-community", GitHubRepository: "https://github.com/magpie-community/plugins"},
 			Capabilities: pluginapi.Capabilities{ModelRegistrar: z, Executor: z, ExecutorModelScope: pluginapi.ExecutorModelScopeStatic, ExecutorInputFormats: []string{"openai"}, ExecutorOutputFormats: []string{"openai"}},
 		}}}
-	})
+	}, nil)
 	defer h.ShutdownAll()
 	cfg := &config.Config{Plugins: config.PluginsConfig{Enabled: true, Dir: t.TempDir()}}
 	apply := func() { h.ApplyConfig(ctx, cfg); h.RegisterModels(ctx, reg); h.RegisterExecutors(mgr, reg) }

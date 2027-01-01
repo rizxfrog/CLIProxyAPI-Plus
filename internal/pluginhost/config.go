@@ -21,6 +21,7 @@ type runtimeConfig struct {
 type runtimeItemConfig struct {
 	ID         string
 	Enabled    bool
+	External   bool
 	Priority   int
 	Version    string
 	ConfigYAML []byte
@@ -58,6 +59,12 @@ func runtimeConfigFromConfig(cfg *config.Config) (runtimeConfig, error) {
 			enabled = *item.Enabled
 		}
 
+		// A request for another runtime must never authorize a native file
+		// with the same ID, even if that runtime is absent or disabled.
+		if item.ExternalRuntime() {
+			out.Items[id] = runtimeItemConfig{ID: id, Enabled: enabled, External: true, Priority: item.Priority}
+			continue
+		}
 		out.Items[id] = runtimeItemConfig{
 			ID:         id,
 			Enabled:    enabled,

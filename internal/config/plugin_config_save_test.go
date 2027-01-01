@@ -18,6 +18,53 @@ func parseTestPluginConfig(t *testing.T, yamlText string) PluginInstanceConfig {
 	return item
 }
 
+func TestPluginBunConfigRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	input := []byte(`plugins:
+  enabled: true
+  runtimes:
+    bun: {enabled: true, isolation: trust-group, network: host-http}
+  configs:
+    js-demo:
+      runtime: bun
+      enabled: true
+      options: {enabled: false, count: 0}
+    native:
+      enabled: true
+      runtime: {arbitrary: true}
+`)
+	if err := os.WriteFile(path, input, 0600); err != nil {
+		t.Fatal(err)
+	}
+	var c Config
+	if err := yaml.Unmarshal(input, &c); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := c.CloneForRuntime()
+	snapshot.Plugins.Runtimes.Bun.Enabled = false
+	if err := SaveConfigPreserveComments(path, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Config
+	if err := yaml.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	bun, native := saved.Plugins.Configs["js-demo"], saved.Plugins.Configs["native"]
+	if !c.Plugins.Runtimes.Bun.Enabled || saved.Plugins.Runtimes.Bun.Enabled || saved.Plugins.Runtimes.Bun.Isolation != "trust-group" || !bun.ExternalRuntime() || native.ExternalRuntime() {
+		t.Fatalf("runtime classification or enablement lost on save: %s", data)
+	}
+	var fields struct {
+		Options map[string]any `yaml:"options"`
+	}
+	if err := bun.Raw.Decode(&fields); err != nil || fields.Options["enabled"] != false || fields.Options["count"] != 0 {
+		t.Fatalf("options changed: %s", data)
+	}
+}
+
 func TestSaveConfigPreserveComments_PluginConfigPreservesZeroValuesAndBooleans(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
 	initialYAML := `plugins:
