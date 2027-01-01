@@ -2,6 +2,9 @@
 
 [English](README.md) | [简体中文](README_CN.md) | **日本語**
 
+> [!WARNING]
+> CLIProxyAPI は **2027年1月1日 00:00 UTC（日本時間 09:00）** に `/v0/management` 配下の組み込み管理 API を廃止しました。[`/v8/management`](docs/management-api-v8.md) をご利用ください。プラグインの管理 API とリソースパスは引き続き利用できます。
+
 CLI のサブスクリプションアカウント（Codex / Claude / Gemini / Grok / Kimi など）を、OpenAI / Gemini / Claude 互換の API エンドポイントに統合するローカルプロキシサービスです。複数アカウントのラウンドロビンによる負荷分散に対応しています。
 
 管理フロントエンドリポジトリ：[Cli-Proxy-API-Management-Center](https://github.com/rizxfrog/Cli-Proxy-API-Management-Center)（本サービスの Management API に対応する Web 管理パネル）。
@@ -138,7 +141,7 @@ docker run -d --name cli-proxy-api \
 
 - パネルの静的アセットは、そのリポジトリの release からバックエンドが自動でダウンロードします（`remote-management.disable-control-panel` で無効化できます）。
 - 設定項目 `remote-management.panel-github-repository` でパネルの取得元リポジトリを指定します。
-- すべての管理エンドポイントは `/v0/management/*` にあり、`remote-management.secret-key` の付与が必要です。
+- 組み込みの管理操作には [v8 管理 API](docs/management-api-v8.md) を使用してください。
 
 ## License
 

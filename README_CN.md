@@ -2,6 +2,9 @@
 
 [English](README.md) | **简体中文** | [日本語](README_JA.md)
 
+> [!WARNING]
+> CLIProxyAPI 已于 **2027 年 1 月 1 日 00:00 UTC（北京时间 08:00）** 移除 `/v0/management` 下的内置管理接口。请改用 [`/v8/management`](docs/management-api-v8.md)。插件管理接口和插件资源路径继续可用。
+
 一个本地代理服务，把你的 CLI 订阅账号（Codex / Claude / Gemini / Grok / Kimi 等）统一转换成 OpenAI / Gemini / Claude 兼容的 API 接口，支持多账号轮询负载均衡。
 
 管理前端仓库：[Cli-Proxy-API-Management-Center](https://github.com/rizxfrog/Cli-Proxy-API-Management-Center)（Web 管理面板，对应本服务的 Management API）。
@@ -138,7 +141,7 @@ Docker 容器内没有浏览器，OAuth 登录请使用 `--no-browser` 参数手
 
 - 面板静态资源由后端自动从该仓库 release 下载（`remote-management.disable-control-panel` 可关闭）。
 - 配置项 `remote-management.panel-github-repository` 指定面板来源仓库。
-- 所有管理接口位于 `/v0/management/*`，请求需携带 `remote-management.secret-key`。
+- 内置管理操作请使用 [v8 管理 API](docs/management-api-v8.md)。
 
 ## License
 

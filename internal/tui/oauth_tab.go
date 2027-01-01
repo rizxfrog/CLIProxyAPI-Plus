@@ -14,32 +14,32 @@ import (
 // oauthProvider represents an OAuth provider option.
 type oauthProvider struct {
 	name       string
-	apiPath    string // legacy v0 management path segment (e.g. "codex-auth-url")
+	id         string
 	emoji      string
 	deviceFlow bool // true for RFC 8628 device-code providers
 }
 
 var oauthProviders = []oauthProvider{
-	{"Claude (Anthropic)", "anthropic-auth-url", "🟧", false},
-	{"Codex (OpenAI)", "codex-auth-url", "🟩", false},
-	{"Antigravity", "antigravity-auth-url", "🟪", false},
-	{"Kimi (kimi.com)", "kimi-auth-url", "🟫", true},
-	{"Kimi (kimi.ai)", "kimi-ai-auth-url", "🟫", true},
-	{"CodeBuddy CN", "codebuddy-cn-auth-url", "🟦", true},
-	{"CodeBuddy AI", "codebuddy-ai-auth-url", "🟦", true},
-	{"MiniMax Code (Intl)", "minimax-auth-url", "🟨", true},
-	{"MiniMax Code (CN)", "minimax-cn-auth-url", "🟨", true},
-	{"Qoder CN", "qoder-cn-auth-url", "🟪", true},
-	{"Qoder AI", "qoder-ai-auth-url", "🟪", true},
-	{"xAI", "xai-auth-url", "⬛", true},
-	{"Xiaohuanxiong (Raccoon)", "xiaohuanxiong-auth-url", "🦝", false},
-	{"CodeArts (Huawei)", "codearts-auth-url", "🟥", false},
-	{"DevEco Code (Huawei)", "deveco-auth-url", "CN", false},
-	{"Meta", "meta-auth-url", "🔵", true},
-	{"Cline", "cline-auth-url", "🟢", false},
-	{"FloatBoat (aoe.chat)", "floatboat-auth-url", "⛵", false},
-	{"LobsterAI (网易有道)", "lobsterai-server-auth-url", "🦞", false},
-	{"Google AI Ultra", "google-ultra-auth-url", "🔷", false},
+	{"Claude (Anthropic)", "claude", "🟧", false},
+	{"Codex (OpenAI)", "codex", "🟩", false},
+	{"Antigravity", "antigravity", "🟪", false},
+	{"Kimi (kimi.com)", "kimi", "🟫", true},
+	{"Kimi (kimi.ai)", "kimi-ai", "🟫", true},
+	{"CodeBuddy CN", "codebuddy-cn", "🟦", true},
+	{"CodeBuddy AI", "codebuddy-ai", "🟦", true},
+	{"MiniMax Code (Intl)", "minimax", "🟨", true},
+	{"MiniMax Code (CN)", "minimax-cn", "🟨", true},
+	{"Qoder CN", "qoder-cn", "🟪", true},
+	{"Qoder AI", "qoder-ai", "🟪", true},
+	{"xAI", "xai", "⬛", true},
+	{"Xiaohuanxiong (Raccoon)", "xiaohuanxiong", "🦝", false},
+	{"CodeArts (Huawei)", "codearts", "🟥", false},
+	{"DevEco Code (Huawei)", "deveco", "CN", false},
+	{"Meta", "meta", "🔵", true},
+	{"Cline", "cline", "🟢", false},
+	{"FloatBoat (aoe.chat)", "floatboat", "⛵", false},
+	{"LobsterAI (网易有道)", "lobsterai-server", "🦞", false},
+	{"Google AI Ultra", "google-ultra", "🔷", false},
 }
 
 // oauthTabModel handles OAuth login flows.
@@ -297,8 +297,7 @@ func (m oauthTabModel) Update(msg tea.Msg) (oauthTabModel, tea.Cmd) {
 
 func (m oauthTabModel) startOAuth(provider oauthProvider, generation int) tea.Cmd {
 	return func() tea.Msg {
-		// Call the shared v8 auth-url endpoint (falls back to the v0 route).
-		data, err := m.client.StartOAuthFlow(provider.apiPath)
+		data, err := m.client.StartOAuthFlow(provider.id)
 		if err != nil {
 			return oauthStartMsg{generation: generation, err: fmt.Errorf("failed to start %s login: %w", provider.name, err)}
 		}
@@ -312,7 +311,7 @@ func (m oauthTabModel) startOAuth(provider oauthProvider, generation int) tea.Cm
 		userCode := getString(data, "user_code")
 		flow := strings.ToLower(strings.TrimSpace(getString(data, "flow")))
 		expiresIn := int(getFloat(data, "expires_in"))
-		deviceFlow := provider.deviceFlow || flow == "device" || userCode != "" || (flow == "auto" && oauthV8Provider[provider.apiPath] == "deveco")
+		deviceFlow := provider.deviceFlow || flow == "device" || userCode != "" || (flow == "auto" && provider.id == "deveco")
 
 		// Try to open browser (best effort)
 		_ = openBrowser(authURL)
@@ -321,7 +320,7 @@ func (m oauthTabModel) startOAuth(provider oauthProvider, generation int) tea.Cm
 			url:          authURL,
 			state:        state,
 			providerName: provider.name,
-			providerKey:  oauthV8Provider[provider.apiPath],
+			providerKey:  provider.id,
 			userCode:     userCode,
 			deviceFlow:   deviceFlow,
 			expiresIn:    expiresIn,
@@ -367,7 +366,7 @@ func (m oauthTabModel) submitCallback(callbackURL string) tea.Cmd {
 		if providerKey == "" {
 			for _, p := range oauthProviders {
 				if p.name == m.providerName {
-					providerKey = oauthV8Provider[p.apiPath]
+					providerKey = p.id
 					break
 				}
 			}

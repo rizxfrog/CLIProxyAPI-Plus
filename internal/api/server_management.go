@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"github.com/gin-gonic/gin"
 	apimiddleware "github.com/router-for-me/CLIProxyAPI/v8/internal/api/middleware"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -24,16 +26,10 @@ func (s *Server) registerManagementRoutes() {
 
 	s.registerManagementV8Routes()
 	antiBot := apimiddleware.ManagementAntiBotMiddleware(s.cfg.RemoteManagement.AntiBot, nil)
-	s.engine.POST("/v0/management/oauth-callback", s.managementAvailabilityMiddleware(), antiBot, s.mgmt.PostOAuthCallback)
-	s.engine.GET("/v0/management/oauth-callback", s.managementAvailabilityMiddleware(), antiBot, s.mgmt.GetOAuthCallback)
 
-	mgmt := s.engine.Group("/v0/management")
-	mgmt.Use(s.managementAvailabilityMiddleware(), antiBot, s.mgmt.Middleware())
+	// Only plugin operations remain on the original management prefix.
+	mgmt := s.engine.Group("/v0/management", s.managementAvailabilityMiddleware(), antiBot, s.mgmt.Middleware())
 	{
-		mgmt.GET("/config", s.mgmt.GetConfig)
-		mgmt.GET("/config.yaml", s.mgmt.GetConfigYAML)
-		mgmt.PUT("/config.yaml", s.mgmt.PutConfigYAML)
-		mgmt.GET("/latest-version", s.mgmt.GetLatestVersion)
 		mgmt.GET("/plugins", s.mgmt.ListPlugins)
 		mgmt.GET("/plugin-store", s.mgmt.ListPluginStore)
 		mgmt.POST("/plugin-store/:id/install", s.mgmt.InstallPluginFromStore)
@@ -46,232 +42,9 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.POST("/plugins/:id/quota", s.mgmt.FetchPluginQuota)
 		mgmt.DELETE("/plugins/:id/quota", s.mgmt.ResetPluginQuota)
 		mgmt.POST("/plugins/:id/quota/reset", s.mgmt.ResetPluginQuota)
-
-		mgmt.GET("/debug", s.mgmt.GetDebug)
-		mgmt.PUT("/debug", s.mgmt.PutDebug)
-		mgmt.PATCH("/debug", s.mgmt.PutDebug)
-
-		mgmt.GET("/logging-to-file", s.mgmt.GetLoggingToFile)
-		mgmt.PUT("/logging-to-file", s.mgmt.PutLoggingToFile)
-		mgmt.PATCH("/logging-to-file", s.mgmt.PutLoggingToFile)
-
-		mgmt.GET("/logs-max-total-size-mb", s.mgmt.GetLogsMaxTotalSizeMB)
-		mgmt.PUT("/logs-max-total-size-mb", s.mgmt.PutLogsMaxTotalSizeMB)
-		mgmt.PATCH("/logs-max-total-size-mb", s.mgmt.PutLogsMaxTotalSizeMB)
-
-		mgmt.GET("/error-logs-max-files", s.mgmt.GetErrorLogsMaxFiles)
-		mgmt.PUT("/error-logs-max-files", s.mgmt.PutErrorLogsMaxFiles)
-		mgmt.PATCH("/error-logs-max-files", s.mgmt.PutErrorLogsMaxFiles)
-
-		mgmt.GET("/usage-statistics-enabled", s.mgmt.GetUsageStatisticsEnabled)
-		mgmt.PUT("/usage-statistics-enabled", s.mgmt.PutUsageStatisticsEnabled)
-		mgmt.PATCH("/usage-statistics-enabled", s.mgmt.PutUsageStatisticsEnabled)
-
-		mgmt.GET("/proxy-url", s.mgmt.GetProxyURL)
-		mgmt.PUT("/proxy-url", s.mgmt.PutProxyURL)
-		mgmt.PATCH("/proxy-url", s.mgmt.PutProxyURL)
-		mgmt.DELETE("/proxy-url", s.mgmt.DeleteProxyURL)
-
-		mgmt.POST("/api-call", s.mgmt.APICall)
-
-		mgmt.GET("/quota-exceeded/switch-project", s.mgmt.GetSwitchProject)
-		mgmt.PUT("/quota-exceeded/switch-project", s.mgmt.PutSwitchProject)
-		mgmt.PATCH("/quota-exceeded/switch-project", s.mgmt.PutSwitchProject)
-
-		mgmt.GET("/quota-exceeded/switch-preview-model", s.mgmt.GetSwitchPreviewModel)
-		mgmt.PUT("/quota-exceeded/switch-preview-model", s.mgmt.PutSwitchPreviewModel)
-		mgmt.PATCH("/quota-exceeded/switch-preview-model", s.mgmt.PutSwitchPreviewModel)
-		mgmt.POST("/reset-quota", s.mgmt.ResetQuota)
-
-		mgmt.GET("/quota/providers", s.mgmt.GetQuotaProviders)
-		mgmt.POST("/quota/fetch", s.mgmt.FetchCredentialQuota)
-		mgmt.POST("/quota/reset", s.mgmt.ResetCredentialQuota)
-
-		mgmt.GET("/api-keys", s.mgmt.GetAPIKeys)
-		mgmt.PUT("/api-keys", s.mgmt.PutAPIKeys)
-		mgmt.PATCH("/api-keys", s.mgmt.PatchAPIKeys)
-		mgmt.DELETE("/api-keys", s.mgmt.DeleteAPIKeys)
-		mgmt.GET("/api-key-usage", s.mgmt.GetAPIKeyUsage)
-		mgmt.GET("/usage-queue", s.mgmt.GetUsageQueue)
-
-		mgmt.GET("/gemini-api-key", s.mgmt.GetGeminiKeys)
-		mgmt.PUT("/gemini-api-key", s.mgmt.PutGeminiKeys)
-		mgmt.PATCH("/gemini-api-key", s.mgmt.PatchGeminiKey)
-		mgmt.DELETE("/gemini-api-key", s.mgmt.DeleteGeminiKey)
-
-		mgmt.GET("/interactions-api-key", s.mgmt.GetInteractionsKeys)
-		mgmt.PUT("/interactions-api-key", s.mgmt.PutInteractionsKeys)
-		mgmt.PATCH("/interactions-api-key", s.mgmt.PatchInteractionsKey)
-		mgmt.DELETE("/interactions-api-key", s.mgmt.DeleteInteractionsKey)
-
-		mgmt.GET("/logs", s.mgmt.GetLogs)
-		mgmt.DELETE("/logs", s.mgmt.DeleteLogs)
-		mgmt.GET("/request-error-logs", s.mgmt.GetRequestErrorLogs)
-		mgmt.GET("/request-error-logs/:name", s.mgmt.DownloadRequestErrorLog)
-		mgmt.GET("/request-log-by-id/:id", s.mgmt.GetRequestLogByID)
-		mgmt.GET("/request-log", s.mgmt.GetRequestLog)
-		mgmt.PUT("/request-log", s.mgmt.PutRequestLog)
-		mgmt.PATCH("/request-log", s.mgmt.PutRequestLog)
-		mgmt.GET("/ws-auth", s.mgmt.GetWebsocketAuth)
-		mgmt.PUT("/ws-auth", s.mgmt.PutWebsocketAuth)
-		mgmt.PATCH("/ws-auth", s.mgmt.PutWebsocketAuth)
-
-		mgmt.GET("/request-retry", s.mgmt.GetRequestRetry)
-		mgmt.PUT("/request-retry", s.mgmt.PutRequestRetry)
-		mgmt.PATCH("/request-retry", s.mgmt.PutRequestRetry)
-		mgmt.GET("/max-retry-credentials", s.mgmt.GetMaxRetryCredentials)
-		mgmt.PUT("/max-retry-credentials", s.mgmt.PutMaxRetryCredentials)
-		mgmt.PATCH("/max-retry-credentials", s.mgmt.PutMaxRetryCredentials)
-		mgmt.GET("/max-retry-interval", s.mgmt.GetMaxRetryInterval)
-		mgmt.PUT("/max-retry-interval", s.mgmt.PutMaxRetryInterval)
-		mgmt.PATCH("/max-retry-interval", s.mgmt.PutMaxRetryInterval)
-
-		mgmt.GET("/force-model-prefix", s.mgmt.GetForceModelPrefix)
-		mgmt.PUT("/force-model-prefix", s.mgmt.PutForceModelPrefix)
-		mgmt.PATCH("/force-model-prefix", s.mgmt.PutForceModelPrefix)
-
-		mgmt.GET("/routing/strategy", s.mgmt.GetRoutingStrategy)
-		mgmt.PUT("/routing/strategy", s.mgmt.PutRoutingStrategy)
-		mgmt.PATCH("/routing/strategy", s.mgmt.PutRoutingStrategy)
-
-		mgmt.GET("/claude-api-key", s.mgmt.GetClaudeKeys)
-		mgmt.PUT("/claude-api-key", s.mgmt.PutClaudeKeys)
-		mgmt.PATCH("/claude-api-key", s.mgmt.PatchClaudeKey)
-		mgmt.DELETE("/claude-api-key", s.mgmt.DeleteClaudeKey)
-
-		mgmt.GET("/codex-api-key", s.mgmt.GetCodexKeys)
-		mgmt.PUT("/codex-api-key", s.mgmt.PutCodexKeys)
-		mgmt.PATCH("/codex-api-key", s.mgmt.PatchCodexKey)
-		mgmt.DELETE("/codex-api-key", s.mgmt.DeleteCodexKey)
-
-		mgmt.GET("/xai-api-key", s.mgmt.GetXAIKeys)
-		mgmt.PUT("/xai-api-key", s.mgmt.PutXAIKeys)
-		mgmt.PATCH("/xai-api-key", s.mgmt.PatchXAIKey)
-		mgmt.DELETE("/xai-api-key", s.mgmt.DeleteXAIKey)
-
-		mgmt.GET("/codebuddy-cn-api-key", s.mgmt.GetCodeBuddyCNKeys)
-		mgmt.PUT("/codebuddy-cn-api-key", s.mgmt.PutCodeBuddyCNKeys)
-		mgmt.PATCH("/codebuddy-cn-api-key", s.mgmt.PatchCodeBuddyCNKey)
-		mgmt.DELETE("/codebuddy-cn-api-key", s.mgmt.DeleteCodeBuddyCNKey)
-
-		mgmt.GET("/codebuddy-ai-api-key", s.mgmt.GetCodeBuddyAIKeys)
-		mgmt.PUT("/codebuddy-ai-api-key", s.mgmt.PutCodeBuddyAIKeys)
-		mgmt.PATCH("/codebuddy-ai-api-key", s.mgmt.PatchCodeBuddyAIKey)
-		mgmt.DELETE("/codebuddy-ai-api-key", s.mgmt.DeleteCodeBuddyAIKey)
-		mgmt.GET("/cline-api-key", s.mgmt.GetClineKeys)
-		mgmt.PUT("/cline-api-key", s.mgmt.PutClineKeys)
-		mgmt.PATCH("/cline-api-key", s.mgmt.PatchClineKey)
-		mgmt.DELETE("/cline-api-key", s.mgmt.DeleteClineKey)
-		mgmt.GET("/qoder-cn-api-key", s.mgmt.GetQoderCNKeys)
-		mgmt.PUT("/qoder-cn-api-key", s.mgmt.PutQoderCNKeys)
-		mgmt.PATCH("/qoder-cn-api-key", s.mgmt.PatchQoderCNKey)
-		mgmt.DELETE("/qoder-cn-api-key", s.mgmt.DeleteQoderCNKey)
-		mgmt.GET("/qoder-ai-api-key", s.mgmt.GetQoderAIKeys)
-		mgmt.PUT("/qoder-ai-api-key", s.mgmt.PutQoderAIKeys)
-		mgmt.PATCH("/qoder-ai-api-key", s.mgmt.PatchQoderAIKey)
-		mgmt.DELETE("/qoder-ai-api-key", s.mgmt.DeleteQoderAIKey)
-		mgmt.GET("/codearts-api-key", s.mgmt.GetCodeArtsKeys)
-		mgmt.PUT("/codearts-api-key", s.mgmt.PutCodeArtsKeys)
-		mgmt.PATCH("/codearts-api-key", s.mgmt.PatchCodeArtsKey)
-		mgmt.DELETE("/codearts-api-key", s.mgmt.DeleteCodeArtsKey)
-		mgmt.GET("/xiaohuanxiong-api-key", s.mgmt.GetXiaohuanxiongKeys)
-		mgmt.PUT("/xiaohuanxiong-api-key", s.mgmt.PutXiaohuanxiongKeys)
-		mgmt.PATCH("/xiaohuanxiong-api-key", s.mgmt.PatchXiaohuanxiongKey)
-		mgmt.DELETE("/xiaohuanxiong-api-key", s.mgmt.DeleteXiaohuanxiongKey)
-		mgmt.GET("/meta-api-key", s.mgmt.GetMetaKeys)
-		mgmt.PUT("/meta-api-key", s.mgmt.PutMetaKeys)
-		mgmt.PATCH("/meta-api-key", s.mgmt.PatchMetaKey)
-		mgmt.DELETE("/meta-api-key", s.mgmt.DeleteMetaKey)
-
-		mgmt.GET("/openai-compatibility", s.mgmt.GetOpenAICompat)
-		mgmt.PUT("/openai-compatibility", s.mgmt.PutOpenAICompat)
-		mgmt.PATCH("/openai-compatibility", s.mgmt.PatchOpenAICompat)
-		mgmt.DELETE("/openai-compatibility", s.mgmt.DeleteOpenAICompat)
-
-		mgmt.GET("/vertex-api-key", s.mgmt.GetVertexCompatKeys)
-		mgmt.PUT("/vertex-api-key", s.mgmt.PutVertexCompatKeys)
-		mgmt.PATCH("/vertex-api-key", s.mgmt.PatchVertexCompatKey)
-		mgmt.DELETE("/vertex-api-key", s.mgmt.DeleteVertexCompatKey)
-
-		mgmt.GET("/provider-models", s.mgmt.GetProviderModels)
-		mgmt.GET("/provider-models/:provider", s.mgmt.GetProviderModel)
-		mgmt.PUT("/provider-models/:provider", s.mgmt.PutProviderModel)
-		mgmt.DELETE("/provider-models/:provider", s.mgmt.DeleteProviderModel)
-
-		mgmt.GET("/oauth-excluded-models", s.mgmt.GetOAuthExcludedModels)
-		mgmt.PUT("/oauth-excluded-models", s.mgmt.PutOAuthExcludedModels)
-		mgmt.PATCH("/oauth-excluded-models", s.mgmt.PatchOAuthExcludedModels)
-		mgmt.DELETE("/oauth-excluded-models", s.mgmt.DeleteOAuthExcludedModels)
-
-		mgmt.GET("/oauth-model-alias", s.mgmt.GetOAuthModelAlias)
-		mgmt.PUT("/oauth-model-alias", s.mgmt.PutOAuthModelAlias)
-		mgmt.PATCH("/oauth-model-alias", s.mgmt.PatchOAuthModelAlias)
-		mgmt.DELETE("/oauth-model-alias", s.mgmt.DeleteOAuthModelAlias)
-
-		mgmt.GET("/oauth-request-scoped-errors", s.mgmt.GetOAuthRequestScopedErrors)
-		mgmt.PUT("/oauth-request-scoped-errors", s.mgmt.PutOAuthRequestScopedErrors)
-		mgmt.PATCH("/oauth-request-scoped-errors", s.mgmt.PatchOAuthRequestScopedErrors)
-		mgmt.DELETE("/oauth-request-scoped-errors", s.mgmt.DeleteOAuthRequestScopedErrors)
-
-		mgmt.GET("/auth-files", s.mgmt.ListAuthFiles)
-		mgmt.GET("/auth-files/models", s.mgmt.GetAuthFileModels)
-		mgmt.GET("/model-definitions/:channel", s.mgmt.GetStaticModelDefinitions)
-		mgmt.GET("/auth-files/download", s.mgmt.DownloadAuthFile)
-		mgmt.POST("/auth-files", s.mgmt.UploadAuthFile)
-		mgmt.DELETE("/auth-files", s.mgmt.DeleteAuthFile)
-		mgmt.PATCH("/auth-files/status", s.mgmt.PatchAuthFileStatus)
-		mgmt.PATCH("/auth-files/fields", s.mgmt.PatchAuthFileFields)
-		mgmt.POST("/auth-files/refresh", s.mgmt.RefreshAuthFiles)
-		mgmt.POST("/vertex/import", s.mgmt.ImportVertexCredential)
-
-		mgmt.GET("/anthropic-auth-url", s.mgmt.RequestAnthropicToken)
-		mgmt.GET("/codex-auth-url", s.mgmt.RequestCodexToken)
-		mgmt.GET("/antigravity-auth-url", s.mgmt.RequestAntigravityToken)
-		mgmt.GET("/kimi-auth-url", s.mgmt.RequestKimiToken)
-		mgmt.GET("/codebuddy-cn-auth-url", s.mgmt.RequestCodeBuddyCNToken)
-		mgmt.GET("/codebuddy-ai-auth-url", s.mgmt.RequestCodeBuddyAIToken)
-		mgmt.GET("/minimax-auth-url", s.mgmt.RequestMinimaxToken)
-		mgmt.GET("/minimax-cn-auth-url", s.mgmt.RequestMinimaxCNToken)
-		mgmt.GET("/qoder-cn-auth-url", s.mgmt.RequestQoderCNToken)
-		mgmt.GET("/qoder-ai-auth-url", s.mgmt.RequestQoderAIToken)
-		mgmt.GET("/kimi-ai-auth-url", s.mgmt.RequestKimiAIToken)
-		mgmt.GET("/xai-auth-url", s.mgmt.RequestXAIToken)
-		mgmt.POST("/web-login/qwen-web", s.mgmt.LoginQwenWeb)
-		mgmt.GET("/trae-auth-url", s.mgmt.RequestTraeToken)
-		mgmt.POST("/trae-auth-callback", s.mgmt.PostTraeAuthCallback)
-		mgmt.GET("/cline-auth-url", s.mgmt.RequestClineToken)
-		mgmt.POST("/cline-auth-callback", s.mgmt.PostClineAuthCallback)
-		mgmt.GET("/floatboat-auth-url", s.mgmt.RequestFloatboatToken)
-		mgmt.POST("/floatboat-auth-callback", s.mgmt.PostFloatboatAuthCallback)
-		mgmt.GET("/floatboat-quota", s.mgmt.GetFloatboatQuota)
-		mgmt.GET("/lobsterai-server-auth-url", s.mgmt.RequestLobsteraiServerToken)
-		mgmt.POST("/loomy-sms-code", s.mgmt.RequestLoomySMSCode)
-		mgmt.POST("/loomy-login", s.mgmt.PostLoomyLogin)
-		mgmt.GET("/loomy-quota", s.mgmt.GetLoomyQuota)
-		mgmt.GET("/airjelly-quota", s.mgmt.GetAirJellyQuota)
-		mgmt.POST("/airjelly/oauth/start", s.mgmt.StartAirJellyOAuth)
-		mgmt.POST("/airjelly/oauth/complete", s.mgmt.CompleteAirJellyOAuth)
-		mgmt.POST("/airjelly/login", s.mgmt.LoginAirJellyPassword)
-		mgmt.POST("/airjelly/signup", s.mgmt.SignUpAirJelly)
-		mgmt.POST("/airjelly/signup/verify", s.mgmt.VerifyAirJellySignUp)
-		mgmt.POST("/airjelly/signup/resend", s.mgmt.ResendAirJellySignUpCode)
-		mgmt.POST("/lobsterai-server-auth-callback", s.mgmt.PostLobsteraiServerAuthCallback)
-		mgmt.GET("/lobsterai-server-quota", s.mgmt.GetLobsteraiServerQuota)
-		mgmt.GET("/devin-auth-url", s.mgmt.RequestDevinToken)
-		mgmt.GET("/xiaohuanxiong-auth-url", s.mgmt.RequestXiaohuanxiongToken)
-		mgmt.POST("/xiaohuanxiong-auth-callback", s.mgmt.PostXiaohuanxiongAuthCallback)
-		mgmt.GET("/codearts-auth-url", s.mgmt.RequestCodeArtsToken)
-		mgmt.POST("/codearts-auth-callback", s.mgmt.PostCodeArtsAuthCallback)
-		mgmt.GET("/codearts-quota", s.mgmt.GetCodeArtsQuota)
-		mgmt.GET("/qoder-cn-quota", s.mgmt.GetQoderCNQuota)
-		mgmt.GET("/qoder-ai-quota", s.mgmt.GetQoderCNQuota)
-		mgmt.GET("/minimax-quota", s.mgmt.GetMinimaxQuota)
-		mgmt.GET("/meta-auth-url", s.mgmt.RequestMetaToken)
-		mgmt.GET("/get-auth-status", s.mgmt.GetAuthStatus)
-		mgmt.DELETE("/oauth-session", s.mgmt.CancelAuthSession)
 	}
 	if s.pluginHost != nil {
-		s.pluginHost.UpdateReservedManagementRoutes(s.registeredManagementRouteKeys())
+		s.pluginHost.UpdateReservedManagementRoutes(s.reservedManagementRouteKeys())
 	}
 }
 
@@ -305,7 +78,7 @@ func (s *Server) refreshPluginManagementRoutes() {
 	if s == nil || s.pluginHost == nil || s.engine == nil {
 		return
 	}
-	s.pluginHost.RegisterManagementRoutes(context.Background(), s.registeredManagementRouteKeys())
+	s.pluginHost.RegisterManagementRoutes(context.Background(), s.reservedManagementRouteKeys())
 }
 
 // RefreshPluginManagementRoutes rebuilds plugin-owned Management API routes.
@@ -313,8 +86,65 @@ func (s *Server) RefreshPluginManagementRoutes() {
 	s.refreshPluginManagementRoutes()
 }
 
-func (s *Server) registeredManagementRouteKeys() map[string]struct{} {
-	out := make(map[string]struct{})
+// Keep retired method/path pairs reserved so old clients cannot send management
+// requests to a plugin that happens to declare the same route.
+var retiredManagementRoutes = func() map[string]struct{} {
+	routes := make(map[string]struct{})
+	reserve := func(methods, paths []string) {
+		for _, method := range methods {
+			for _, path := range paths {
+				routes[method+" /v0/management/"+path] = struct{}{}
+			}
+		}
+	}
+	reserve([]string{"GET", "PUT", "PATCH"}, []string{
+		"debug", "logging-to-file", "logs-max-total-size-mb", "error-logs-max-files", "usage-statistics-enabled",
+		"quota-exceeded/switch-project", "quota-exceeded/switch-preview-model", "request-log", "ws-auth",
+		"request-retry", "max-retry-credentials", "max-retry-interval", "force-model-prefix", "routing/strategy",
+	})
+	reserve([]string{"GET", "PUT", "PATCH", "DELETE"}, []string{
+		"proxy-url", "api-keys", "gemini-api-key", "interactions-api-key", "claude-api-key", "codex-api-key",
+		"xai-api-key", "meta-api-key", "openai-compatibility", "vertex-api-key", "oauth-excluded-models",
+		"oauth-model-alias", "oauth-request-scoped-errors",
+	})
+	reserve([]string{"GET"}, []string{
+		"config", "config.yaml", "latest-version", "quota/providers", "api-key-usage", "usage-queue",
+		"logs", "request-error-logs", "request-error-logs/:name", "request-log-by-id/:id", "auth-files",
+		"auth-files/models", "model-definitions/:channel", "auth-files/download", "oauth-callback",
+		"anthropic-auth-url", "codex-auth-url", "antigravity-auth-url", "kimi-auth-url", "kimi-ai-auth-url",
+		"xai-auth-url", "devin-auth-url", "meta-auth-url", "get-auth-status",
+	})
+	reserve([]string{"POST"}, []string{
+		"api-call", "reset-quota", "quota/fetch", "quota/reset", "auth-files", "auth-files/refresh",
+		"vertex/import", "oauth-callback",
+	})
+	// Reserve the fork's former routes too, including credential submissions.
+	reserve([]string{"GET", "PUT", "PATCH", "DELETE"}, []string{
+		"codebuddy-cn-api-key", "codebuddy-ai-api-key", "cline-api-key", "qoder-cn-api-key",
+		"qoder-ai-api-key", "codearts-api-key", "xiaohuanxiong-api-key",
+	})
+	reserve([]string{"GET", "PUT", "DELETE"}, []string{"provider-models/:provider"})
+	reserve([]string{"GET"}, []string{
+		"provider-models", "codebuddy-cn-auth-url", "codebuddy-ai-auth-url", "minimax-auth-url",
+		"minimax-cn-auth-url", "qoder-cn-auth-url", "qoder-ai-auth-url", "trae-auth-url", "cline-auth-url",
+		"floatboat-auth-url", "lobsterai-server-auth-url", "xiaohuanxiong-auth-url", "codearts-auth-url",
+		"floatboat-quota", "loomy-quota", "airjelly-quota", "lobsterai-server-quota", "codearts-quota",
+		"qoder-cn-quota", "qoder-ai-quota", "minimax-quota",
+	})
+	reserve([]string{"POST"}, []string{
+		"web-login/qwen-web", "trae-auth-callback", "cline-auth-callback", "floatboat-auth-callback",
+		"loomy-sms-code", "loomy-login", "airjelly/oauth/start", "airjelly/oauth/complete", "airjelly/login",
+		"airjelly/signup", "airjelly/signup/verify", "airjelly/signup/resend", "lobsterai-server-auth-callback",
+		"xiaohuanxiong-auth-callback", "codearts-auth-callback",
+	})
+	reserve([]string{"PUT"}, []string{"config.yaml"})
+	reserve([]string{"PATCH"}, []string{"auth-files/status", "auth-files/fields"})
+	reserve([]string{"DELETE"}, []string{"logs", "auth-files", "oauth-session"})
+	return routes
+}()
+
+func (s *Server) reservedManagementRouteKeys() map[string]struct{} {
+	out := maps.Clone(retiredManagementRoutes)
 	if s == nil || s.engine == nil {
 		return out
 	}
@@ -348,7 +178,8 @@ func (s *Server) pluginManagementNoRoute(c *gin.Context) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}
-	if s.pluginHost == nil || s.mgmt == nil {
+	// Return 404 for retired routes before requesting a management key.
+	if s.pluginHost == nil || s.mgmt == nil || pluginhost.IsReservedManagementRoute(retiredManagementRoutes, c.Request.Method, path) {
 		c.AbortWithStatus(http.StatusNotFound)
 		return
 	}

@@ -10,7 +10,7 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-// registerManagementV8Routes defines the v8 contract independently of v0.
+// registerManagementV8Routes registers the built-in management API.
 // Configuration paths mirror the v8 YAML tree; operational routes use its groups.
 func (s *Server) registerManagementV8Routes() {
 	const prefix = "/v8/management"
@@ -34,8 +34,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/automation/checkin/providers", s.mgmt.GetAutoCheckinProviders)
 	v8.GET("/automation/checkin/status", s.mgmt.GetAutoCheckinStatus)
 
-	// Operator-authored scheduled HTTP requests. The panel addresses the v8
-	// contract exclusively, so these must exist here and not only under v0.
+	// Operator-authored scheduled HTTP requests.
 	v8.GET("/automation/schedule/status", s.mgmt.GetScheduleStatus)
 	v8.GET("/automation/schedule/groups", s.mgmt.ListScheduleGroups)
 	v8.POST("/automation/schedule/groups", s.mgmt.CreateScheduleGroup)
@@ -65,15 +64,13 @@ func (s *Server) registerManagementV8Routes() {
 	v8.POST("/routing/model-definitions/refresh", s.mgmt.RefreshModelDefinitions)
 	v8.POST("/models/refresh", s.mgmt.RefreshModelDefinitions)
 
-	// Provider model management. The management panel addresses the v8 contract
-	// exclusively, so these must exist here and not only under v0.
+	// Provider model management.
 	v8.GET("/provider-models", s.mgmt.GetProviderModels)
 	v8.GET("/provider-models/:provider", s.mgmt.GetProviderModel)
 	v8.PUT("/provider-models/:provider", s.mgmt.PutProviderModel)
 	v8.DELETE("/provider-models/:provider", s.mgmt.DeleteProviderModel)
 
-	// Per-provider quota reads. Same reasoning as above: the v8 contract serves
-	// the panel, so each provider route is registered here as well as under v0.
+	// Per-provider quota reads and account operations.
 	v8.GET("/floatboat-quota", s.mgmt.GetFloatboatQuota)
 	v8.GET("/xiaohuanxiong-quota", s.mgmt.GetXiaohuanxiongQuota)
 	v8.GET("/lobsterai-server-quota", s.mgmt.GetLobsteraiServerQuota)
@@ -114,9 +111,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/credentials/siwc/status", s.mgmt.GetSIWCStatus)
 	v8.GET("/oauth/status", s.mgmt.GetAuthStatus)
 	v8.DELETE("/oauth/session", s.mgmt.CancelAuthSession)
-	// Providers that paste a loopback or deep-link callback back to the proxy need
-	// their dedicated callback endpoint here, not only under v0: the panel
-	// addresses the v8 contract exclusively.
+	// Provider-specific loopback and deep-link callbacks pasted into the panel.
 	v8.POST("/trae-auth-callback", s.mgmt.PostTraeAuthCallback)
 	v8.POST("/cline-auth-callback", s.mgmt.PostClineAuthCallback)
 	v8.POST("/xiaohuanxiong-auth-callback", s.mgmt.PostXiaohuanxiongAuthCallback)
@@ -147,6 +142,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/plugins/:id/quota", s.mgmt.GetPluginQuota)
 	v8.POST("/plugins/:id/quota", s.mgmt.FetchPluginQuota)
 	v8.DELETE("/plugins/:id/quota", s.mgmt.ResetPluginQuota)
+	v8.POST("/plugins/:id/models/refresh", s.mgmt.RefreshPluginModels)
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead} {
 		v8.Handle(method, "/plugin-routes/:id/*subpath", s.mgmt.InvokePluginManagementRoute)
 	}

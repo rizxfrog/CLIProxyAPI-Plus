@@ -2,6 +2,9 @@
 
 **English** | [简体中文](README_CN.md) | [日本語](README_JA.md)
 
+> [!WARNING]
+> CLIProxyAPI retired the built-in `/v0/management` endpoints on **January 1, 2027 at 00:00 UTC**. Use [`/v8/management`](docs/management-api-v8.md) for built-in operations. Plugin management and resource paths remain available.
+
 A local proxy service that unifies your CLI subscription accounts (Codex / Claude / Gemini / Grok / Kimi, etc.) into OpenAI / Gemini / Claude compatible API endpoints, with multi-account round-robin load balancing.
 
 Management frontend repository: [Cli-Proxy-API-Management-Center](https://github.com/rizxfrog/Cli-Proxy-API-Management-Center) (a web management panel that talks to this service's Management API).
@@ -138,7 +141,7 @@ Management frontend repository: **[Cli-Proxy-API-Management-Center](https://gith
 
 - The panel's static assets are downloaded automatically from that repository's releases (`remote-management.disable-control-panel` disables this).
 - The `remote-management.panel-github-repository` option specifies the source repository for the panel.
-- All management endpoints live under `/v0/management/*` and require the `remote-management.secret-key`.
+- Use the [v8 Management API](docs/management-api-v8.md) for built-in operations.
 
 ## License
 
