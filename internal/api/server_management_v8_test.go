@@ -287,6 +287,7 @@ func TestManagementV8IndependentContract(t *testing.T) {
 		"GET /v8/management/provider-models", "GET /v8/management/provider-models/:provider",
 		"PUT /v8/management/provider-models/:provider", "DELETE /v8/management/provider-models/:provider",
 		"GET /v8/management/plugins/:id/quota", "POST /v8/management/plugins/:id/quota", "DELETE /v8/management/plugins/:id/quota",
+		"GET /v8/management/plugin-runtimes",
 		"POST /v8/management/plugins/:id/models/refresh",
 		"POST /v8/management/plugins/store/:id/install", "DELETE /v8/management/plugins/:id",
 	} {

@@ -135,6 +135,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.POST("/airjelly/signup/verify", s.mgmt.VerifyAirJellySignUp)
 	v8.POST("/airjelly/signup/resend", s.mgmt.ResendAirJellySignUpCode)
 
+	v8.GET("/plugin-runtimes", s.mgmt.ListPluginRuntimes)
 	v8.GET("/plugins", s.mgmt.ListPlugins)
 	v8.DELETE("/plugins/:id", s.mgmt.DeletePlugin)
 	v8.GET("/plugins/store", s.mgmt.ListPluginStore)

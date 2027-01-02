@@ -188,6 +188,9 @@ func TestBridgeCrashRecovery(t *testing.T) {
 				if attempt != 3 {
 					t.Fatal("early restart fuse")
 				}
+				if status := l.SourceStatus(); status.Ready || status.Reason != "failed" || status.Metrics["restarts"] != 3 {
+					t.Fatalf("failed worker status: %+v", status)
+				}
 				break
 			}
 			if current != nil && current != old {
@@ -197,6 +200,9 @@ func TestBridgeCrashRecovery(t *testing.T) {
 				result, err := l.RegisterModels(t.Context(), pluginapi.ModelRegistrationRequest{})
 				if err != nil || len(result.Models) != 1 || result.Models[0].ID != "static" {
 					t.Fatalf("recovered catalog: %v", err)
+				}
+				if status := l.SourceStatus(); !status.Ready || status.Version == "" || status.Metrics["restarts"] != uint64(attempt+1) || status.Metrics["frames"] == 0 {
+					t.Fatalf("recovered worker status: %+v", status)
 				}
 				break
 			}

@@ -231,6 +231,7 @@ type lease struct {
 	origins                                 []string
 	accounts                                *accountState
 	execution                               *executionApproval
+	streams                                 *streamAuthority
 }
 
 func (g *group) candidatesLocked() []pluginhost.CapabilityCandidate {
@@ -257,6 +258,7 @@ func (g *group) candidatesLocked() []pluginhost.CapabilityCandidate {
 						caps.ModelProvider = l
 						if policy, approved := a.Execution[js]; approved && l.caps.Loader {
 							l.execution = &policy
+							l.streams = g.streamAuthorityLocked(id)
 							caps.Executor = l
 							caps.ExecutorModelScope = pluginapi.ExecutorModelScopeOAuth
 							caps.ExecutorInputFormats = policy.formats()

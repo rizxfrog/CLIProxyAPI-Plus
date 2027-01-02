@@ -97,6 +97,7 @@ func (a *executionAttempt) fetch(ctx context.Context, req pluginapi.HTTPRequest,
 	}
 	business, err := a.prepare(ctx, &req)
 	if err != nil {
+		a.proc.metrics.denied.Add(1)
 		return nil, err
 	}
 	for hop := 0; hop <= 5; hop++ {
@@ -181,7 +182,11 @@ func (a *executionAttempt) attachQueueRelease(req pluginapi.HTTPRequest, resp *h
 		// The task can be released on normal request cancellation, but never
 		// after the deployment grant has been revoked.
 		cleanup := pluginapi.HTTPRequest{Method: http.MethodPost, URL: endpoint + "?modelId=" + url.QueryEscape(a.model), Headers: headers}
-		r, errRelease := pluginhost.OpenSourceHTTP(a.owner.accounts.ctx, a.client, cleanup, false)
+		ctx := a.owner.accounts.ctx
+		if a.owner.streams != nil {
+			ctx = a.owner.streams.ctx
+		}
+		r, errRelease := pluginhost.OpenSourceHTTP(ctx, a.client, cleanup, false)
 		if errRelease != nil {
 			log.Debug("magpie: queue release unavailable")
 			return

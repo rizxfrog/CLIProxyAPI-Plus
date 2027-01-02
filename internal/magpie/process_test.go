@@ -15,6 +15,9 @@ import (
 
 func processBun(t *testing.T) string {
 	t.Helper()
+	if !bunPlatformSupported {
+		t.Skip("unsupported Bun platform")
+	}
 	path, err := exec.LookPath("bun")
 	if err != nil {
 		if os.Getenv("MAGPIE_PACKAGES") != "" {
@@ -149,41 +152,63 @@ func TestProcessRejectsInvalidPackage(t *testing.T) {
 }
 
 func TestProcessStopsDescendants(t *testing.T) {
-	// Hold the output pipe in a grandchild. Killing only the supervisor
-	// would let the grandchild emit a second line instead of closing it.
 	bun := processBun(t)
-	cmd := exec.Command(bun, "--no-install", "--no-env-file", "-e", `
+	for _, mode := range []string{"shutdown", "crash"} {
+		t.Run(mode, func(t *testing.T) {
+			// Hold the output pipe in a grandchild. Killing only the supervisor
+			// would let the grandchild emit a second line instead of closing it.
+			cmd := exec.Command(bun, "--no-install", "--no-env-file", "-e", `
 await Bun.stdin.text()
 const code = 'console.log("ready"); setTimeout(() => console.log("orphan"), 5000)'
 const child = Bun.spawn([process.execPath, '--no-install', '--no-env-file', '-e', code], {stdout:'inherit'})
 await child.exited
 `)
-	cmd.Dir = t.TempDir()
-	cmd.Env = []string{"HOME=" + cmd.Dir, "TMPDIR=" + cmd.Dir, "BUN_INSTALL_AUTO=disable"}
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	kill, err := startGroup(cmd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stop := sync.OnceFunc(kill)
-	defer func() { stop(); _ = cmd.Wait() }()
-	if err := stdin.Close(); err != nil {
-		t.Fatal(err)
-	}
-	scanner := bufio.NewScanner(stdout)
-	if !scanner.Scan() || scanner.Text() != "ready" {
-		t.Fatalf("child failed to start: %v", scanner.Err())
-	}
-	stop()
-	if scanner.Scan() || scanner.Err() != nil {
-		t.Fatalf("descendant outlived group: %q, %v", scanner.Text(), scanner.Err())
+			cmd.Dir = t.TempDir()
+			cmd.Env = []string{"HOME=" + cmd.Dir, "TMPDIR=" + cmd.Dir, "BUN_INSTALL_AUTO=disable"}
+			stdin, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Own the read end: Cmd.Wait closes a StdoutPipe even if a descendant
+			// survived the worker, which would invalidate the crash check.
+			stdout, output, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stdout.Close()
+			cmd.Stdout = output
+			kill, err := startGroup(cmd)
+			_ = output.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop := sync.OnceFunc(kill)
+			defer func() {
+				stop()
+				if cmd.ProcessState == nil {
+					_ = cmd.Wait()
+				}
+			}()
+			if err := stdin.Close(); err != nil {
+				t.Fatal(err)
+			}
+			scanner := bufio.NewScanner(stdout)
+			if !scanner.Scan() || scanner.Text() != "ready" {
+				t.Fatalf("child failed to start: %v", scanner.Err())
+			}
+			if mode == "crash" {
+				if err := cmd.Process.Kill(); err != nil {
+					t.Fatal(err)
+				}
+				if err := cmd.Wait(); err == nil {
+					t.Fatal("worker exited successfully despite crash")
+				}
+			}
+			stop()
+			if scanner.Scan() || scanner.Err() != nil {
+				t.Fatalf("descendant outlived group: %q, %v", scanner.Text(), scanner.Err())
+			}
+		})
 	}
 }
 

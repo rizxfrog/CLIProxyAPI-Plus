@@ -75,9 +75,7 @@ func (h *Handler) RefreshAuthFiles(c *gin.Context) {
 		host := h.pluginHost
 		h.mu.Unlock()
 		quota := authFileQuotaContext{v8: true}
-		if host != nil {
-			quota.pluginIDs = host.QuotaProviderPluginIDs(ctx)
-		}
+		quota.pluginIDs, quota.owners = host.CredentialQuotaPlugins(ctx)
 		c.JSON(http.StatusOK, gin.H{
 			"ok":   true,
 			"auth": h.buildAuthFileEntry(refreshed, quota),

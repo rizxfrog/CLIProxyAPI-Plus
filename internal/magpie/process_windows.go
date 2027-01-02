@@ -1,6 +1,7 @@
 package magpie
 
 import (
+	"errors"
 	"os/exec"
 	"unsafe"
 
@@ -8,6 +9,9 @@ import (
 )
 
 func startGroup(cmd *exec.Cmd) (func(), error) {
+	if !bunPlatformSupported {
+		return nil, errors.New("unsupported Bun platform")
+	}
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, err
@@ -25,10 +29,10 @@ func startGroup(cmd *exec.Cmd) (func(), error) {
 	}
 	// Only the trusted supervisor is running at this point. It cannot load
 	// any package until the parent has acquired the job and sent a request.
-	handle, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(cmd.Process.Pid))
-	if err == nil {
-		err = windows.AssignProcessToJobObject(job, handle)
-		_ = windows.CloseHandle(handle)
+	if errHandle := cmd.Process.WithHandle(func(handle uintptr) {
+		err = windows.AssignProcessToJobObject(job, windows.Handle(handle))
+	}); errHandle != nil {
+		err = errHandle
 	}
 	if err != nil {
 		closeJob()

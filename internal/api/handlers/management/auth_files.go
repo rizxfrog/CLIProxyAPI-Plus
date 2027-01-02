@@ -75,7 +75,9 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 	host := h.pluginHost
 	h.mu.Unlock()
 	quota := authFileQuotaContext{v8: c.GetBool(ConfigV8ContextKey)}
-	if host != nil {
+	if quota.v8 {
+		quota.pluginIDs, quota.owners = host.CredentialQuotaPlugins(c.Request.Context())
+	} else if host != nil {
 		quota.pluginIDs = host.QuotaProviderPluginIDs(c.Request.Context())
 	}
 	auths := h.authManager.List()
@@ -463,6 +465,7 @@ type authFileQuotaContext struct {
 	// pluginIDs maps normalized provider keys to the quota plugin selected for them.
 	// A nil map means no quota plugins are available.
 	pluginIDs map[string]string
+	owners    map[string]string // logical source ID to its one approved provider
 	// v8 hides declarative quota_probe support because v8 only serves plugin quota routes.
 	v8 bool
 }
@@ -673,7 +676,18 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 	if modelQuotas := modelQuotaObservationPayload(auth.Provider, auth.ModelStates); len(modelQuotas) > 0 {
 		entry["model_quotas"] = modelQuotas
 	}
-	if pluginID := quota.pluginIDs[strings.ToLower(strings.TrimSpace(auth.Provider))]; pluginID != "" {
+	pluginID := quota.pluginIDs[strings.ToLower(strings.TrimSpace(auth.Provider))]
+	if quota.v8 && coreauth.IsMagpieAuth(auth) {
+		instance, _ := auth.Metadata["magpie_instance"].(string)
+		if instance != "" {
+			entry["magpie_instance"] = instance
+		}
+		pluginID = ""
+		if instance != "" && quota.owners[instance] == auth.Provider {
+			pluginID = instance
+		}
+	}
+	if pluginID != "" {
 		entry["supports_quota"] = true
 		entry["quota_provider"] = auth.Provider
 		if quota.v8 {

@@ -211,6 +211,7 @@ retain the corresponding business operation's fields.
 | `/deveco-quota?auth_index=<index>` | GET | Query [DevEco](providers/deveco-integration.md) credits or the account's enabled token windows without sending an inference request. |
 | `/floatboat-auth-callback` | POST | Submit a pasted FloatBoat callback URL. |
 | `/web-login/qwen-web` | POST | Acquire and store a Qwen Web browser session. |
+| `/plugin-runtimes` | GET | Report native ABI and Bun support, readiness and approved logical instances. No discovery or plugin invocation. |
 | `/plugins` | GET | List installed plugins (registered entries include runtime `priority`, `fused`, `artifact_sha256`, `runtime_generation`, and active `management_routes`; disabled or fused plugins advertise empty `management_routes`). |
 | `/plugins/<id>` | DELETE | Delete a plugin. |
 | `/plugin-routes/<id>/<subpath>` | GET, POST, PUT, PATCH, DELETE, HEAD | Atomically invoke a plugin-owned management route (`/v0/management/<subpath>`) using a dedicated prefix isolated from core `/v8/management/*`, `/v0/management/*`, and `<provider>-auth-url`; requires `X-CPA-Plugin-Generation` (per-process monotonic positive integer with random startup offset) and accepts optional `X-CPA-Plugin-SHA256` (64-char hex digest, recommended to verify binary identity across restarts). (`OPTIONS` is handled by global CORS preflight.) |
@@ -497,6 +498,23 @@ Existing legacy configuration files are still readable. A successful v8
 configuration write migrates the stored document to the current layout.
 
 ## Plugin compatibility
+
+`GET /plugin-runtimes` returns `runtimes` and `instances`. Each runtime reports
+`runtime`, `supported`, `enabled`, `ready`, `version`, `generation`, `reason`.
+Support is a build capability, not executable discovery. Ready means at least one
+active registration. The native version is the ABI version; Bun reports its live
+version. `X-CPA-SUPPORT-PLUGIN` only describes native support.
+
+Each local Bun row identifies `parent`, logical `id`, `package`, `version`,
+`js_provider`, `provider`, `digest`, `generation`, `enabled`, `ready`, `reason`,
+`capabilities` and `limitations`. Unregistered configuration has no capabilities
+or trusted digest. Optional `process_metrics` are shared by instances in a trust
+group and reset on process restart. Do not sum these counters across instances.
+`GET /plugins` adds `runtime` and, for registered Bun children, `runtime_parent`,
+`runtime_ready`, `capabilities` and `limitations`. Toggle the parent only; do not
+use native OAuth, dynamic-library deletion or native store actions on Bun rows.
+`GET /credentials` identifies account ownership by `magpie_instance`; only use
+`quota_plugin_id` when it matches that owner. Do not infer it from a provider alias.
 
 Locally approved Magpie providers use **v8 only**, under
 `/v8/management/plugins/:id`. Use the logical child ID for a multi-provider

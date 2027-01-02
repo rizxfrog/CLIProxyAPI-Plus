@@ -399,6 +399,23 @@ func TestAuthFilesList_IncludesQuotaSupport(t *testing.T) {
 	}
 }
 
+func TestMagpieCredentialQuotaOwnership(t *testing.T) {
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	a := &coreauth.Auth{ID: "first.json", FileName: "first.json", Provider: "magpie-first", Attributes: map[string]string{"runtime_only": "true"}, Metadata: map[string]any{"magpie_instance": "pair.first", "magpie_revision": "r1"}}
+	q := authFileQuotaContext{v8: true, pluginIDs: map[string]string{"magpie-first": "other-plugin"}, owners: map[string]string{"pair.first": "magpie-second"}}
+	if got := h.buildAuthFileEntry(a, q); got["magpie_instance"] != "pair.first" || got["supports_quota"] == true || got["quota_plugin_id"] != nil {
+		t.Fatal("advertised quota for another provider")
+	}
+	q.owners["pair.first"] = "magpie-first"
+	if got := h.buildAuthFileEntry(a, q); got["supports_quota"] != true || got["quota_plugin_id"] != "pair.first" {
+		t.Fatal("missing exact source owner")
+	}
+	q.v8 = false
+	if got := h.buildAuthFileEntry(a, q); got["magpie_instance"] != nil || got["quota_plugin_id"] != nil {
+		t.Fatal("source fields leaked to legacy list")
+	}
+}
+
 func TestAuthFilesListV8_QuotaPluginIDAndNoQuotaProbe(t *testing.T) {
 	manager := coreauth.NewManager(nil, nil, nil)
 	auths := []*coreauth.Auth{

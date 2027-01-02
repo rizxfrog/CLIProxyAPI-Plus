@@ -236,6 +236,17 @@ func (h *Host) HasQuotaProviderForPlugin(pluginID string) bool {
 // quota plugin that quotaProviderRecord would select for that provider, preserving its two-pass precedence.
 // This allows callers (e.g. ListAuthFiles) to resolve quota plugins with zero per-credential RPCs.
 func (h *Host) QuotaProviderPluginIDs(ctx context.Context) map[string]string {
+	return h.quotaPluginIDs(ctx, nil)
+}
+
+// CredentialQuotaPlugins separates provider aliases from account-bound source
+// owners in one snapshot. A native alias must never capture a source grant.
+func (h *Host) CredentialQuotaPlugins(ctx context.Context) (native, owners map[string]string) {
+	owners = make(map[string]string)
+	return h.quotaPluginIDs(ctx, owners), owners
+}
+
+func (h *Host) quotaPluginIDs(ctx context.Context, owners map[string]string) map[string]string {
 	if h == nil {
 		return nil
 	}
@@ -262,6 +273,12 @@ func (h *Host) QuotaProviderPluginIDs(ctx context.Context) map[string]string {
 		}
 		quotaProvider := record.plugin.Capabilities.QuotaProvider
 		if quotaProvider == nil || h.isPluginFused(record.id) {
+			continue
+		}
+		if owners != nil && record.source != nil {
+			if provider, ok := h.callQuotaIdentifier(record.id, quotaProvider); ok && provider != "" {
+				owners[record.id] = provider
+			}
 			continue
 		}
 		quotaRecords = append(quotaRecords, record)

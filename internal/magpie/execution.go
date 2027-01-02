@@ -105,10 +105,14 @@ func (l *lease) openExecution(ctx context.Context, req pluginapi.ExecutorRequest
 	// Release only once the outer consumer closes the body, not when the
 	// supervisor returns HTTP headers. Revocation cancels blocked child I/O.
 	child, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(l.accounts.ctx, cancel)
+	stop := context.AfterFunc(l.streams.ctx, cancel)
 	release := sync.OnceFunc(func() { stop(); cancel(); g.finishCall() })
 	update := func(callCtx context.Context, grant json.RawMessage) error {
-		return a.update(callCtx, req.AuthID, req.AuthMetadata, e.Auth, grant)
+		errUpdate := a.update(callCtx, req.AuthID, req.AuthMetadata, e.Auth, grant)
+		if errUpdate != nil {
+			a.proc.metrics.rejectedWrites.Add(1)
+		}
+		return errUpdate
 	}
 	resp, err := a.proc.execute(child, l.instance, call, a.fetch, update)
 	if err != nil {
@@ -124,7 +128,7 @@ func (l *lease) openExecution(ctx context.Context, req pluginapi.ExecutorRequest
 		}
 		return nil, coreauth.NewRequestScopedError("magpie: execution unavailable", http.StatusServiceUnavailable)
 	}
-	if child.Err() != nil || l.currentProcess() != a.proc || !a.sent.Load() && resp.StatusCode < 400 {
+	if child.Err() != nil || l.streams.ctx.Err() != nil || !a.sent.Load() && resp.StatusCode < 400 {
 		closeSourceBody(resp.Body)
 		release()
 		return nil, invalidResult("invalid or retired execution")

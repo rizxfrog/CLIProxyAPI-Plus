@@ -89,6 +89,14 @@ func TestMagpieManagementSessions(t *testing.T) {
 	if entry, ok := mgr.GetByID(ojson.Get(result, "auth_id").String()); !ok || entry.Provider != "magpie-zen-free" {
 		t.Fatal("authorized grant not registered")
 	}
+	req := httptest.NewRequest("GET", "/v8/management/credentials", nil)
+	req.RemoteAddr = "127.0.0.1:34567"
+	req.Header.Set("X-Management-Key", "manager")
+	w := httptest.NewRecorder()
+	server.engine.ServeHTTP(w, req)
+	if w.Code != 200 || ojson.Get(w.Body.String(), "files.0.magpie_instance").String() != "js-zen-free" {
+		t.Fatal("missing owner for stored grant")
+	}
 	request("POST", "zen-free/login-sessions", `{}`, "manager", 409)
 	request("POST", "zen-free/import", `{"texts":["secret-input"]}`, "manager", 400)
 }

@@ -160,6 +160,10 @@ func TestMagpieQuotaAccountIsolation(t *testing.T) {
 	p.SHA256, p.Accounts, p.Origins = packageDigest(t, dir), true, []string{srv.URL}
 	a, _, _ := accountFixture(t, &policy{PackageRoot: root, Executable: processBun(t), Instances: map[string]approval{"meter": p}})
 	a.host.SetAuthManager(a.manager)
+	nativeIDs, owners := a.host.CredentialQuotaPlugins(ctx)
+	if nativeIDs["meter"] != "" || nativeIDs["magpie-meter"] != "" || owners["meter"] != "magpie-meter" {
+		t.Fatalf("quota aliases escaped owner: %v %v", nativeIDs, owners)
+	}
 	desc, handled, err := a.host.DescribeQuota(ctx, "meter")
 	if !handled || err != nil || desc.SupportsReset || len(desc.SupportedProviders) != 1 || desc.SupportedProviders[0] != "magpie-meter" {
 		t.Fatalf("description: %+v %v", desc, err)

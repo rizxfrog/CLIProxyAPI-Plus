@@ -85,7 +85,7 @@ type packageScan struct {
 
 func verifyPackage(root, name, dest string, a approval) error {
 	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() {
+	if err != nil || info.Mode().Type() != os.ModeDir {
 		return errors.New("invalid package root")
 	}
 	src, err := os.OpenRoot(root)
@@ -121,7 +121,7 @@ func (s *packageScan) visit(name, rel string, depth int) error {
 	if err != nil {
 		return err
 	}
-	if !before.IsDir() && (depth == 0 || !regularSource(before)) {
+	if before.Mode().Type() != os.ModeDir && (depth == 0 || !before.Mode().IsRegular()) {
 		return errors.New("invalid package entry type")
 	}
 	if s.dest == "" && before.Mode().Perm()&0222 != 0 && (runtime.GOOS != "windows" || !before.IsDir()) {
@@ -135,6 +135,9 @@ func (s *packageScan) visit(name, rel string, depth int) error {
 	opened, err := f.Stat()
 	if err != nil || !sameSource(before, opened) {
 		return errors.New("package entry changed during open")
+	}
+	if !validPackageEntry(f, opened) {
+		return errors.New("invalid package link or reparse point")
 	}
 	if opened.IsDir() {
 		err = s.directory(f, name, rel, depth)

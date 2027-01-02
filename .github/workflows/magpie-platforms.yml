@@ -1,0 +1,114 @@
+name: Magpie platforms
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/magpie-platforms.yml'
+      - '.github/workflows/release.yaml'
+      - 'go.mod'
+      - 'go.sum'
+      - 'cmd/server/**'
+      - 'internal/api/**'
+      - 'internal/config/**'
+      - 'internal/magpie/**'
+      - 'internal/pluginhost/**'
+      - 'sdk/auth/**'
+      - 'sdk/cliproxy/**'
+      - 'sdk/pluginapi/**'
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    name: ${{ matrix.runner }} / CGO=${{ matrix.cgo }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-15, windows-latest]
+        cgo: ['0', '1']
+        include:
+          - runner: ubuntu-24.04-arm
+            cgo: '0'
+          - runner: ubuntu-24.04-arm
+            cgo: '1'
+          - runner: macos-15-intel
+            cgo: '1'
+    env:
+      CGO_ENABLED: ${{ matrix.cgo }}
+      MAGPIE_BUN_VERSION: '1.4.5'
+      BUN_INSTALL_AUTO: disable
+      MAGPIE_PACKAGES: ''
+      MAGPIE_HOST: ''
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.MAGPIE_BUN_VERSION }}
+      - name: Build server and check toolchain
+        run: |
+          set -euo pipefail
+          go env GOOS GOARCH CGO_ENABLED
+          test "$(bun --version | tr -d '\r')" = "$MAGPIE_BUN_VERSION"
+          go build -o server-smoke.exe ./cmd/server
+      - name: Exercise embedded supervisor and local loopback providers
+        run: |
+          set -euo pipefail
+          # Go reports success for a missing -run selector or a skipped test.
+          # Require a PASS per named case and reject skipped subtests, too.
+          log=$(mktemp)
+          trap 'rm -f "$log"' EXIT
+          smoke() {
+            local pkg=$1 test_name
+            shift
+            local IFS='|'
+            go test -count=1 -v -timeout=2m -run "^($*)$" "$pkg" | tee "$log"
+            if grep -q '^[[:space:]]*--- SKIP:' "$log"; then
+              echo '::error::A required Magpie case was skipped'
+              exit 1
+            fi
+            for test_name in "$@"; do
+              if ! grep -q "^--- PASS: $test_name " "$log"; then
+                echo "::error::Missing passing result for $test_name"
+                exit 1
+              fi
+            done
+          }
+          cases=(
+            TestBunDistribution TestBunVersionGate TestLoadPolicy
+            TestSnapshotPinsApprovedBytes TestSnapshotRejectsModifiedCopy
+            TestSnapshotRejectsUnsafePackages TestSnapshotRejectsHardLinks
+            TestProcessDiscovery TestProcessRejectsInvalidPackage TestProcessStopsDescendants
+            TestBridgeGroupLifecycle TestBridgeCrashRecovery TestBridgeRevocationBeforeRestart
+            TestMagpieAccountEnrollmentRestartRotation TestMagpieQuotaAccountIsolation
+            TestExecutionIPCBunBinaryRoundTrip TestExecutionIPCBunCancellationAndCrash
+            TestMagpieCapacityRecovery TestExecutionIPCRejectsInvalidFrames
+          )
+          if [[ $RUNNER_OS == Windows ]]; then
+            cases+=(TestSnapshotRejectsDirectoryJunction)
+          fi
+          smoke ./internal/magpie "${cases[@]}"
+          smoke ./sdk/cliproxy TestMagpieExecutionPublicProtocols TestMagpieRollbackApprovedArtifact TestMagpieRollbackInFlight
+          smoke ./internal/api TestManagementResponseExposesPluginSupportHeaderForCORS TestMagpieRuntimeVisibility
+          # Keep Bun installed and the policy valid: the build tag itself must veto loading.
+          GOFLAGS=-tags=cpa_no_bun smoke ./internal/magpie TestNoBunDistribution
+          GOFLAGS=-tags=cpa_no_bun smoke ./internal/api TestMagpieRuntimeVisibility
+      - name: Build no-plugin Linux distribution
+        if: runner.os == 'Linux' && matrix.cgo == '0'
+        run: go build -tags cpa_no_bun -o server-no-plugin ./cmd/server
+      - name: Cross-build additional release targets (compile only)
+        if: matrix.runner == 'ubuntu-latest' && matrix.cgo == '0'
+        run: |
+          GOOS=windows GOARCH=arm64 go build -o server-arm64.exe ./cmd/server
+          GOOS=freebsd GOARCH=arm64 go build -tags cpa_no_bun -o server-freebsd ./cmd/server

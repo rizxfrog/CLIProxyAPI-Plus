@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/MoeForge/moego/base64"
 	"github.com/MoeForge/moego/json"
@@ -186,14 +187,35 @@ func (p *process) execute(ctx context.Context, instance string, request executio
 	return &http.Response{StatusCode: h.Status, Header: h.Headers, Body: x, ContentLength: -1}, nil
 }
 
+// Avoid the clock on the normal fast path. Only charge stalls seen by a
+// Go sender, not idle upstream reads or time waiting for a response head.
+func (x *executionCall) waitCredit(ctx context.Context, pipe *executionPipe) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-pipe.permits:
+		return true
+	default:
+	}
+	start := time.Now()
+	defer func() { x.p.metrics.creditNanos.Add(uint64(time.Since(start))) }()
+	select {
+	case <-ctx.Done():
+	case <-x.done:
+	case <-pipe.permits:
+		return true
+	}
+	return false
+}
+
 func (x *executionCall) start(body []byte) (*executionHead, error) {
 	for len(body) != 0 {
-		select {
-		case <-x.ctx.Done():
-			return nil, x.ctx.Err()
-		case <-x.done:
+		if !x.waitCredit(x.ctx, &x.pipe) {
+			if err := x.ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, x.terminal
-		case <-x.pipe.permits:
 		}
 		n := min(len(body), executionChunk)
 		if err := x.send(x.ctx, "upload", executionPacket{Data: body[:n]}); err != nil {

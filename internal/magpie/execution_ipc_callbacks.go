@@ -86,6 +86,7 @@ func (x *executionCall) openChild(r controlReply) ([]byte, bool) {
 	}
 	budget := x.p.streams.callbacks
 	if !budget.TryAcquire(cost) {
+		x.p.metrics.denied.Add(1)
 		return x.encode("error", executionPacket{Seq: r.Seq, Error: code}), true
 	}
 	ctx, cancel := context.WithCancel(x.ctx)
@@ -95,7 +96,9 @@ func (x *executionCall) openChild(r controlReply) ([]byte, bool) {
 		c.pipe, c.remaining = &p, *r.Size
 	}
 	x.children[r.Seq] = c
+	x.p.metrics.callbacks.Add(1)
 	go func() {
+		defer x.p.metrics.callbacks.Add(-1)
 		defer budget.Release(cost)
 		if ctx.Err() != nil {
 			return
@@ -165,10 +168,8 @@ func (x *executionCall) download(ctx context.Context, r controlReply, p *executi
 	}
 	buf := make([]byte, executionChunk)
 	for {
-		select {
-		case <-ctx.Done():
+		if !x.waitCredit(ctx, p) {
 			return "network"
-		case <-p.permits:
 		}
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 && x.send(ctx, "chunk", executionPacket{Seq: r.Seq, Data: buf[:n]}) != nil {

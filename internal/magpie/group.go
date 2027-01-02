@@ -33,6 +33,7 @@ type group struct {
 	inflight int
 	failed   bool
 	changed  chan struct{}
+	restarts uint64
 }
 
 type packageMetadata struct{ author, repository string }
@@ -157,6 +158,9 @@ func (g *group) cleanup() {
 func (g *group) setProcess(p *process, failed bool) {
 	g.bridge.mu.Lock()
 	g.proc, g.failed = p, failed
+	if p != nil {
+		g.restarts++
+	}
 	close(g.changed)
 	g.changed = make(chan struct{})
 	g.bridge.mu.Unlock()
@@ -178,6 +182,12 @@ func (g *group) supervise() {
 			case <-p.done:
 			}
 			g.setProcess(nil, false)
+			g.bridge.mu.Lock()
+			retired := len(g.leases) == 0
+			g.bridge.mu.Unlock()
+			if retired {
+				return
+			}
 			if time.Since(started) >= time.Minute {
 				failures = 0
 				delay = 100 * time.Millisecond
@@ -230,6 +240,28 @@ func (p groupPlan) stillApproved(policy *policy) bool {
 	return current.permits(p)
 }
 
+// A replacement with unchanged deployment authority can drain responses
+// already in flight. Only the cancellation signal crosses generations; login
+// state, new outbound requests and writeback remain bound to the live lease.
+// Count published or prepared leases, not calls: rejecting a candidate must
+// not accidentally revoke its predecessor or leave an orphaned generation.
+type streamAuthority struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	holders int // under bridge.mu
+}
+
+func (g *group) streamAuthorityLocked(id string) *streamAuthority {
+	for previous := range g.bridge.groups {
+		if old := previous.leases[id]; old != nil && old.streams != nil && previous != g && g.plan.permits(previous.plan) {
+			old.streams.holders++
+			return old.streams
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	return &streamAuthority{ctx: ctx, cancel: cancel, holders: 1}
+}
+
 func (l *lease) release() {
 	g := l.group
 	g.bridge.mu.Lock()
@@ -238,6 +270,12 @@ func (l *lease) release() {
 		return
 	}
 	delete(g.leases, l.id)
+	if l.streams != nil {
+		l.streams.holders--
+		if l.streams.holders == 0 {
+			l.streams.cancel()
+		}
+	}
 	g.drainLocked()
 	if l.accounts != nil {
 		l.accounts.cancel()

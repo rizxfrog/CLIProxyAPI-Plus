@@ -1,4 +1,4 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package magpie
 
@@ -6,6 +6,5 @@ import "os"
 
 const sourceFlags = os.O_RDONLY
 
-func regularSource(info os.FileInfo) bool {
-	return info.Mode().IsRegular()
-}
+// There is no trusted snapshot implementation on these platforms.
+func validPackageEntry(*os.File, os.FileInfo) bool { return false }

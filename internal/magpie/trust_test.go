@@ -165,6 +165,16 @@ func TestSnapshotRejectsModifiedCopy(t *testing.T) {
 	}
 }
 
+func TestSnapshotRejectsHardLinks(t *testing.T) {
+	root, work, a := snapshotFixture(t)
+	if err := os.Link(filepath.Join(root, a.Package, "lib.mjs"), filepath.Join(root, "outside")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := snapshot(root, work, a); err == nil {
+		t.Fatal("accepted a hard link with approved bytes outside the package")
+	}
+}
+
 func TestSnapshotRejectsUnsafePackages(t *testing.T) {
 	root, work, a := snapshotFixture(t)
 	for _, change := range []func(*approval){

@@ -36,6 +36,11 @@ type pluginListEntry struct {
 	Fused                *bool                          `json:"fused,omitempty"`
 	ArtifactSHA256       string                         `json:"artifact_sha256,omitempty"`
 	RuntimeGeneration    *uint64                        `json:"runtime_generation,omitempty"`
+	Runtime              string                         `json:"runtime,omitempty"`
+	RuntimeParent        string                         `json:"runtime_parent,omitempty"`
+	RuntimeReady         *bool                          `json:"runtime_ready,omitempty"`
+	Capabilities         []string                       `json:"capabilities,omitempty"`
+	Limitations          []string                       `json:"limitations,omitempty"`
 	Enabled              bool                           `json:"enabled"`
 	EffectiveEnabled     bool                           `json:"effective_enabled"`
 	SupportsOAuth        bool                           `json:"supports_oauth"`
@@ -97,6 +102,7 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 
 	h.mu.Lock()
 	pluginsEnabled := h.cfg.Plugins.Enabled
+	bunEnabled := h.cfg.Plugins.Runtimes.Bun.Enabled && !h.cfg.Home.Enabled
 	pluginsDir := normalizedPluginsDir(h.cfg.Plugins.Dir)
 	configs := make(map[string]config.PluginInstanceConfig, len(h.cfg.Plugins.Configs))
 	for id, item := range h.cfg.Plugins.Configs {
@@ -169,6 +175,15 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 			entry.ConfigFields = pluginConfigFields(info.Metadata.ConfigFields)
 			entry.Menus = pluginMenus(info.Menus)
 			entry.Metadata = pluginMetadata(info.Metadata)
+			if s := info.Source; v8Request && s.Runtime == "bun" {
+				entry.Runtime, entry.RuntimeParent = s.Runtime, s.Parent
+				entry.Enabled = pluginInstanceEnabled(configs[s.Parent])
+				ready := s.Ready && !info.Fused
+				entry.RuntimeReady = &ready
+				entry.Capabilities, entry.Limitations = s.Capabilities, s.Limitations
+				// Native OAuth cannot carry the prompt sequence and owner identity.
+				entry.SupportsOAuth, entry.OAuthProvider, entry.OAuthProviders, entry.OAuthProviderEntries = false, "", nil, nil
+			}
 			entries[info.ID] = entry
 		}
 	}
@@ -182,6 +197,15 @@ func (h *Handler) ListPlugins(c *gin.Context) {
 	for _, id := range ids {
 		entry := entries[id]
 		entry.EffectiveEnabled = pluginsEnabled && entry.Enabled && entry.Registered
+		if v8Request {
+			item := configs[id]
+			if item.ExternalRuntime() || entry.Runtime == "bun" {
+				entry.Runtime = "bun"
+				entry.EffectiveEnabled = entry.EffectiveEnabled && bunEnabled && entry.RuntimeReady != nil && *entry.RuntimeReady
+			} else {
+				entry.Runtime = "native"
+			}
+		}
 		if v8Request && entry.ManagementRoutes != nil && !entry.EffectiveEnabled {
 			emptyRoutes := []pluginManagementRouteInfo{}
 			entry.ManagementRoutes = &emptyRoutes

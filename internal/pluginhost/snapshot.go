@@ -35,6 +35,7 @@ type RegisteredPluginInfo struct {
 	Fused                bool
 	ArtifactSHA256       string
 	RuntimeGeneration    uint64
+	Source               SourceStatus
 	Metadata             pluginapi.Metadata
 	SupportsOAuth        bool
 	OAuthProvider        string
@@ -207,6 +208,7 @@ func (h *Host) RegisteredPlugins() []RegisteredPluginInfo {
 			Fused:                fused,
 			ArtifactSHA256:       runtimeMeta.artifactSHA256,
 			RuntimeGeneration:    runtimeMeta.runtimeGeneration,
+			Source:               record.sourceStatus(),
 			Metadata:             clonePluginMetadata(record.meta),
 			SupportsOAuth:        hasOAuth,
 			OAuthProvider:        oauthProvider,

@@ -36,6 +36,8 @@ const (
 var errProcessUnavailable = errors.New("magpie: runtime_unavailable")
 
 type process struct {
+	version string
+	metrics processMetrics
 	cmd     *exec.Cmd
 	kill    func()
 	done    chan struct{}
@@ -213,6 +215,7 @@ func launch(ctx context.Context, executable, work string, specs []packageSpec) (
 	if !compatibleBun(h.Bun) || !h.Static || h.Limit != controlLimit || h.SHA256 != fmt.Sprintf("%x", sha256.Sum256(supervisorScript)) {
 		return nil, nil, errors.New("magpie: incompatible Bun version or supervisor handshake")
 	}
+	p.version = h.Bun
 	loaded := make([]descriptor, 0, len(specs))
 	for i := range specs {
 		res, errLoad := p.call(ctx, "load", specs[i].ID, &specs[i])
@@ -435,12 +438,17 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 			if completed {
 				continue
 			}
+			p.metrics.canceled.Add(1)
 			req := call.request
 			req.Method = "cancel"
 			line, _ = json.Marshal(req)
 			line = append(line, '\n')
 		case res, ok := <-out:
-			if !ok || res.Protocol != controlProtocol {
+			if !ok {
+				return
+			}
+			if res.Protocol != controlProtocol {
+				p.metrics.rejected.Add(1)
 				return
 			}
 			call := pending[res.ID]
@@ -450,6 +458,7 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 				}
 				line, ok = call.execution.inbound(res)
 				if !ok {
+					p.metrics.rejected.Add(1)
 					return
 				}
 				if line == nil {
@@ -459,12 +468,17 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 			}
 			if call == nil && res.executionMethod() {
 				// In-flight chunks and callbacks can race a parent's cancel.
+				if res.Method == "auth.set" {
+					p.metrics.rejectedWrites.Add(1)
+				}
 				if res.ID == "" || res.Instance == "" || !res.validExecutionFrame() {
+					p.metrics.rejected.Add(1)
 					return
 				}
 				continue
 			}
 			if res.Size != nil || res.Redirect != "" || res.Head != nil || res.Data != nil || res.Auth != nil {
+				p.metrics.rejected.Add(1)
 				return
 			}
 			switch res.Method {
@@ -477,6 +491,7 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 			}
 			if res.Method == "fetch" || res.Method == "abort" {
 				if !res.validCallback() {
+					p.metrics.rejected.Add(1)
 					return
 				}
 				if res.Method == "abort" {
@@ -488,14 +503,17 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 				}
 				call.lastSeq = res.Seq
 				if activeFetches == accountFetchLimit || call.client == nil || len(call.origins) == 0 {
+					p.metrics.denied.Add(1)
 					line = fetchError(res, "network")
 					break
 				}
 				activeFetches++
+				p.metrics.callbacks.Add(1)
 				call.beginFetch(res, fetched, p.done)
 				continue
 			}
 			if call == nil || !res.matches(call.request) {
+				p.metrics.rejected.Add(1)
 				return
 			}
 			delete(pending, res.ID)
@@ -506,6 +524,7 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 			// Count callbacks until they have actually returned, even if
 			// their parent ended or the plugin aborted just this fetch.
 			activeFetches--
+			p.metrics.callbacks.Add(-1)
 			call := pending[result.id]
 			if call == nil || !call.endFetch(result.seq) || call.ctx.Err() != nil {
 				continue
@@ -517,6 +536,9 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 		}
 		queue[(first+queued)%len(queue)] = line
 		queued++
+		if uint64(queued) > p.metrics.queuePeak.Load() {
+			p.metrics.queuePeak.Store(uint64(queued))
+		}
 	}
 }
 
@@ -532,6 +554,8 @@ func (p *process) writeFrames(stdin io.Writer, writes <-chan []byte) {
 			watchdog := time.AfterFunc(startupLimit, p.kill)
 			n, err := stdin.Write(line)
 			watchdog.Stop()
+			p.metrics.bytes.Add(uint64(n))
+			p.metrics.frames.Add(1)
 			if err != nil || n != len(line) {
 				return
 			}
@@ -552,10 +576,13 @@ func (p *process) readReplies(stdout io.Reader, out chan<- controlReply) {
 	})
 	for scanner.Scan() {
 		line := scanner.Bytes()
+		p.metrics.frames.Add(1)
+		p.metrics.bytes.Add(uint64(len(line) + 1))
 		var res controlReply
 		decoder := json.NewDecoder(bytes.NewReader(line))
 		decoder.DisallowUnknownFields()
 		if !utf8.Valid(line) || decoder.Decode(&res) != nil || decoder.Decode(new(any)) != io.EOF {
+			p.metrics.rejected.Add(1)
 			return
 		}
 		select {
@@ -563,5 +590,8 @@ func (p *process) readReplies(stdout io.Reader, out chan<- controlReply) {
 		case <-p.done:
 			return
 		}
+	}
+	if scanner.Err() != nil {
+		p.metrics.rejected.Add(1)
 	}
 }
