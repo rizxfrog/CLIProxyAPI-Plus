@@ -1853,13 +1853,11 @@ plugins:
 #       - name: "glm-5.3"                 # upstream config_name
 #         alias: "glm-5.3"
 #
-# Daily checkin note:
-#   The OAuth flow generates a random hex32 device-id. The checkin status endpoint
-#   accepts it, but the checkin claim write endpoint returns code 9074 for it.
-#   Set device-id (and optionally machine-id) to the numeric AHA remote DID
-#   registered by your Trae desktop client, then run a new OAuth login: the login
-#   reuses the configured identity from an unclaimed trae-api-key entry and the
-#   stored auth file can claim rewards normally.
+# Daily check-in uses the account's registered 8-20 digit device ID, not a hex OAuth ID.
+# For a server without a desktop profile, set "checkin_device_id" as a string in
+# the TRAE credential JSON. This does not replace the device used for OAuth.
+# Otherwise a readable local Trae CN / TRAE SOLO CN profile with the same UID
+# takes precedence over the credential's numeric device_id.
 
 # Cline (cline.bot) OpenAI-compatible gateway credentials.
 #

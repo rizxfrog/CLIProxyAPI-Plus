@@ -22,6 +22,7 @@ const (
 
 // Result contains only safe diagnostics, never upstream response bodies or secrets.
 type Result struct {
+	Credit  int
 	Outcome string
 	Message string
 	Warning string
@@ -51,6 +52,7 @@ type Capability struct {
 
 // AccountStatus is the public, in-memory status for one credential and business day.
 type AccountStatus struct {
+	Credit      int    `json:"credit,omitempty"`
 	AuthID      string `json:"auth_id"`
 	Account     string `json:"account"`
 	Provider    string `json:"provider"`

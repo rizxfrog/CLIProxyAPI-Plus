@@ -612,6 +612,7 @@ func (s *Service) finish(job *scheduledJob, result Result) {
 	plan.status.Completed = completed
 	plan.status.Warning = safeCode(result.Warning, "")
 	if completed {
+		plan.status.Credit = result.Credit
 		plan.status.Phase = "done"
 		plan.status.Error = ""
 	} else {

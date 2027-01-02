@@ -31,8 +31,7 @@ func (traeAdapter) RequiredMetadata() []string {
 	return []string{
 		"uid", "account.uid", "auth.uid", "enterprise_id", "enterpriseId", "account.enterpriseId", "auth.enterprise_id", "auth.enterpriseId",
 		"device_id", "deviceId", "auth.device_id", "auth.deviceId",
-		"machine_id", "machineId", "auth.machine_id", "auth.machineId",
-		"device_cpu", "deviceCpu", "auth.device_cpu", "auth.deviceCpu",
+		"checkin_device_id", "checkinDeviceId", "auth.checkin_device_id", "auth.checkinDeviceId",
 		"device_brand", "deviceBrand", "auth.device_brand", "auth.deviceBrand",
 		"device_type", "deviceType", "auth.device_type", "auth.deviceType",
 		"os_version", "osVersion", "auth.os_version", "auth.osVersion",
@@ -56,10 +55,10 @@ func (traeAdapter) CheckIn(ctx context.Context, cfg *config.Config, auth *coreau
 		return Result{Outcome: OutcomeFailed, Message: err.Error()}
 	}
 	if result.Unavailable {
-		return Result{Outcome: OutcomeUnavailable, Message: "Check-in is not enabled for this account"}
+		return Result{Outcome: OutcomeUnavailable, Message: result.Reason}
 	}
 	if result.AlreadyDone {
-		return Result{Outcome: OutcomeAlreadyDone, Message: "Today's check-in is confirmed", Date: result.Date}
+		return Result{Outcome: OutcomeAlreadyDone, Credit: result.Credit}
 	}
-	return Result{Outcome: OutcomeSuccess, Message: "Check-in confirmed by server state or entitlement", Date: result.Date}
+	return Result{Outcome: OutcomeSuccess, Credit: result.Credit}
 }

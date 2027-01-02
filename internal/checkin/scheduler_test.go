@@ -261,7 +261,7 @@ func TestSchedulerUsesRefreshedHeadersAndPreservesCompletedDay(t *testing.T) {
 		if auth.Metadata["access_token"] != "fresh" || headers.Get("X-User") != "new-user" {
 			t.Fatalf("execution did not use prepared metadata: token=%v header=%q", auth.Metadata["access_token"], headers.Get("X-User"))
 		}
-		return Result{Outcome: OutcomeAlreadyDone}
+		return Result{Outcome: OutcomeAlreadyDone, Credit: 100}
 	}}
 	service, source, _, cfg := schedulerHarness(t, "2026-10-15T12:00:00+08:00", adapter, "a")
 	provider := cfg.AutoCheckin.Providers["codearts"]
@@ -278,7 +278,7 @@ func TestSchedulerUsesRefreshedHeadersAndPreservesCompletedDay(t *testing.T) {
 	service.reconcile()
 	service.execute(dequeue(t, service))
 	status := onlyStatus(t, service, "2026-10-15")
-	if !status.Completed || status.Outcome != OutcomeAlreadyDone {
+	if !status.Completed || status.Outcome != OutcomeAlreadyDone || status.Credit != 100 {
 		t.Fatalf("explicit upstream completion not retained: %+v", status)
 	}
 	auth, _ := source.GetByID("a")

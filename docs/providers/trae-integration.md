@@ -17,7 +17,13 @@ The normal context window is at most 200,000 tokens. To opt in to Max for eligib
 
 The registered list is account-specific. An unavailable catalogue can leave cached or static models visible; a model being listed is not proof of successful inference. Token usage is not a remaining-credit estimate. Standalone token counting, enterprise and international accounts are not supported.
 
-Check-in uses `req_source: 1` and still requires a registered numeric device ID. A rejected claim is not treated as successful just because an entitlement exists. Ordinary correlation headers are generated per request; the proxy does not fabricate opaque client security attestations.
+## Daily check-in
+
+The growth API follows the status, claim and status read-back of `@magpie-community/opencode-trae-auth` 0.2.124 (MIT). Both POST requests use `{"req_source":1}`. A claim is confirmed only by `checked_in: true`. The status API reports a single `credit` amount when available, never the sum of overlapping awards.
+
+Device priority: configured `X-Device-Id`, credential JSON `checkin_device_id`, a readable local Trae CN or TRAE SOLO CN profile matching the account UID, then numeric `device_id`. Use the account's own registered ID as an 8–20 digit string. An unreadable, protected or ambiguous profile is skipped. No desktop token is used. On a server, supply `checkin_device_id` separately from the OAuth device. A missing valid ID blocks check-in with `trae_device_id_required`.
+
+A refused claim (`trae_checkin_code_9074`), a device already checked in (`trae_checkin_code_9095`), or a claim not confirmed on read-back is unavailable, not a confirmed award. CLIProxyAPI does not generate substitute device IDs or change identity to repeat a rejected claim.
 
 ## Verification
 

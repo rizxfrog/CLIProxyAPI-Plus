@@ -104,7 +104,7 @@ func ApplyAgentHeaders(req *http.Request, id AgentHeaders, stream bool) {
 	}
 }
 
-// applyCNHeaders sets the desktop fields shared by chat, catalogue and check-in.
+// applyCNHeaders sets the desktop fields shared by chat and catalogue requests.
 func applyCNHeaders(h http.Header, version string) {
 	h.Set("Accept-Encoding", "gzip, deflate, br, zstd")
 	h.Set("App-Version", version)
@@ -124,25 +124,21 @@ func applyCNHeaders(h http.Header, version string) {
 }
 
 // applyTraceHeaders generates correlation IDs only, never opaque security headers.
-func applyTraceHeaders(h http.Header, agent bool) {
+func applyTraceHeaders(h http.Header) {
 	trace := randomHexString(16)
 	parent := "00-" + trace + "-" + randomHexString(8) + "-01"
 	h.Set("X-Tt-Trace-Id", parent)
-	if agent {
-		h.Set("Traceparent", parent)
-		h.Set("X-Custom-Trace-Id", trace)
-		h.Set("X-Flow-Traceparent", "04-"+trace+"-"+randomHexString(8)+"-01")
-		h.Set("X-Request-Id", "req_"+randomUUID())
-	} else {
-		h.Set("X-Request-Id", randomUUID())
-	}
+	h.Set("Traceparent", parent)
+	h.Set("X-Custom-Trace-Id", trace)
+	h.Set("X-Flow-Traceparent", "04-"+trace+"-"+randomHexString(8)+"-01")
+	h.Set("X-Request-Id", "req_"+randomUUID())
 }
 
 // ApplyDesktopHeaders sets the desktop-IDE identification headers.
 func ApplyDesktopHeaders(req *http.Request, id AgentHeaders) {
 	h := req.Header
 	applyCNHeaders(h, IdeVersion)
-	applyTraceHeaders(h, true)
+	applyTraceHeaders(h)
 	h.Set("X-App-Id", AppID)
 	h.Set("X-Ide-Version", IdeVersion)
 	h.Set("X-Ide-Version-Code", IdeVersionCode)
