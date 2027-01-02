@@ -206,7 +206,7 @@ func (m *Manager) SetPluginAuthRefresher(refresher PluginAuthRefresher) {
 	}
 }
 
-// Only the missing-grant exception changes the execution route. Native grants,
+// Opaque plugin grants never fall back to a provider executor. Native grants,
 // runtime evaluators and Home continue through the registered executor.
 func (m *Manager) refreshRoute(a *Auth, now time.Time) (plugin PluginAuthRefresher, supported bool) {
 	if authDisallowsRefresh(a) {
@@ -215,7 +215,7 @@ func (m *Manager) refreshRoute(a *Auth, now time.Time) (plugin PluginAuthRefresh
 	caps := m.refreshCapabilities(a)
 	// Native Codex executors may recover a grant from disk on explicit refresh.
 	pluginCodex := strings.EqualFold(authAttribute(a, AttributePluginOwned), "true") && caps.codexRefreshUnavailable(a, now)
-	if !pluginCodex && !caps.claudeRefreshUnavailable(a) {
+	if !IsMagpieAuth(a) && !pluginCodex && !caps.claudeRefreshUnavailable(a) {
 		return nil, true
 	}
 	plugin, _ = caps.PluginRenewal.(PluginAuthRefresher)
@@ -612,6 +612,9 @@ func authDisallowsRefresh(auth *Auth) bool {
 	if auth == nil {
 		return true
 	}
+	if IsMagpieAuth(auth) {
+		return !magpieRefreshable(auth)
+	}
 	if IsCodexUseSIWC(auth) {
 		return false
 	}
@@ -637,6 +640,9 @@ func authDisallowsRefresh(auth *Auth) bool {
 func authHasRefreshCredential(auth *Auth) bool {
 	if authDisallowsRefresh(auth) {
 		return false
+	}
+	if IsMagpieAuth(auth) {
+		return true
 	}
 	if authMetadataString(auth, "refresh_token") != "" {
 		return true
@@ -675,6 +681,9 @@ func CredentialsChanged(existing, incoming *Auth) bool {
 func outerSecretGrantChanged(existing, incoming *Auth) bool {
 	if existing == nil || incoming == nil {
 		return false
+	}
+	if magpieRevision(existing) != magpieRevision(incoming) {
+		return true
 	}
 	if authOuterAccessToken(existing) != authOuterAccessToken(incoming) {
 		return true
@@ -1947,7 +1956,18 @@ func (m *Manager) refreshAfterUnauthorizedForRequest(ctx context.Context, auth *
 		return auth, false, nil
 	}
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
-	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, failedToken)
+	var refreshed *Auth
+	var errRefresh error
+	if IsMagpieAuth(auth) {
+		refreshed, errRefresh = m.refreshAuthForRequestAtVersion(ctx, auth.ID, "", auth.RegistrationEpoch, auth.CredentialVersion)
+		if errors.Is(errRefresh, errVerifyCredentialSuperseded) {
+			if latest, ok := m.GetByID(auth.ID); ok && latest.RegistrationEpoch == auth.RegistrationEpoch && magpieRefreshable(latest) {
+				return latest, true, nil
+			}
+		}
+	} else {
+		refreshed, errRefresh = m.refreshAuthForRequest(ctx, auth.ID, failedToken)
+	}
 	if isAntigravityProvider(auth.Provider) && isAntigravityRevokedGrantError(errRefresh) {
 		allowAntigravityUnboundFailoverOnRevokedGrant(ctx)
 	}
@@ -2187,6 +2207,16 @@ func (m *Manager) refreshAuthWithMode(ctx context.Context, id, failedAccessToken
 		m.markRejectedAccessToken(id, failedAccessToken)
 	}
 
+	// An opaque grant has no failed bearer token to compare after waiting.
+	// Capture its identity before queuing, including for manual refreshes.
+	var pluginEpoch, pluginVersion uint64
+	if forceRefresh || strings.HasPrefix(id, "magpie-") {
+		m.mu.RLock()
+		if snapshot := m.auths[id]; IsMagpieAuth(snapshot) {
+			pluginEpoch, pluginVersion = snapshot.RegistrationEpoch, snapshot.CredentialVersion
+		}
+		m.mu.RUnlock()
+	}
 	releaseRefresh, errLock := m.lockRefreshContext(ctx, id)
 	if errLock != nil {
 		return nil, errLock
@@ -2213,6 +2243,22 @@ func (m *Manager) refreshAuthWithMode(ctx context.Context, id, failedAccessToken
 			return nil, errVerifyCredentialRemoved
 		}
 		return nil, errors.New("auth or executor not found")
+	}
+	if pluginEpoch != 0 {
+		if pluginEpoch != auth.RegistrationEpoch || !IsMagpieAuth(auth) || isAuthDisabled(auth) || auth.RequiresSignIn {
+			return nil, ErrPluginAuthConflict
+		}
+		if pluginVersion != auth.CredentialVersion && credentialVersion == 0 {
+			return auth, nil
+		}
+	}
+	if IsMagpieAuth(auth) {
+		if store == nil {
+			return nil, errPluginAuthStore
+		}
+		if isBackgroundRefreshContext(ctx) && !forceRefresh && auth.Metadata["magpie_keep_alive"] == false {
+			return nil, errors.New("plugin background refresh disabled")
+		}
 	}
 	if bulk, _ := ctx.Value(bulkForceRefreshContextKey{}).(bool); bulk && m.shouldSkipAntigravityBulkRefresh(auth) {
 		return nil, errBulkRefreshAntigravityPaused
@@ -2420,11 +2466,33 @@ func (m *Manager) refreshAuthWithMode(ctx context.Context, id, failedAccessToken
 	refreshCtx := m.withExecutionAuthRefresh(ctx, executionAuthRefreshOptions{holdRefreshLock: true})
 	var updated *Auth
 	var err error
+	rotating := IsMagpieAuth(base) && base.Metadata["magpie_rotating"] == true
+	if rotating {
+		if err = m.beginMagpieRotation(ctx, base); err != nil {
+			return nil, m.recordRefreshFailure(ctx, id, base, "", credentialVersion, forceRefresh, time.Now(), err)
+		}
+	}
 	if plugin != nil {
 		var handled bool
 		updated, handled, err = plugin.RefreshAuth(refreshCtx, base.Clone())
 		if err == nil && (!handled || updated == nil) {
 			err = errors.New("plugin did not refresh credential")
+		}
+		if IsMagpieAuth(base) {
+			if err == nil && (updated.ID != id || updated.Provider != base.Provider || isAuthDisabled(updated) ||
+				!validMagpieGrant(updated) || magpieRevision(updated) == magpieRevision(base)) {
+				err = ErrPluginAuthConflict
+			}
+			if err != nil && rotating {
+				m.quarantineMagpieRotation(ctx, base)
+				return nil, errMagpieRotation
+			}
+			if err == nil {
+				delete(updated.Metadata, magpiePendingKey)
+				preservePluginSettings(base, updated)
+			} else if !errors.Is(err, context.Canceled) {
+				err = errors.New("plugin credential refresh failed")
+			}
 		}
 	} else {
 		updated, err = exec.Refresh(refreshCtx, base.Clone())
@@ -2604,6 +2672,15 @@ func (m *Manager) refreshAuthWithMode(ctx context.Context, id, failedAccessToken
 		commitCtx = withAutoRefreshPersistDone(commitCtx, onPersistDone)
 	}
 	saved, committed, baseSuperseded, errUpdate := m.updateRefreshedAuthWithStatus(commitCtx, base, updated)
+	if IsMagpieAuth(base) && (!committed || errUpdate != nil) {
+		if rotating {
+			m.quarantineMagpieRotation(ctx, base)
+		}
+		if errUpdate != nil {
+			return nil, errUpdate
+		}
+		return nil, ErrPluginAuthConflict
+	}
 	if errUpdate != nil {
 		// Warn, not debug: a restart after a lost persist fails with invalid_grant.
 		log.WithFields(log.Fields{"auth_id": auth.ID, "credential": auth.ID, "provider": auth.Provider}).Warnf("persist refreshed auth %s (%s) failed: %v", auth.Provider, auth.ID, errUpdate)

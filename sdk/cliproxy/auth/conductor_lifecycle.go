@@ -190,7 +190,7 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		return nil, errMutation
 	}
 	defer releaseMutation()
-	return m.registerLocked(ctx, auth, releaseMutation)
+	return m.registerLocked(ctx, auth, releaseMutation, nil)
 }
 
 // RegisterFileSnapshotIfAbsent registers an unversioned file-synthesized auth
@@ -232,11 +232,12 @@ func (m *Manager) RegisterFileSnapshotIfAbsent(ctx context.Context, auth *Auth) 
 	if auth.HasFileSnapshot() && !auth.FileSnapshotMatchesDisk() {
 		return nil, false, nil
 	}
-	registered, err = m.registerLocked(ctx, auth, releaseMutation)
+	registered, err = m.registerLocked(ctx, auth, releaseMutation, nil)
 	return registered, false, err
 }
 
-func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutation func()) (*Auth, error) {
+func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutation func(), enrollment func() bool) (*Auth, error) {
+	restoreMagpieQuarantine(auth)
 	auth.localModelManager = nil
 	if m.usesPublishedModelRoutes(auth) {
 		auth.localModelManager = m
@@ -313,9 +314,17 @@ func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutatio
 	// Serialize this credential, but release the manager lock during store I/O.
 	// Persist failures stay non-fatal, but must not be silent: a restart would
 	// lose the credential that only exists in memory.
-	_, adoptedCooldown, errPersist := m.persistLockedWithAdoption(ctx, auth)
+	var adoptedCooldown bool
+	var errPersist error
+	if enrollment != nil {
+		m.mu.Unlock()
+		errPersist = m.savePluginAuth(ctx, nil, auth, enrollment)
+		m.mu.Lock()
+	} else {
+		_, adoptedCooldown, errPersist = m.persistLockedWithAdoption(ctx, auth)
+	}
 	if errPersist != nil {
-		if errors.Is(errPersist, ErrCodexAuthKindConflict) {
+		if enrollment != nil || errors.Is(errPersist, ErrCodexAuthKindConflict) {
 			if m.authEpochs[auth.ID] == auth.RegistrationEpoch {
 				if hadPrevAuthEpoch {
 					m.authEpochs[auth.ID] = prevAuthEpoch
@@ -465,7 +474,7 @@ func (m *Manager) updateInternalWithStatus(ctx context.Context, base, auth *Auth
 	if errMutation != nil {
 		return nil, false, false, errMutation
 	}
-	committedAuth, didCommit, baseSuperseded, persistCooldown, err := m.updateInternalLockedWithOptions(ctx, base, auth, mode, strictPrepareVersion)
+	committedAuth, didCommit, baseSuperseded, persistCooldown, err := m.updateInternalLockedWithOptions(ctx, base, auth, mode, strictPrepareVersion, nil)
 	releaseMutation()
 	if mode == updateModeRefresh && onPersistDone != nil {
 		onPersistDone()
@@ -506,11 +515,11 @@ func (m *Manager) finishAuthUpdate(ctx context.Context, committed *Auth, persist
 // state (versus returning the current snapshot for a discarded stale
 // update); only real commits may run post-commit side effects.
 func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mode updateAuthMode) (committedAuth *Auth, committed bool, persistCooldown bool, err error) {
-	committedAuth, committed, _, persistCooldown, err = m.updateInternalLockedWithOptions(ctx, base, auth, mode, false)
+	committedAuth, committed, _, persistCooldown, err = m.updateInternalLockedWithOptions(ctx, base, auth, mode, false, nil)
 	return committedAuth, committed, persistCooldown, err
 }
 
-func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, auth *Auth, mode updateAuthMode, strictPrepareVersion bool) (committedAuth *Auth, committed bool, baseSuperseded bool, persistCooldown bool, err error) {
+func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, auth *Auth, mode updateAuthMode, strictPrepareVersion bool, enrollment func() bool) (committedAuth *Auth, committed bool, baseSuperseded bool, persistCooldown bool, err error) {
 	if auth == nil || auth.ID == "" {
 		return nil, false, false, false, nil
 	}
@@ -552,8 +561,29 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		return nil, false, true, false, fmt.Errorf("update auth %s: stale registration epoch %d != %d", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch)
 	}
 	baseSuperseded = base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing))
+	pluginRefresh := mode == updateModeRefresh && IsMagpieAuth(existing)
+	if pluginRefresh && (base == nil || isAuthDisabled(existing) || existing.Provider != auth.Provider ||
+		!validMagpieGrant(auth) || magpieRevision(existing) == magpieRevision(auth)) {
+		m.mu.Unlock()
+		return nil, false, true, false, ErrPluginAuthConflict
+	}
+	if mode == updateModeReplace && enrollment == nil && IsMagpieAuth(existing) {
+		// A stale clone or unverified watcher event cannot roll a grant back.
+		// File snapshots have already proved their digest under the gate.
+		if magpieRevision(existing) != magpieRevision(auth) && !isFileSnapshot &&
+			(shouldSkipPersist(ctx) || auth.CredentialVersion != existing.CredentialVersion) {
+			current := existing.Clone()
+			m.mu.Unlock()
+			return current, false, true, false, nil
+		}
+		if magpiePending(existing) && magpieRevision(existing) == magpieRevision(auth) {
+			auth.Metadata[magpiePendingKey] = magpieRevision(existing)
+		}
+	}
 	// Do not let an in-flight OAuth refresh or prepare overwrite a credential that no longer permits refresh.
-	if mode == updateModeRefresh && authDisallowsRefresh(existing) {
+	// Only the transaction which wrote the durable reservation may replace it.
+	reserved := pluginRefresh && magpiePending(base) && magpiePending(existing) && !existing.RequiresSignIn
+	if mode == updateModeRefresh && !reserved && authDisallowsRefresh(existing) {
 		current := existing.Clone()
 		m.mu.Unlock()
 		return current, false, true, false, nil
@@ -653,7 +683,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if existingVersion == 0 {
 		existingVersion = 1
 	}
-	credChanged := CredentialsChanged(existing, auth)
+	credChanged := enrollment != nil || CredentialsChanged(existing, auth)
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
 	} else {
@@ -972,7 +1002,19 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if mode != updateModeRefresh && !outerChanged {
 		persistCtx = WithCodexDiskOuterProtection(ctx)
 	}
-	adopted, adoptedCooldown, errPersist := m.persistLockedWithAdoption(persistCtx, auth)
+	var adopted, adoptedCooldown bool
+	var errPersist error
+	if enrollment != nil || pluginRefresh {
+		m.mu.Unlock()
+		errPersist = m.savePluginAuth(persistCtx, existingBeforeSave, auth, enrollment)
+		m.mu.Lock()
+		if errPersist != nil {
+			m.mu.Unlock()
+			return nil, false, baseSuperseded, false, errPersist
+		}
+	} else {
+		adopted, adoptedCooldown, errPersist = m.persistLockedWithAdoption(persistCtx, auth)
+	}
 	if errPersist != nil {
 		// A minted Meta key must reach the store before requests can use it.
 		if persistMetaMint {
@@ -1063,6 +1105,9 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	}
 	if existing.Generation >= auth.Generation {
 		auth.Generation = existing.Generation + 1
+	}
+	if !magpiePending(existing) || existing.RequiresSignIn {
+		restoreMagpieQuarantine(auth)
 	}
 	auth.ClearFileSnapshot()
 	authClone := auth.Clone()
@@ -1425,6 +1470,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		if errWeight := ValidateAuthWeight(auth); errWeight != nil {
 			continue
 		}
+		restoreMagpieQuarantine(auth)
 		auth.EnsureIndex()
 		auth.localModelManager = nil
 		if m.usesPublishedModelRoutes(auth) {
@@ -1569,6 +1615,7 @@ func (m *Manager) persist(ctx context.Context, auth *Auth) error {
 			return errWait
 		}
 		defer releaseFg()
+		detachPluginStorage(auth)
 		_, err := store.Save(ctx, auth)
 		if errors.Is(err, ErrCodexAuthKindConflict) {
 			pLock.lastEpoch = prevPersistEpoch

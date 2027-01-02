@@ -59,6 +59,7 @@ type Handler struct {
 	pluginHost                     *pluginhost.Host
 	configReloadHook               func(context.Context, *config.Config)
 	pluginModelRefreshHook         PluginModelRefreshFunc
+	magpieCatalog                  MagpieCatalogFunc
 	enabledPluginsModelRefreshHook EnabledPluginsModelRefreshFunc
 	pluginStoreRegistryURL         string
 	pluginStoreHTTPClient          pluginstore.HTTPDoer
@@ -416,6 +417,7 @@ func (h *Handler) Middleware() gin.HandlerFunc {
 			setHeader := func(id string) { c.Header(ServerIDHeader, id) }
 			setHeader(snapshot.serverID)
 			c.Set(managementIdentityKey, managementIdentity{id: snapshot.serverID, setHeader: setHeader})
+			setMagpiePrincipal(c, provided, clientIP)
 		}
 		c.Next()
 	}

@@ -29,6 +29,8 @@ type approval struct {
 	Group     string            `yaml:"trust-group"`
 	Providers map[string]string `yaml:"providers"`
 	Options   map[string]any    `yaml:"options,omitempty"`
+	Accounts  bool              `yaml:"accounts,omitempty"`
+	Origins   []string          `yaml:"origins,omitempty"`
 }
 
 var (
@@ -95,6 +97,11 @@ func loadPolicy(path string) (*policy, error) {
 	for id, a := range p.Instances {
 		if !policyID.MatchString(id) || !a.validArtifact() || !policyID.MatchString(a.Group) || len(a.Providers) == 0 {
 			return nil, errors.New("invalid deployment instance approval")
+		}
+		for _, origin := range a.Origins {
+			if !a.Accounts || !validOrigin(origin) {
+				return nil, errors.New("invalid account origin approval")
+			}
 		}
 		targets := make(map[string]bool, len(a.Providers))
 		for js, cpa := range a.Providers {

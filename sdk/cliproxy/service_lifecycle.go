@@ -105,6 +105,8 @@ func (s *Service) Run(ctx context.Context) error {
 		})
 		removeDevEcoHook := s.coreManager.AddHook(devEcoCatalogHook{service: s})
 		defer removeDevEcoHook()
+		stopMagpieCatalogs := s.startMagpieCatalogRefresh(ctx)
+		defer stopMagpieCatalogs()
 		interval := 15 * time.Minute
 		s.coreManager.StartAutoRefresh(ctx, interval)
 		log.Infof("core auth auto-refresh started (interval=%s)", interval)

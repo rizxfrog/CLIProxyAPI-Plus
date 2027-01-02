@@ -24,6 +24,7 @@ import (
 	"github.com/go-git/go-git/v6/storage/filesystem/dotgit"
 
 	runtimeconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -642,6 +643,9 @@ func (s *GitTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Auth, 
 		return nil, fmt.Errorf("stat file: %w", err)
 	}
 	id := s.idFor(path, baseDir)
+	if sdkauth.IsMagpieCredential(metadata) {
+		return sdkauth.ParseStoredPluginAuth(provider, path, id, cliproxyauth.AuthSourceGit, data, info.ModTime(), info.ModTime())
+	}
 	lastRefreshedAt, _ := cliproxyauth.LastRefreshTimestampFromMetadata(metadata)
 	auth := &cliproxyauth.Auth{
 		ID:       id,

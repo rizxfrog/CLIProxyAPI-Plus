@@ -572,6 +572,19 @@ func (h *Host) ParseAuths(ctx context.Context, req pluginapi.AuthParseRequest) (
 	if h == nil {
 		return nil, false, nil
 	}
+	// Never hand an opaque source credential to a portal hint or to a
+	// same-named native plugin, including while the source is disabled.
+	if provider := ojson.GetBytes(req.RawJSON, "type").String(); strings.HasPrefix(provider, "magpie-") && (ojson.GetBytes(req.RawJSON, "magpie").Exists() || ojson.GetBytes(req.RawJSON, "magpie_revision").Exists()) {
+		record, owner := h.authProviderEntry(provider)
+		if record == nil || record.source == nil || owner == nil || record.id != ojson.GetBytes(req.RawJSON, "magpie.instance").String() {
+			return nil, true, nil
+		}
+		if req.Provider != "" && req.Provider != provider {
+			return nil, true, nil
+		}
+		req.Provider = provider
+		return h.callSingleProviderParseAuths(ctx, *record, owner, req)
+	}
 	if strings.TrimSpace(req.Provider) != "" {
 		if hint := extractRawJSONOAuthProviderHint(req.RawJSON); hint != "" {
 			if hintRecord, hintProv := h.authProviderEntry(hint); hintRecord != nil && hintProv != nil {
@@ -993,7 +1006,13 @@ func authPortalHints(auth *coreauth.Auth) []string {
 // CanRefreshAuth checks the live refresh route without recording a portal binding.
 func (h *Host) CanRefreshAuth(auth *coreauth.Auth) bool {
 	record, provider := h.authProviderCredentialEntryForAuth(auth, false)
-	return record != nil && provider != nil && h.recordCurrent(*record)
+	if record == nil || provider == nil || !h.recordCurrent(*record) {
+		return false
+	}
+	if specific, ok := provider.(interface{ CanRefreshCredential(map[string]any) bool }); ok && record.source != nil {
+		return specific.CanRefreshCredential(auth.Metadata)
+	}
+	return true
 }
 
 func (h *Host) authProviderCredentialEntryForAuth(auth *coreauth.Auth, bindPortal bool) (*capabilityRecord, pluginapi.AuthProvider) {
@@ -1001,6 +1020,13 @@ func (h *Host) authProviderCredentialEntryForAuth(auth *coreauth.Auth, bindPorta
 		return nil, nil
 	}
 	credProv := normalizeProviderID(authProvider(auth))
+	if coreauth.IsMagpieAuth(auth) {
+		record, owner := h.authProviderEntry(credProv)
+		if record == nil || record.source == nil || record.id != auth.Metadata["magpie_instance"] {
+			return nil, nil
+		}
+		return record, owner
+	}
 	for _, hint := range authPortalHints(auth) {
 		for _, record := range h.activeRecords() {
 			portalAuthProv, _, okPortal := h.recordAuthProviderForTarget(record, hint)
@@ -1056,6 +1082,9 @@ func (h *Host) RefreshAuth(ctx context.Context, auth *coreauth.Auth) (refreshed 
 	})
 	if errRefresh != nil {
 		return nil, true, errRefresh
+	}
+	if record.source != nil && !h.recordCurrent(*record) {
+		return nil, true, fmt.Errorf("plugin authorization changed during refresh")
 	}
 	data := pluginResp.Auth
 	explicitPortalHint := authDataPortalHint(&data)
@@ -1225,7 +1254,7 @@ func (s *pluginTokenStorage) SetMetadata(meta map[string]any) {
 		}
 		return true
 	}
-	for _, key := range []string{"priority", coreauth.AttributeAuthKind} {
+	for _, key := range []string{"priority", coreauth.AttributeAuthKind, "magpie_refresh_pending"} {
 		if _, hasNow := meta[key]; !hasNow {
 			if _, hadBefore := s.meta[key]; hadBefore || key == coreauth.AttributeAuthKind {
 				if ensureRaw() {

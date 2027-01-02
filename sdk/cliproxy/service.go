@@ -132,6 +132,9 @@ type Service struct {
 	// pluginHost owns dynamic plugin lifecycle and runtime capability adapters.
 	pluginHost *pluginhost.Host
 
+	magpieCatalogs sync.Map // auth ID -> *magpieModelCatalog
+	magpieLoads    sync.Map // magpieCatalogKey -> active discovery
+
 	pluginModelRefreshMu               sync.Mutex
 	pluginModelRefreshCalls            map[string]*pluginModelRefreshCall
 	pluginModelRefreshActive           map[string]chan struct{}

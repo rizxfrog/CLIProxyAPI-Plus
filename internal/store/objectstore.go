@@ -18,6 +18,7 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -682,6 +683,9 @@ func (s *ObjectTokenStore) readAuthFile(path, baseDir string) (*cliproxyauth.Aut
 		rel = filepath.Base(path)
 	}
 	rel = normalizeAuthID(rel)
+	if sdkauth.IsMagpieCredential(metadata) {
+		return sdkauth.ParseStoredPluginAuth(provider, path, rel, cliproxyauth.AuthSourceObjectStore, data, info.ModTime(), info.ModTime())
+	}
 	attr := map[string]string{
 		cliproxyauth.AttributePath:          path,
 		cliproxyauth.AttributeSourceBackend: cliproxyauth.AuthSourceObjectStore,

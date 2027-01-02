@@ -318,6 +318,12 @@ func (s *Service) refreshPluginModelsOnce(ctx context.Context, pluginID string) 
 			return false, false, false, false
 		}
 		authModelKey := resolvedAuthModelProviderKey(a)
+		if coreauth.IsMagpieAuth(a) {
+			// Only the owning logical instance may refresh a stored account.
+			// A static catalog (including P1) is never an entitlement source.
+			_, owned := ownedAuthProviders[authModelKey]
+			return owned && a.Metadata["magpie_instance"] == pluginID, false, false, false
+		}
 		staticAppendKey := resolvedStaticAppendProviderKey(a)
 		if authModelKey != "" {
 			if _, ok := ownedAuthProviders[authModelKey]; ok {

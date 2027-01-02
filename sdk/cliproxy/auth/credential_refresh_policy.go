@@ -193,8 +193,13 @@ type CredentialRefreshCheck struct {
 func (p RefreshPolicy) CredentialCheck(a *Auth, now time.Time, interval time.Duration, background bool, caps RefreshCapabilities) CredentialRefreshCheck {
 	if a == nil || (background && !p.Background(a.Provider) && !caps.RetryBlocked) ||
 		(p.SkipAntigravityTOS && hasAntigravityTOSViolation(a)) ||
-		hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) ||
-		authDisallowsRefresh(a) || a.AuthKind() == AuthKindAPIKey {
+		hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasClaudeAccountOnHoldDisabled(a) {
+		return CredentialRefreshCheck{}
+	}
+	if IsMagpieAuth(a) {
+		return magpieRefreshCheck(a, now, background, caps)
+	}
+	if authDisallowsRefresh(a) || a.AuthKind() == AuthKindAPIKey {
 		return CredentialRefreshCheck{}
 	}
 	// Only resolve plugin routes when the native grant and its projection are absent.

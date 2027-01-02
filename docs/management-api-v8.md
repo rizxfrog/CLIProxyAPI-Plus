@@ -498,6 +498,24 @@ configuration write migrates the stored document to the current layout.
 
 ## Plugin compatibility
 
+Locally approved Magpie providers use **v8 only**, under
+`/v8/management/plugins/:id`. Use the logical child ID for a multi-provider
+package. With `accounts: true` in the deployment policy, `GET /login-methods`
+lists zero-based methods. `POST /login-sessions` accepts JSON
+`{ "method": 0 }` plus optional `inputs`, `key` or reauthorization `target`.
+Poll `GET /login-sessions/:state` without side effects. For `prompt` or `code`,
+send the current `sequence` and answers to `POST /login-sessions/:state/continue`.
+For `wait`, follow the displayed instructions and poll. `complete` returns the
+stored `auth_id`. `DELETE /login-sessions/:state` cancels a pending session.
+Use the same authenticated management key and client address throughout the
+ten-minute session. Never send credentials or codes in query parameters.
+
+`POST /import` accepts up to 64 `texts` and reports individual successes and
+errors. `POST /models/refresh` refreshes discovery. `GET /accounts/:authID/models`
+returns an authoritative `models` array, possibly empty, or 404 when unavailable.
+These catalogs are not inference registrations. See the
+[deployment and recovery guide](providers/magpie-p2_CN.md).
+
 The following plugin paths retain their original contracts.
 
 - `/v0/management/plugins` and its plugin-specific configuration, enablement,

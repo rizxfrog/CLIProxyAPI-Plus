@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -16,14 +17,15 @@ import (
 // A group is one immutable execution plan. Only the supervisor replaces its
 // child; it never replays a call across a process boundary.
 type group struct {
-	bridge   *bridge
-	plan     groupPlan
-	work     string
-	specs    []packageSpec
-	metadata []packageMetadata
-	ctx      context.Context
-	cancel   context.CancelFunc
-	cleaned  chan struct{}
+	bridge       *bridge
+	plan         groupPlan
+	work         string
+	specs        []packageSpec
+	metadata     []packageMetadata
+	capabilities map[string]map[string]accountCapabilities
+	ctx          context.Context
+	cancel       context.CancelFunc
+	cleaned      chan struct{}
 
 	// Protected by bridge.mu. References outlive publication during a reload.
 	leases   map[string]*lease
@@ -105,6 +107,16 @@ func (g *group) spawn(ctx context.Context) (*process, error) {
 	if err := validateDescriptors(g.specs, descriptors); err != nil {
 		p.stop()
 		return nil, err
+	}
+	caps := make(map[string]map[string]accountCapabilities, len(descriptors))
+	for _, d := range descriptors {
+		caps[d.ID] = d.Capabilities
+	}
+	if g.capabilities == nil {
+		g.capabilities = caps
+	} else if !reflect.DeepEqual(g.capabilities, caps) {
+		p.stop()
+		return nil, errors.New("changed account capabilities after restart")
 	}
 	return p, nil
 }
@@ -227,6 +239,9 @@ func (l *lease) release() {
 	}
 	delete(g.leases, l.id)
 	g.drainLocked()
+	if l.accounts != nil {
+		l.accounts.cancel()
+	}
 }
 
 func (g *group) finishCall() {

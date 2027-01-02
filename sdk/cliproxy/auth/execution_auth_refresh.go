@@ -158,6 +158,11 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 		if errCtx := callCtx.Err(); errCtx != nil {
 			return nil, errCtx
 		}
+		// Opaque grants require the manager's durable pre-dispatch reservation;
+		// an executor-supplied callback cannot safely rotate one.
+		if IsMagpieAuth(auth) {
+			return nil, ErrPluginAuthConflict
+		}
 
 		if errOwnership := verifyAntigravityRequestCredential(callCtx, auth.Provider, auth, false); errOwnership != nil {
 			return nil, errOwnership
@@ -222,6 +227,9 @@ func (m *Manager) withExecutionAuthRefresh(ctx context.Context, opts executionAu
 			return updated, nil
 		}
 
+		if IsMagpieAuth(latest) {
+			return nil, ErrPluginAuthConflict
+		}
 		if auth.RegistrationEpoch != 0 && latest.RegistrationEpoch != auth.RegistrationEpoch {
 			if strictVersion {
 				return nil, errVerifyCredentialSuperseded

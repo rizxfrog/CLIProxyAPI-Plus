@@ -3807,6 +3807,9 @@ func (m *Manager) prepareHomeRequestAuth(ctx context.Context, selection *HomeDis
 	}
 	ctx = context.WithValue(ctx, homeAuthPreparationModelKey{}, canonicalModelKey(upstreamModel))
 	auth := selection.CloneAuth()
+	if IsMagpieAuth(auth) {
+		return nil, &Error{Code: "not_supported", Message: "plugin account does not support execution"}
+	}
 	var scrubExec ProviderExecutor
 	if strings.TrimSpace(selection.ExecutorPlugin) == "" {
 		scrubExec = selection.Executor
@@ -3961,6 +3964,9 @@ func (m *Manager) prepareHomeAuthSnapshot(ctx context.Context, executor Provider
 }
 
 func (m *Manager) prepareRequestAuth(ctx context.Context, executor ProviderExecutor, auth *Auth) (*Auth, error) {
+	if IsMagpieAuth(auth) {
+		return nil, &Error{Code: "not_supported", Message: "plugin account does not support execution"}
+	}
 	if m == nil || executor == nil || auth == nil {
 		return auth, nil
 	}
@@ -3997,6 +4003,9 @@ func (m *Manager) PrepareRequestAuth(ctx context.Context, preparer RequestAuthPr
 }
 
 func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer RequestAuthPreparer, auth *Auth, expectedEpoch, expectedVersion uint64) (prepared *Auth, err error) {
+	if IsMagpieAuth(auth) {
+		return nil, &Error{Code: "not_supported", Message: "plugin account does not support execution"}
+	}
 	if m == nil || preparer == nil || auth == nil {
 		return auth, nil
 	}
@@ -4055,6 +4064,9 @@ func (m *Manager) prepareRequestAuthInternal(ctx context.Context, preparer Reque
 
 	// The backing record may have changed since selection; verify the actual
 	// snapshot before allowing preparation to perform network I/O.
+	if IsMagpieAuth(target) {
+		return nil, &Error{Code: "not_supported", Message: "plugin account does not support execution"}
+	}
 	if errOwnership := verifyPreparedAntigravityCredentialForExecutor(ctx, provider, executor, auth, target); errOwnership != nil {
 		return nil, errOwnership
 	}
@@ -4432,7 +4444,9 @@ type RequestPreparer interface {
 }
 
 func executorKeyFromAuth(auth *Auth) string {
-	if auth == nil {
+	// Catalog-only accounts have no execution contract, including when an
+	// embedder registers a provider or OpenAI-compatible fallback by name.
+	if auth == nil || IsMagpieAuth(auth) {
 		return ""
 	}
 	if auth.Attributes != nil {
@@ -5100,6 +5114,9 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 	}
 	if auth.RequiresSignIn {
 		return auth, &Error{Code: "sign_in_required", Message: "credential requires sign-in before inference verification", HTTPStatus: http.StatusConflict}
+	}
+	if IsMagpieAuth(auth) {
+		return auth, &Error{Code: "not_supported", Message: "plugin account does not support execution", HTTPStatus: http.StatusBadRequest}
 	}
 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
 	executorKey := executorKeyFromAuth(auth)

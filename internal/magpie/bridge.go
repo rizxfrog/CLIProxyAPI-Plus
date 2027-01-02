@@ -1,5 +1,5 @@
 // Package magpie binds explicitly approved local provider packages to the
-// typed plugin host. P1 publishes catalog capabilities, never an executor.
+// typed plugin host. Account operations are separate from inference.
 package magpie
 
 import (
@@ -31,8 +31,9 @@ type packageSpec struct {
 }
 
 type descriptor struct {
-	ID        string              `json:"id"`
-	Providers map[string][]string `json:"providers"`
+	ID           string                         `json:"id"`
+	Providers    map[string][]string            `json:"providers"`
+	Capabilities map[string]accountCapabilities `json:"capabilities,omitempty"`
 }
 
 type instance struct {
@@ -224,8 +225,11 @@ func sameOptions(a, b map[string]any) bool {
 // A lease pins exactly one authorized provider. A re-application with the
 // same plan returns the ID-only retention contract rather than replacing it.
 type lease struct {
-	group                      *group
-	id, instance, js, provider string
+	group                                   *group
+	id, instance, js, provider, packageName string
+	caps                                    accountCapabilities
+	origins                                 []string
+	accounts                                *accountState
 }
 
 func (g *group) candidatesLocked() []pluginhost.CapabilityCandidate {
@@ -237,11 +241,23 @@ func (g *group) candidatesLocked() []pluginhost.CapabilityCandidate {
 				candidates = append(candidates, pluginhost.CapabilityCandidate{ID: id})
 				continue
 			}
-			l := &lease{group: g, id: id, instance: m.id, js: js, provider: m.approved.Providers[js]}
+			l := &lease{group: g, id: id, instance: m.id, js: js, provider: m.approved.Providers[js], packageName: m.approved.Package}
+			caps := pluginapi.Capabilities{ModelRegistrar: l}
+			if a := m.approved; a.Accounts {
+				l.caps = g.capabilities[m.id][js]
+				if l.caps.Auth {
+					l.origins = a.Origins
+					l.accounts = newAccountState(g.ctx)
+					caps.AuthProvider = l
+					if l.caps.Models {
+						caps.ModelProvider = l
+					}
+				}
+			}
 			g.leases[id] = l
 			candidates = append(candidates, pluginhost.CapabilityCandidate{
 				ID: id, Artifact: g.specs[i].Dir, SHA256: m.approved.SHA256, Priority: m.priority, Release: l.release,
-				Plugin: pluginapi.Plugin{Metadata: pluginapi.Metadata{Name: id, Version: m.approved.Version, Author: g.metadata[i].author, GitHubRepository: g.metadata[i].repository}, Capabilities: pluginapi.Capabilities{ModelRegistrar: l}},
+				Plugin: pluginapi.Plugin{Metadata: pluginapi.Metadata{Name: id, Version: m.approved.Version, Author: g.metadata[i].author, GitHubRepository: g.metadata[i].repository}, Capabilities: caps},
 			})
 		}
 	}

@@ -384,6 +384,11 @@ func (s *FileTokenStore) readAuthFiles(path, baseDir string) ([]*cliproxyauth.Au
 			return auths, nil
 		}
 	}
+	// Never expose the provider's opaque envelope through native metadata
+	// if a required plugin is disabled, has been removed, or rejects the file.
+	if IsMagpieCredential(metadata) {
+		return nil, nil
+	}
 	if provider == "" {
 		provider = "unknown"
 	}

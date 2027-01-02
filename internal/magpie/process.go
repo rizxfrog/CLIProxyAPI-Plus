@@ -20,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
 //go:embed supervisor.mjs
@@ -35,28 +36,39 @@ const (
 var errProcessUnavailable = errors.New("magpie: runtime_unavailable")
 
 type process struct {
-	cmd   *exec.Cmd
-	kill  func()
-	done  chan struct{}
-	calls chan controlCall
+	cmd     *exec.Cmd
+	kill    func()
+	done    chan struct{}
+	calls   chan *controlCall
+	cancels chan string
+
+	// Reserve admission for local control and session cleanup even when
+	// every account slot is occupied by an interactive authorization.
+	local    chan struct{}
+	accounts chan struct{}
+	cleanup  chan struct{}
 }
 
 type controlRequest struct {
-	Protocol string       `json:"protocol"`
-	ID       string       `json:"id"`
-	Method   string       `json:"method"`
-	Instance string       `json:"instance"`
-	Spec     *packageSpec `json:"spec,omitempty"`
+	Protocol string          `json:"protocol"`
+	ID       string          `json:"id"`
+	Method   string          `json:"method"`
+	Instance string          `json:"instance"`
+	Spec     *packageSpec    `json:"spec,omitempty"`
+	Account  *accountRequest `json:"account,omitempty"`
 }
 
 type controlReply struct {
-	Protocol string      `json:"protocol"`
-	ID       string      `json:"id"`
-	Method   string      `json:"method"`
-	Instance string      `json:"instance"`
-	Hello    *bunHello   `json:"hello,omitempty"`
-	Result   *descriptor `json:"result,omitempty"`
-	Error    string      `json:"error,omitempty"`
+	Protocol string        `json:"protocol"`
+	ID       string        `json:"id"`
+	Method   string        `json:"method"`
+	Instance string        `json:"instance"`
+	Hello    *bunHello     `json:"hello,omitempty"`
+	Result   *descriptor   `json:"result,omitempty"`
+	Account  *accountReply `json:"account,omitempty"`
+	Error    string        `json:"error,omitempty"`
+	Seq      uint64        `json:"seq,omitempty"`
+	Fetch    *accountFetch `json:"fetch,omitempty"`
 }
 
 type bunHello struct {
@@ -68,6 +80,21 @@ type bunHello struct {
 
 func (r controlReply) matches(req controlRequest) bool {
 	if r.Protocol != controlProtocol || r.ID != req.ID || r.Method != req.Method || r.Instance != req.Instance {
+		return false
+	}
+	if r.Seq != 0 || r.Fetch != nil {
+		return false
+	}
+	if req.Method == "account" {
+		if r.Hello != nil || r.Result != nil {
+			return false
+		}
+		if r.Error != "" {
+			return r.Account == nil && accountRPCError(r.Error) != nil
+		}
+		return r.Account != nil
+	}
+	if r.Account != nil {
 		return false
 	}
 	switch r.Error {
@@ -87,6 +114,25 @@ type controlCall struct {
 	request controlRequest
 	line    []byte
 	reply   chan controlReply
+	slots   chan struct{}
+	ctx     context.Context
+	client  pluginapi.HostHTTPClient
+	origins []string
+
+	// Owned by control, never by the HTTP callbacks.
+	watchdog *time.Timer
+	lastSeq  uint64
+	fetches  map[uint64]context.CancelFunc
+}
+
+func (c *controlCall) finish() {
+	if c.watchdog != nil {
+		c.watchdog.Stop()
+	}
+	for _, cancel := range c.fetches {
+		cancel()
+	}
+	<-c.slots
 }
 
 // A group can restart in the same work directory. Never overwrite an existing
@@ -201,7 +247,7 @@ func startProcess(cmd *exec.Cmd) (*process, error) {
 		_ = stdout.Close()
 		return nil, err
 	}
-	p := &process{cmd: cmd, kill: sync.OnceFunc(kill), done: make(chan struct{}), calls: make(chan controlCall)}
+	p := &process{cmd: cmd, kill: sync.OnceFunc(kill), done: make(chan struct{})}
 	go func() {
 		_ = cmd.Wait()
 		p.kill()
@@ -210,10 +256,19 @@ func startProcess(cmd *exec.Cmd) (*process, error) {
 		_ = os.RemoveAll(cmd.Dir)
 		close(p.done)
 	}()
+	p.startControl(stdin, stdout)
+	return p, nil
+}
+
+func (p *process) startControl(stdin io.Writer, stdout io.Reader) {
+	p.calls = make(chan *controlCall)
+	p.cancels = make(chan string, accountCallLimit+1)
+	p.local = make(chan struct{}, 1)
+	p.accounts = make(chan struct{}, accountCallLimit)
+	p.cleanup = make(chan struct{}, 1)
 	out := make(chan controlReply)
 	go p.readReplies(stdout, out)
 	go p.control(stdin, out)
-	return p, nil
 }
 
 func (p *process) stop() {
@@ -230,64 +285,194 @@ func (p *process) describe(ctx context.Context, id string) (descriptor, error) {
 }
 
 func (p *process) call(ctx context.Context, method, instance string, spec *packageSpec) (controlReply, error) {
+	return p.invoke(ctx, controlRequest{Method: method, Instance: instance, Spec: spec}, nil, nil)
+}
+
+func (p *process) invoke(ctx context.Context, req controlRequest, client pluginapi.HostHTTPClient, origins []string) (controlReply, error) {
 	if err := ctx.Err(); err != nil {
 		return controlReply{}, err
 	}
-	req := controlRequest{Protocol: controlProtocol, ID: rand.Text(), Method: method, Instance: instance, Spec: spec}
-	line, err := json.Marshal(req)
-	if err != nil || len(line) >= controlLimit {
-		return controlReply{}, errors.New("magpie: invalid or oversized control request")
+	slots := p.local
+	if req.Account != nil {
+		slots = p.accounts
+		if req.Account.Op == "cancel" {
+			slots = p.cleanup
+		}
 	}
-	call := controlCall{request: req, line: append(line, '\n'), reply: make(chan controlReply, 1)}
+	// Bound allocations before serializing potentially large imports.
 	select {
 	case <-ctx.Done():
 		return controlReply{}, ctx.Err()
 	case <-p.done:
 		return controlReply{}, errProcessUnavailable
-	case p.calls <- call:
+	case slots <- struct{}{}:
+	}
+	req.Protocol, req.ID = controlProtocol, rand.Text()
+	line, err := json.Marshal(req)
+	if err != nil || len(line) >= controlLimit {
+		<-slots
+		if req.Account != nil {
+			if err != nil {
+				return controlReply{}, errAccountInvalidInput
+			}
+			return controlReply{}, errAccountOversized
+		}
+		return controlReply{}, errors.New("magpie: invalid or oversized control request")
+	}
+	// Do not retain credentials or package options for the lifetime of a call.
+	req.Account, req.Spec = nil, nil
+	call := &controlCall{
+		request: req, line: append(line, '\n'), reply: make(chan controlReply, 1),
+		ctx: ctx, slots: slots, client: client, origins: origins,
 	}
 	select {
 	case <-ctx.Done():
+		<-slots
+		return controlReply{}, ctx.Err()
+	case <-p.done:
+		<-slots
+		return controlReply{}, errProcessUnavailable
+	case p.calls <- call: // control now owns the slot
+	}
+	select {
+	case <-ctx.Done():
+		if req.Method == "account" {
+			select {
+			case p.cancels <- req.ID:
+			case <-call.reply:
+			case <-p.done:
+			}
+		}
 		return controlReply{}, ctx.Err()
 	case <-p.done:
 		return controlReply{}, errProcessUnavailable
 	case res := <-call.reply:
+		if req.Method == "account" && ctx.Err() != nil {
+			return controlReply{}, ctx.Err()
+		}
 		if res.Error != "" {
+			if req.Method == "account" {
+				return controlReply{}, accountRPCError(res.Error)
+			}
 			return controlReply{}, fmt.Errorf("magpie: %s failed", res.Error)
 		}
 		return res, nil
 	}
 }
 
-// P1 has only local, serial control operations. A caller can abandon its
-// buffered result without losing framing or canceling another instance.
+// Only this loop owns the pending table. Neither a long-running hook nor its
+// HTTP calls hold up dispatch of another account's result or cancellation.
 func (p *process) control(stdin io.Writer, out <-chan controlReply) {
+	defer p.kill()
+	pending := make(map[string]*controlCall)
+	defer func() {
+		for _, call := range pending {
+			call.finish()
+		}
+	}()
+	writes := make(chan []byte, accountFetchLimit)
+	go p.writeFrames(stdin, writes)
+	fetched := make(chan accountFetchResult)
+	activeFetches := 0
+	for {
+		var line []byte
+		select {
+		case <-p.done:
+			return
+		case call := <-p.calls:
+			if call.ctx.Err() != nil {
+				call.finish()
+				continue
+			}
+			if call.request.Method == "describe" {
+				call.watchdog = time.AfterFunc(describeLimit, p.kill)
+			}
+			pending[call.request.ID] = call
+			line, call.line = call.line, nil
+		case id := <-p.cancels:
+			call := pending[id]
+			if call == nil {
+				continue
+			}
+			delete(pending, id)
+			call.finish()
+			req := call.request
+			req.Method = "cancel"
+			line, _ = json.Marshal(req)
+			line = append(line, '\n')
+		case res, ok := <-out:
+			if !ok || res.Protocol != controlProtocol {
+				return
+			}
+			call := pending[res.ID]
+			switch res.Method {
+			case "account", "fetch", "abort":
+				// A canceled call may have already queued output. Never grant
+				// callbacks by instance alone or deliver a late result elsewhere.
+				if call == nil || call.request.Method != "account" || call.request.Instance != res.Instance {
+					continue
+				}
+			}
+			if res.Method == "fetch" || res.Method == "abort" {
+				if !res.validCallback() {
+					return
+				}
+				if res.Method == "abort" {
+					call.endFetch(res.Seq)
+					continue
+				}
+				if res.Seq <= call.lastSeq || call.ctx.Err() != nil {
+					continue
+				}
+				call.lastSeq = res.Seq
+				if activeFetches == accountFetchLimit || call.client == nil || len(call.origins) == 0 {
+					line = fetchError(res, "network")
+					break
+				}
+				activeFetches++
+				call.beginFetch(res, fetched, p.done)
+				continue
+			}
+			if call == nil || !res.matches(call.request) {
+				return
+			}
+			delete(pending, res.ID)
+			call.finish()
+			call.reply <- res
+			continue
+		case result := <-fetched:
+			// Count callbacks until they have actually returned, even if
+			// their parent ended or the plugin aborted just this fetch.
+			activeFetches--
+			call := pending[result.id]
+			if call == nil || !call.endFetch(result.seq) || call.ctx.Err() != nil {
+				continue
+			}
+			line = result.line
+		}
+		select {
+		case writes <- line:
+		case <-p.done:
+			return
+		}
+	}
+}
+
+// Watch only the local pipe write. No deadline runs while waiting on an
+// account operation or an upstream connection.
+func (p *process) writeFrames(stdin io.Writer, writes <-chan []byte) {
 	defer p.kill()
 	for {
 		select {
 		case <-p.done:
 			return
-		case <-out: // EOF or unsolicited output between calls
-			return
-		case call := <-p.calls:
-			req := call.request
-			// Startup is already bounded by launch. This watchdog also covers
-			// a blocked write if a plugin has stopped reading the pipe.
-			var watchdog *time.Timer
-			if req.Method == "describe" {
-				watchdog = time.AfterFunc(describeLimit, p.kill)
-			}
-			var res controlReply
-			if _, err := stdin.Write(call.line); err == nil {
-				res = <-out
-			}
-			if watchdog != nil {
-				watchdog.Stop()
-			}
-			if !res.matches(req) {
+		case line := <-writes:
+			watchdog := time.AfterFunc(startupLimit, p.kill)
+			n, err := stdin.Write(line)
+			watchdog.Stop()
+			if err != nil || n != len(line) {
 				return
 			}
-			call.reply <- res
 		}
 	}
 }

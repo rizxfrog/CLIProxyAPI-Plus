@@ -278,6 +278,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.mgmt.SetAutoCheckinService(optionState.autoCheckinService)
 	s.mgmt.SetScheduleService(optionState.scheduleService)
 	s.mgmt.SetPluginModelRefreshHook(optionState.pluginModelRefreshHook)
+	s.mgmt.SetMagpieCatalogHook(optionState.magpieCatalog)
 	s.mgmt.SetEnabledPluginsModelRefreshHook(optionState.enabledPluginsModelRefreshHook)
 	if optionState.localPassword != "" {
 		s.mgmt.SetLocalPassword(optionState.localPassword)

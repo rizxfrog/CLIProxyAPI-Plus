@@ -72,7 +72,7 @@ func OAuthFileProvider(metadata map[string]any) (provider string, pluginRequired
 	if provider == "gemini" {
 		provider = "gemini-cli"
 	}
-	return provider, provider == "gemini-cli"
+	return provider, provider == "gemini-cli" || IsMagpieCredential(metadata)
 }
 
 // OAuthFileIdentity resolves the native provider and display label after the

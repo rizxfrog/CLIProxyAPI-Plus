@@ -143,6 +143,13 @@ func (s *Server) registerManagementV8Routes() {
 	v8.POST("/plugins/:id/quota", s.mgmt.FetchPluginQuota)
 	v8.DELETE("/plugins/:id/quota", s.mgmt.ResetPluginQuota)
 	v8.POST("/plugins/:id/models/refresh", s.mgmt.RefreshPluginModels)
+	v8.GET("/plugins/:id/login-methods", s.mgmt.MagpieLoginMethods)
+	v8.POST("/plugins/:id/login-sessions", s.mgmt.StartMagpieLogin)
+	v8.GET("/plugins/:id/login-sessions/:state", s.mgmt.GetMagpieLogin)
+	v8.POST("/plugins/:id/login-sessions/:state/continue", s.mgmt.ContinueMagpieLogin)
+	v8.DELETE("/plugins/:id/login-sessions/:state", s.mgmt.CancelMagpieLogin)
+	v8.POST("/plugins/:id/import", s.mgmt.ImportMagpieAccounts)
+	v8.GET("/plugins/:id/accounts/:authID/models", s.mgmt.MagpieAccountModels)
 	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead} {
 		v8.Handle(method, "/plugin-routes/:id/*subpath", s.mgmt.InvokePluginManagementRoute)
 	}

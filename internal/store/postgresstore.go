@@ -17,6 +17,7 @@ import (
 	"github.com/MoeForge/moego/json"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -400,6 +401,16 @@ func (s *PostgresStore) List(ctx context.Context) ([]*cliproxyauth.Auth, error) 
 		provider := strings.TrimSpace(valueAsString(metadata["type"]))
 		if provider == "" {
 			provider = "unknown"
+		}
+		if sdkauth.IsMagpieCredential(metadata) {
+			parsed, errParse := sdkauth.ParseStoredPluginAuth(provider, path, normalizeAuthID(id), cliproxyauth.AuthSourcePostgres, []byte(payload), createdAt, updatedAt)
+			if errParse != nil {
+				return nil, errParse
+			}
+			if parsed != nil {
+				auths = append(auths, parsed)
+			}
+			continue
 		}
 		attr := map[string]string{
 			cliproxyauth.AttributePath:          path,

@@ -63,9 +63,16 @@ func (s *Service) registerModelsForAuthWithConfigAndCacheOutcome(ctx context.Con
 		return s.unregisterModelsForAuthFenced(a, fence), nil
 	}
 	if s != nil && s.coreManager != nil {
-		if current, ok := s.coreManager.GetByID(a.ID); !ok || current == nil || current.Disabled {
+		current, ok := s.coreManager.GetByID(a.ID)
+		if !ok || current == nil || current.Disabled {
 			return true, nil
 		}
+		if (coreauth.IsMagpieAuth(a) || coreauth.IsMagpieAuth(current)) && !sameMagpieCatalogGrant(a, current) {
+			return false, nil
+		}
+	}
+	if coreauth.IsMagpieAuth(a) {
+		return s.registerMagpieCatalog(ctx, a, fence, opts)
 	}
 	authKind := a.AuthKind()
 	// Unregister legacy client ID (if present) to avoid double counting

@@ -365,6 +365,7 @@ func (b *Builder) Build() (*Service, error) {
 			service.reloadConfigFromWatcher()
 		}),
 		api.WithPluginModelRefreshHook(service.RefreshPluginModels),
+		api.WithMagpieCatalog(service.MagpieAccountModels),
 		api.WithEnabledPluginsModelRefreshHook(service.RefreshEnabledPluginModels),
 	)
 	return service, nil

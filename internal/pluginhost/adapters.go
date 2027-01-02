@@ -339,6 +339,13 @@ func (h *Host) modelsForAuth(ctx context.Context, onlyPluginID string, auth *cor
 		if onlyPluginID != "" && record.id != onlyPluginID {
 			return AuthModelResult{}
 		}
+		if coreauth.IsMagpieAuth(auth) {
+			// A native plugin (even a replacement with the same logical ID)
+			// must never receive an external account's storage.
+			if record.source == nil || auth.Metadata["magpie_instance"] != record.id || !hasRecordAuthProvider(record) {
+				return AuthModelResult{}
+			}
+		}
 		resp, errModels := h.callModelsForAuth(ctx, record, record.plugin.Capabilities.ModelProvider, auth)
 		if errModels != nil {
 			log.Warnf("pluginhost: models for auth %s failed: %v", auth.ID, errModels)
