@@ -47,6 +47,7 @@ type process struct {
 	local    chan struct{}
 	accounts chan struct{}
 	cleanup  chan struct{}
+	streams  executionIPC
 }
 
 type controlRequest struct {
@@ -59,16 +60,21 @@ type controlRequest struct {
 }
 
 type controlReply struct {
-	Protocol string        `json:"protocol"`
-	ID       string        `json:"id"`
-	Method   string        `json:"method"`
-	Instance string        `json:"instance"`
-	Hello    *bunHello     `json:"hello,omitempty"`
-	Result   *descriptor   `json:"result,omitempty"`
-	Account  *accountReply `json:"account,omitempty"`
-	Error    string        `json:"error,omitempty"`
-	Seq      uint64        `json:"seq,omitempty"`
-	Fetch    *accountFetch `json:"fetch,omitempty"`
+	Protocol string          `json:"protocol"`
+	ID       string          `json:"id"`
+	Method   string          `json:"method"`
+	Instance string          `json:"instance"`
+	Hello    *bunHello       `json:"hello,omitempty"`
+	Result   *descriptor     `json:"result,omitempty"`
+	Account  *accountReply   `json:"account,omitempty"`
+	Error    string          `json:"error,omitempty"`
+	Seq      uint64          `json:"seq,omitempty"`
+	Fetch    *accountFetch   `json:"fetch,omitempty"`
+	Size     *int            `json:"size,omitempty"`
+	Redirect string          `json:"redirect,omitempty"`
+	Head     *executionHead  `json:"head,omitempty"`
+	Data     json.RawMessage `json:"data,omitempty"`
+	Auth     json.RawMessage `json:"auth,omitempty"`
 }
 
 type bunHello struct {
@@ -111,13 +117,14 @@ func (r controlReply) matches(req controlRequest) bool {
 }
 
 type controlCall struct {
-	request controlRequest
-	line    []byte
-	reply   chan controlReply
-	slots   chan struct{}
-	ctx     context.Context
-	client  pluginapi.HostHTTPClient
-	origins []string
+	request   controlRequest
+	line      []byte
+	reply     chan controlReply
+	slots     chan struct{}
+	ctx       context.Context
+	client    pluginapi.HostHTTPClient
+	origins   []string
+	execution *executionCall
 
 	// Owned by control, never by the HTTP callbacks.
 	watchdog *time.Timer
@@ -126,6 +133,9 @@ type controlCall struct {
 }
 
 func (c *controlCall) finish() {
+	if x := c.execution; x != nil && x.terminal == nil {
+		x.complete(errProcessUnavailable)
+	}
 	if c.watchdog != nil {
 		c.watchdog.Stop()
 	}
@@ -262,7 +272,8 @@ func startProcess(cmd *exec.Cmd) (*process, error) {
 
 func (p *process) startControl(stdin io.Writer, stdout io.Reader) {
 	p.calls = make(chan *controlCall)
-	p.cancels = make(chan string, accountCallLimit+1)
+	p.cancels = make(chan string, accountCallLimit+1+executionLimit)
+	p.streams = newExecutionIPC()
 	p.local = make(chan struct{}, 1)
 	p.accounts = make(chan struct{}, accountCallLimit)
 	p.cleanup = make(chan struct{}, 1)
@@ -370,15 +381,39 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 			call.finish()
 		}
 	}()
-	writes := make(chan []byte, accountFetchLimit)
+	writes := make(chan []byte)
 	go p.writeFrames(stdin, writes)
 	fetched := make(chan accountFetchResult)
 	activeFetches := 0
+	// Keep one ordered FIFO (cancel must never pass execute). Backpressure
+	// stream producers, not the dispatcher. Reserve space for every control
+	// call, callback and cancellation even while the pipe is full.
+	var queue [executionLimit + 2*(accountCallLimit+2+executionLimit) + accountFetchLimit][]byte
+	first, queued := 0, 0
 	for {
+		var writer chan []byte
+		if queued != 0 {
+			writer = writes
+		}
+		var streams <-chan executionWrite
+		if queued < executionLimit {
+			streams = p.streams.writes
+		}
 		var line []byte
 		select {
 		case <-p.done:
 			return
+		case writer <- queue[first]:
+			queue[first] = nil
+			first = (first + 1) % len(queue)
+			queued--
+			continue
+		case event := <-streams:
+			call := pending[event.id]
+			if call == nil || call.ctx.Err() != nil || !call.execution.outbound(event) {
+				continue
+			}
+			line = event.line
 		case call := <-p.calls:
 			if call.ctx.Err() != nil {
 				call.finish()
@@ -395,7 +430,11 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 				continue
 			}
 			delete(pending, id)
+			completed := call.execution != nil && call.execution.terminal != nil
 			call.finish()
+			if completed {
+				continue
+			}
 			req := call.request
 			req.Method = "cancel"
 			line, _ = json.Marshal(req)
@@ -405,6 +444,29 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 				return
 			}
 			call := pending[res.ID]
+			if call != nil && call.execution != nil {
+				if call.ctx.Err() != nil {
+					continue
+				}
+				line, ok = call.execution.inbound(res)
+				if !ok {
+					return
+				}
+				if line == nil {
+					continue
+				}
+				break
+			}
+			if call == nil && res.executionMethod() {
+				// In-flight chunks and callbacks can race a parent's cancel.
+				if res.ID == "" || res.Instance == "" || !res.validExecutionFrame() {
+					return
+				}
+				continue
+			}
+			if res.Size != nil || res.Redirect != "" || res.Head != nil || res.Data != nil || res.Auth != nil {
+				return
+			}
 			switch res.Method {
 			case "account", "fetch", "abort":
 				// A canceled call may have already queued output. Never grant
@@ -450,11 +512,11 @@ func (p *process) control(stdin io.Writer, out <-chan controlReply) {
 			}
 			line = result.line
 		}
-		select {
-		case writes <- line:
-		case <-p.done:
+		if queued == len(queue) {
 			return
 		}
+		queue[(first+queued)%len(queue)] = line
+		queued++
 	}
 }
 

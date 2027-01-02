@@ -513,8 +513,11 @@ ten-minute session. Never send credentials or codes in query parameters.
 `POST /import` accepts up to 64 `texts` and reports individual successes and
 errors. `POST /models/refresh` refreshes discovery. `GET /accounts/:authID/models`
 returns an authoritative `models` array, possibly empty, or 404 when unavailable.
-These catalogs are not inference registrations. See the
-[deployment and recovery guide](providers/magpie-p2_CN.md).
+Catalog visibility does not grant inference. Only live account models explicitly
+approved in the local policy's `execution` section receive provider-prefixed
+routes. A provider with `auth.usage` can report read-only quota; querying it
+does not clear cooldowns or reset the upstream allowance. See the
+[account guide](providers/magpie-p2_CN.md) and [execution policy](providers/magpie-p3_CN.md).
 
 The following plugin paths retain their original contracts.
 

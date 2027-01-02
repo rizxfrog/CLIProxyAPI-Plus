@@ -178,6 +178,9 @@ func preserveRequestedModelSuffix(requestedModel, resolved string) string {
 }
 
 func (m *Manager) usesPublishedModelRoutes(auth *Auth) bool {
+	if IsMagpieAuth(auth) {
+		return true
+	}
 	if auth == nil || strings.TrimSpace(auth.Attributes[homeUpstreamModelAttributeKey]) != "" {
 		return false
 	}
@@ -188,6 +191,9 @@ func publishedModelRouteForAuth(reg *registry.ModelRegistry, auth *Auth, routeMo
 	isCopilot := isCopilotAuth(auth)
 	exact, fallback := PublishedModelCandidates(auth.Provider, routeModel)
 	route := reg.LookupClientModelRoute(auth.ID, exact, fallback)
+	if IsMagpieAuth(auth) && !pluginRouteAllowed(auth, route.ID, route.SourceModelID) {
+		return registry.ClientModelRouteInfo{}
+	}
 	route.SourceModelID = publishedSourceModelID(route.SourceModelID, route.MetadataModelID, isCopilot)
 	if isCopilot && route.SourceModelID == "" {
 		return registry.ClientModelRouteInfo{}
@@ -217,6 +223,9 @@ func publishedSourceModelID(sourceID, metadataID string, legacyCopilot bool) str
 func (m *Manager) publishedModelExecutionAliasResult(auth *Auth, routeModel string) (OAuthModelAliasResult, bool) {
 	if !m.usesPublishedModelRoutes(auth) {
 		return OAuthModelAliasResult{}, false
+	}
+	if IsMagpieAuth(auth) && !m.localExecutionAllowed() {
+		return OAuthModelAliasResult{}, true
 	}
 	route := publishedModelRouteForAuth(registry.GetGlobalRegistry(), auth, routeModel)
 	if route.SourceModelID == "" {

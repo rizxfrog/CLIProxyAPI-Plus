@@ -1776,7 +1776,7 @@ func deleteRequestHeaderFold(headers http.Header, key string) {
 }
 
 func executorForAuth(executor ProviderExecutor, auth *Auth) ProviderExecutor {
-	if auth.AuthKind() == AuthKindAPIKey {
+	if auth.AuthKind() == AuthKindAPIKey && !IsMagpieAuth(auth) {
 		if scoped, ok := executor.(APIKeyConfigExecutor); ok {
 			return scoped.ForAPIKey()
 		}
@@ -2167,9 +2167,22 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			attemptStart := startExec
 			var preRefreshExecErr error
 			var resp cliproxyexecutor.Response
+			execute := func() (cliproxyexecutor.Response, error) {
+				callCtx := execCtx
+				if IsMagpieAuth(auth) {
+					attempt, cancel := context.WithCancel(execCtx)
+					defer cancel()
+					bound, err := m.bindPluginExecution(attempt, executor, auth, routeModel, &execReq, &activeAuth)
+					if err != nil {
+						return cliproxyexecutor.Response{}, err
+					}
+					callCtx = bound
+				}
+				return executor.Execute(callCtx, auth, execReq, execOpts)
+			}
 			errExec := errIntercept
 			if errExec == nil {
-				resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+				resp, errExec = execute()
 			}
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -2197,7 +2210,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					attemptStart = startRetry
-					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+					resp, errExec = execute()
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					if !executorReportsAntigravityBusinessAttempt(executor) && (errExec == nil || hasUpstreamExecutionAttempt(errExec)) {
@@ -2528,9 +2541,17 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 			attemptStart := startExec
 			var preRefreshExecErr error
 			var resp cliproxyexecutor.Response
+			count := func() (cliproxyexecutor.Response, error) {
+				if IsMagpieAuth(auth) {
+					if _, err := m.bindPluginExecution(execCtx, executor, auth, routeModel, &execReq, nil); err != nil {
+						return cliproxyexecutor.Response{}, err
+					}
+				}
+				return executor.CountTokens(execCtx, auth, execReq, execOpts)
+			}
 			errExec := errIntercept
 			if errExec == nil {
-				resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+				resp, errExec = count()
 			}
 			syncActiveAuth()
 			errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
@@ -2557,7 +2578,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
 					attemptStart = startRetry
-					resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+					resp, errExec = count()
 					syncActiveAuth()
 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
 					if !executorReportsAntigravityBusinessAttempt(executor) && (errExec == nil || hasUpstreamExecutionAttempt(errExec)) {
@@ -3965,7 +3986,10 @@ func (m *Manager) prepareHomeAuthSnapshot(ctx context.Context, executor Provider
 
 func (m *Manager) prepareRequestAuth(ctx context.Context, executor ProviderExecutor, auth *Auth) (*Auth, error) {
 	if IsMagpieAuth(auth) {
-		return nil, &Error{Code: "not_supported", Message: "plugin account does not support execution"}
+		if m.pluginExecutionRevision(executor, auth) == 0 {
+			return nil, pluginExecutionDenied()
+		}
+		return auth, nil
 	}
 	if m == nil || executor == nil || auth == nil {
 		return auth, nil
@@ -4444,10 +4468,15 @@ type RequestPreparer interface {
 }
 
 func executorKeyFromAuth(auth *Auth) string {
-	// Catalog-only accounts have no execution contract, including when an
-	// embedder registers a provider or OpenAI-compatible fallback by name.
-	if auth == nil || IsMagpieAuth(auth) {
+	if auth == nil {
 		return ""
+	}
+	if IsMagpieAuth(auth) {
+		// Never honor compatibility routing overrides for opaque credentials.
+		if !pluginExecutionEnabled(auth) {
+			return ""
+		}
+		return strings.ToLower(strings.TrimSpace(auth.Provider))
 	}
 	if auth.Attributes != nil {
 		providerKey := strings.TrimSpace(auth.Attributes["provider_key"])
@@ -4642,7 +4671,7 @@ func (m *Manager) InjectCredentials(req *http.Request, authID string) error {
 	a := m.auths[authID]
 	var authClone *Auth
 	var exec ProviderExecutor
-	if a != nil {
+	if a != nil && !IsMagpieAuth(a) {
 		authClone = a.Clone()
 		exec, _ = m.executorLocked(executorKeyFromAuth(a))
 	}
@@ -4685,6 +4714,9 @@ func (m *Manager) PrepareHttpRequest(ctx context.Context, auth *Auth, req *http.
 	}
 	if ctx != nil {
 		*req = *req.WithContext(ctx)
+	}
+	if IsMagpieAuth(auth) {
+		return pluginExecutionDenied()
 	}
 	providerKey := executorKeyFromAuth(auth)
 	if providerKey == "" {
@@ -4737,6 +4769,9 @@ func (m *Manager) HttpRequest(ctx context.Context, auth *Auth, req *http.Request
 	}
 	if req == nil {
 		return nil, &Error{Code: "invalid_request", Message: "http request is nil"}
+	}
+	if IsMagpieAuth(auth) {
+		return nil, pluginExecutionDenied()
 	}
 	providerKey := executorKeyFromAuth(auth)
 	if providerKey == "" {

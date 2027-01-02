@@ -1573,7 +1573,8 @@ plugins:
   # Optional trusted local Magpie provider discovery. Requires a separate
   # CLIPROXY_BUN_POLICY file, Bun >=1.4 and <2, and explicitly enabled instances.
   # Static discovery only unless the local policy also grants accounts: true.
-  # No remote installs or inference. See docs/providers/magpie-p2_CN.md.
+  # No remote installs. Inference requires a separate per-provider execution
+  # grant in that file, not here. See docs/providers/magpie-p3_CN.md.
   # runtimes:
   #   bun:
   #     enabled: true

@@ -9,8 +9,8 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-// A catalog is evidence for one credential and one source lease, not an
-// inference registration. Never retain the auth, its storage or the lease.
+// A catalog is evidence for one credential and one source lease. It is
+// distinct from the approved routes; neither retains the grant or lease.
 type magpieCatalogKey struct {
 	authID, provider, instance, revision string
 	registrationEpoch, registryEpoch     uint64
@@ -20,6 +20,7 @@ type magpieCatalogKey struct {
 type magpieModelCatalog struct {
 	key    magpieCatalogKey
 	models []*ModelInfo
+	routes magpieRouteBinding
 }
 
 func sameMagpieCatalogGrant(a, current *coreauth.Auth) bool {
@@ -29,6 +30,8 @@ func sameMagpieCatalogGrant(a, current *coreauth.Auth) bool {
 	currentRevision, _ := current.Metadata["magpie_revision"].(string)
 	return a.RegistrationEpoch == current.RegistrationEpoch && a.Generation == current.Generation &&
 		a.Provider == current.Provider && instance == currentInstance && revision == currentRevision &&
+		a.RequiresSignIn == current.RequiresSignIn &&
+		(a.Metadata["magpie_execution"] == true) == (current.Metadata["magpie_execution"] == true) &&
 		(a.Metadata["magpie_refresh_pending"] == revision) == (current.Metadata["magpie_refresh_pending"] == revision)
 }
 
@@ -80,23 +83,39 @@ func (s *Service) registerMagpieCatalog(ctx context.Context, a *coreauth.Auth, f
 	if s == nil || s.coreManager == nil || a.Status == coreauth.StatusDisabled {
 		return s.unregisterModelsForAuthFenced(a, fence), nil
 	}
-	// A reused ID might still carry routes from its previous owner. Remove
-	// them before discovery, including when the hook later fails or stalls.
-	if fence.registryEpoch != 0 && len(GlobalModelRegistry().GetModelsForClient(a.ID)) != 0 {
-		if !fence.publishIfCurrent(s, a.ID, func() bool {
-			epoch, ok := registry.GetGlobalRegistry().ReplaceClientModels(a.ID, a.Provider, fence.registryEpoch, nil)
-			fence.registryEpoch = epoch
-			return ok
-		}) {
-			return false, nil
-		}
-	}
 	key, active := s.magpieCatalogKey(a, fence.registryEpoch)
 	if !active {
 		return s.unregisterModelsForAuthFenced(a, fence), nil
 	}
 	if opts.allowPluginModelsForID != "" && opts.allowPluginModelsForID != key.instance {
 		return true, nil
+	}
+	cached, _ := s.magpieCatalogs.Load(a.ID)
+	previous, _ := cached.(*magpieModelCatalog)
+	if previous != nil && previous.key == key && opts.allowPluginModelsForID == "" {
+		if a.Metadata["magpie_execution"] != true && !previous.routes.enabled {
+			return true, nil
+		}
+		// Config, exclusions, aliases and the registered executor can change
+		// independently of the grant. Reproject without another network call.
+		return s.publishMagpieCatalog(ctx, a, fence, key, previous.models)
+	}
+	// Clear a reused ID or a retired lease before a potentially slow lookup.
+	// A trusted same-account renewal can keep its routes until discovery
+	// succeeds, including when auth.set precedes the attempt's first fetch.
+	if fence.registryEpoch != 0 && !previous.accepts(a, key.runtimeGeneration, fence.registryEpoch) && len(GlobalModelRegistry().GetModelsForClient(a.ID)) != 0 {
+		if !s.coreManager.PublishIfRegistrationCurrentContext(ctx, a.ID, fence.registrationEpoch, fence.prefix, fence.provider, fence.disabled, fence.authKind, fence.attributes, func(current *coreauth.Auth) bool {
+			if !sameMagpieCatalogGrant(a, current) {
+				return false
+			}
+			epoch, ok := registry.GetGlobalRegistry().ReplaceClientModels(a.ID, a.Provider, fence.registryEpoch, nil)
+			fence.registryEpoch = epoch
+			key.registryEpoch = epoch
+			return ok
+		}) {
+			return false, ctx.Err()
+		}
+		s.coreManager.RefreshSchedulerEntry(a.ID)
 	}
 	// The watcher, startup registration and a post-commit notification may
 	// observe the same credential. Only explicit refresh bypasses a hit.
@@ -105,9 +124,6 @@ func (s *Service) registerMagpieCatalog(ctx context.Context, a *coreauth.Auth, f
 			return true, nil
 		}
 		defer s.magpieLoads.Delete(key)
-		if cached, ok := s.magpieCatalogs.Load(a.ID); ok && cached.(*magpieModelCatalog).key == key {
-			return true, nil
-		}
 		if GlobalModelRegistry().ClientRegistrationEpoch(a.ID) != fence.registryEpoch {
 			return false, nil
 		}
@@ -122,24 +138,7 @@ func (s *Service) registerMagpieCatalog(ctx context.Context, a *coreauth.Auth, f
 	if !result.Handled || result.Provider != key.provider || result.Auth != nil {
 		return true, errors.New("magpie: account model discovery unavailable")
 	}
-	if current, ok := s.magpieCatalogKey(a, fence.registryEpoch); !ok || current != key {
-		return true, errors.New("magpie: model owner changed during discovery")
-	}
-	// Serialize against auth replacement and registry publication. Advance the
-	// same epoch as routed catalogs, but remove rather than register routes.
-	published := s.coreManager.PublishIfRegistrationCurrentContext(ctx, a.ID, fence.registrationEpoch, fence.prefix, fence.provider, fence.disabled, fence.authKind, fence.attributes, func(current *coreauth.Auth) bool {
-		if !sameMagpieCatalogGrant(a, current) || ctx.Err() != nil {
-			return false
-		}
-		epoch, ok := registry.GetGlobalRegistry().ReplaceClientModels(a.ID, a.Provider, fence.registryEpoch, nil)
-		if !ok {
-			return false
-		}
-		key.registryEpoch = epoch
-		s.magpieCatalogs.Store(a.ID, &magpieModelCatalog{key: key, models: result.Models})
-		return true
-	})
-	return published, ctx.Err()
+	return s.publishMagpieCatalog(ctx, a, fence, key, result.Models)
 }
 
 // Refresh commits may suppress their own watcher events. Schedule discovery

@@ -230,6 +230,7 @@ type lease struct {
 	caps                                    accountCapabilities
 	origins                                 []string
 	accounts                                *accountState
+	execution                               *executionApproval
 }
 
 func (g *group) candidatesLocked() []pluginhost.CapabilityCandidate {
@@ -249,8 +250,18 @@ func (g *group) candidatesLocked() []pluginhost.CapabilityCandidate {
 					l.origins = a.Origins
 					l.accounts = newAccountState(g.ctx)
 					caps.AuthProvider = l
+					if l.caps.Usage {
+						caps.QuotaProvider = l
+					}
 					if l.caps.Models {
 						caps.ModelProvider = l
+						if policy, approved := a.Execution[js]; approved && l.caps.Loader {
+							l.execution = &policy
+							caps.Executor = l
+							caps.ExecutorModelScope = pluginapi.ExecutorModelScopeOAuth
+							caps.ExecutorInputFormats = policy.formats()
+							caps.ExecutorOutputFormats = caps.ExecutorInputFormats
+						}
 					}
 				}
 			}

@@ -2609,8 +2609,8 @@ func (m *Manager) routeAwareSelectionRequired(auth *Auth, routeModel string) boo
 		return true
 	}
 	if m.usesPublishedModelRoutes(auth) {
-		if isCopilotAuth(auth) {
-			// Copilot's suffix validation and exact plugin routes require per-credential selection.
+		if isCopilotAuth(auth) || IsMagpieAuth(auth) {
+			// Suffix validation and exact plugin routes require per-credential selection.
 			return true
 		}
 		registryRef := registry.GetGlobalRegistry()

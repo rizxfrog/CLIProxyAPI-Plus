@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginwire"
 
@@ -468,11 +469,18 @@ func (h *Host) commitExecutorState(
 }
 
 func newExecutorAdapterRegistration(h *Host, record capabilityRecord, provider string, executor pluginapi.ProviderExecutor) executorRegistration {
+	// A static capability lease does not imply account-scoped inference or
+	// delegated finalization. Its generation is already in the artifact path.
+	accountSource := record.source
+	if _, resolves := executor.(sourceFormatResolver); !resolves && !hasRecordAuthProvider(record) {
+		accountSource = nil
+	}
 	return executorRegistration{
 		provider: provider,
 		adapter: &executorAdapter{
 			host:              h,
 			pluginID:          record.id,
+			source:            accountSource,
 			generation:        record.runtimeGeneration(),
 			path:              record.path,
 			version:           record.version,
@@ -774,6 +782,8 @@ func (h *Host) modelProvidersForPlugin(pluginID string) []string {
 
 type executorAdapter struct {
 	host              *Host
+	source            *sourceLease
+	catalogGate       atomic.Pointer[accountCatalogGate]
 	generation        uint64
 	pluginID          string
 	path              string
@@ -808,6 +818,12 @@ func (a *executorAdapter) UsageExecutorType() string {
 }
 
 func (a *executorAdapter) executionAvailabilityError(auth *coreauth.Auth) error {
+	if (a != nil && a.source != nil) || coreauth.IsMagpieAuth(auth) {
+		if !a.AllowsPluginAccount(auth) {
+			return coreauth.NewRequestScopedError("plugin account executor is unavailable", http.StatusServiceUnavailable)
+		}
+		return nil
+	}
 	if a != nil && a.homeAuthProvider != "" {
 		if a.executor != nil && strings.EqualFold(strings.TrimSpace(authProvider(auth)), a.homeAuthProvider) &&
 			a.host.homeExecutorAvailable(a.pluginID, a.homePlugin, a.homeAuthProvider) {
@@ -935,6 +951,8 @@ func (a *executorAdapter) newUsageReporter(ctx context.Context, auth *coreauth.A
 
 type preparedExecutorCall struct {
 	req             coreexecutor.Request
+	sourceFinalizer helps.PayloadFinalizer
+	sourceStop      context.CancelFunc
 	opts            coreexecutor.Options
 	inputRequested  sdktranslator.Format
 	requestedFormat sdktranslator.Format
@@ -942,16 +960,12 @@ type preparedExecutorCall struct {
 	outputFormat    sdktranslator.Format
 }
 
-func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecutor.Request, opts coreexecutor.Options) (preparedExecutorCall, error) {
+func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecutor.Request, opts coreexecutor.Options, inference bool) (preparedExecutorCall, error) {
 	inputRequested := executorInputFormat(req, opts)
 	requestedFormat := executorRequestedFormat(req, opts)
-	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
-	if errInput != nil {
-		return preparedExecutorCall{}, errInput
-	}
-	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
-	if errOutput != nil {
-		return preparedExecutorCall{}, errOutput
+	inputFormat, outputFormat, errFormats := a.selectExecutorFormats(req, opts)
+	if errFormats != nil {
+		return preparedExecutorCall{}, errFormats
 	}
 	if inputRequested == sdktranslator.FormatOpenAIResponse {
 		if errExpand := a.expandResponsesCompactionCapsules(ctx, &req, &opts, inputFormat); errExpand != nil {
@@ -961,13 +975,29 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 
 	grant, local := homeplugins.ExecutorGrant(ctx)
 	baseModel := strings.TrimSpace(req.Model)
-	if local {
-		baseModel = grant.Model
-	}
-	modelInfo := a.lookupPluginModelInfo(baseModel)
-	if parsed := thinking.ParseSuffix(req.Model); !local && parsed.HasSuffix && modelInfo == nil {
-		baseModel = strings.TrimSpace(parsed.ModelName)
+	var modelInfo *registry.ModelInfo
+	if a.source != nil {
+		baseModel = thinking.ParseSuffix(req.Model).ModelName
+		if len(opts.OriginalRequest) == 0 {
+			opts.OriginalRequest = req.Payload
+		}
+		// The Chat-to-Messages stream translator also reads the downstream
+		// stream flag. Direct SDK callers may only set it on Options.
+		if opts.Stream && inputFormat == sdktranslator.FormatOpenAI && requestedFormat == sdktranslator.FormatClaude &&
+			!ojson.GetBytesNoCopy(opts.OriginalRequest, "stream").Bool() {
+			original := ojson.NewDoc(opts.OriginalRequest)
+			helps.SetBoolIfDifferentDoc(original, "stream", true)
+			opts.OriginalRequest = original.Bytes()
+		}
+	} else {
+		if local {
+			baseModel = grant.Model
+		}
 		modelInfo = a.lookupPluginModelInfo(baseModel)
+		if parsed := thinking.ParseSuffix(req.Model); !local && parsed.HasSuffix && modelInfo == nil {
+			baseModel = strings.TrimSpace(parsed.ModelName)
+			modelInfo = a.lookupPluginModelInfo(baseModel)
+		}
 	}
 	if baseModel == "" {
 		baseModel = req.Model
@@ -985,7 +1015,7 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 			setLocalExecutorBodyModel(doc, baseModel)
 			req.Payload = doc.Bytes()
 		}
-		translated := sdktranslator.TranslateRequestEnvelope(context.Background(), inputRequested, inputFormat, sdktranslator.RequestEnvelope{
+		translated := executorTranslators(a.source != nil, inputFormat).TranslateRequestEnvelope(context.Background(), inputRequested, inputFormat, sdktranslator.RequestEnvelope{
 			Format: inputRequested,
 			Model:  baseModel,
 			Stream: opts.Stream,
@@ -998,7 +1028,7 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 		updatesChanged = translated.ConfigurationUpdatesChanged
 	}
 	_, hasResolvedModelInfo := coreauth.ResolvedModelInfo(req)
-	hasPluginThinkingTarget := hasResolvedModelInfo || modelInfo != nil ||
+	hasPluginThinkingTarget := a.source != nil || hasResolvedModelInfo || modelInfo != nil ||
 		registry.LookupModelInfo(baseModel, a.provider) != nil ||
 		thinking.GetProviderApplier(a.provider) != nil
 	if local || hasPluginThinkingTarget {
@@ -1006,7 +1036,10 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 	}
 	originalTranslated := nativeReq.Payload
 	doc := ojson.NewDoc(nativeReq.Payload)
-	if local {
+	if a.source != nil {
+		helps.SetStringIfDifferentDoc(doc, "model", baseModel)
+		helps.SetBoolIfDifferentDoc(doc, "stream", opts.Stream)
+	} else if local {
 		setLocalExecutorBodyModel(doc, baseModel)
 		original := ojson.NewDoc(opts.OriginalRequest)
 		setLocalExecutorBodyModel(original, baseModel)
@@ -1039,23 +1072,26 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 			return preparedExecutorCall{}, errSet
 		}
 	}
-	// User payload rules are the last host-side mutation before the plugin sees
-	// the request, matching on the suffix-free model like the built-in executors
-	// and using the canonical client format as source protocol.
-	if a.host != nil {
-		if cfg := a.host.currentRuntimeConfig(); cfg != nil {
-			finalizeOpts := opts
-			if inputRequested != "" {
-				finalizeOpts.SourceFormat = inputRequested
-			}
-			if len(req.Metadata) > 0 {
-				finalizeOpts.Metadata = mergeExecutorMetadata(req.Metadata, opts.Metadata)
-			}
-			root := ""
-			if inputFormat == sdktranslator.FormatAntigravity || wrappedGemini {
-				root = "request"
-			}
-			finalize := helps.NewPayloadFinalizer(cfg, a.provider, baseModel, inputFormat.String(), root, originalTranslated, req, finalizeOpts)
+	// Native executors receive the finalized body. An authorized source loader
+	// can still rewrite it, so its HTTP callback owns this attempt's only pass.
+	var sourceFinalizer helps.PayloadFinalizer
+	deferToSource := inference && a.source != nil
+	if cfg := a.host.currentRuntimeConfig(); cfg != nil || deferToSource {
+		finalizeOpts := opts
+		if inputRequested != "" {
+			finalizeOpts.SourceFormat = inputRequested
+		}
+		if len(req.Metadata) > 0 {
+			finalizeOpts.Metadata = mergeExecutorMetadata(req.Metadata, opts.Metadata)
+		}
+		root := ""
+		if inputFormat == sdktranslator.FormatAntigravity || wrappedGemini {
+			root = "request"
+		}
+		finalize := helps.NewPayloadFinalizer(cfg, a.provider, baseModel, inputFormat.String(), root, originalTranslated, req, finalizeOpts)
+		if deferToSource {
+			sourceFinalizer = finalize
+		} else {
 			helps.FinalizePayloadDoc(helps.WithPayloadFinalizer(context.Background(), finalize), doc)
 		}
 	}
@@ -1068,6 +1104,7 @@ func (a *executorAdapter) prepareExecutorCall(ctx context.Context, req coreexecu
 
 	return preparedExecutorCall{
 		req:             nativeReq,
+		sourceFinalizer: sourceFinalizer,
 		opts:            nativeOpts,
 		inputRequested:  inputRequested,
 		requestedFormat: requestedFormat,
@@ -1099,6 +1136,10 @@ func (a *executorAdapter) lookupPluginModelInfo(baseModel string) *registry.Mode
 func (a *executorAdapter) RequestToFormat(req coreexecutor.Request, opts coreexecutor.Options) sdktranslator.Format {
 	if a == nil {
 		return ""
+	}
+	if a.source != nil {
+		format, _, _ := a.selectExecutorFormats(req, opts)
+		return format
 	}
 	inputRequested := executorInputFormat(req, opts)
 	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
@@ -1231,7 +1272,7 @@ func (a *executorAdapter) translateExecutorResponse(ctx context.Context, prepare
 		}
 		return bytes.Join(frames, nil)
 	}
-	out := sdktranslator.TranslateNonStream(ctx, prepared.outputFormat, prepared.requestedFormat, prepared.req.Model, originalRequest, prepared.req.Payload, payload, param)
+	out := executorTranslators(a.source != nil, prepared.outputFormat).TranslateNonStream(ctx, prepared.outputFormat, prepared.requestedFormat, prepared.req.Model, originalRequest, prepared.req.Payload, payload, param)
 	if prepared.requestedFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
@@ -1264,13 +1305,13 @@ func (a *executorAdapter) translateExecutorStreamChunks(ctx context.Context, pre
 	sameFormat := prepared.outputFormat == prepared.requestedFormat
 	// Responses always enters translation so its usage-details normalization
 	// in translateExecutorStreamPayload keeps running for same-format streams.
-	if sameFormat && prepared.requestedFormat != sdktranslator.FormatOpenAIResponse && !sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) && !a.host.hasResponseTranslationHooks() {
+	if a.source == nil && sameFormat && prepared.requestedFormat != sdktranslator.FormatOpenAIResponse && !sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) && !a.host.hasResponseTranslationHooks() {
 		return in
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if sameFormat && sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) {
+	if a.source == nil && sameFormat && sdktranslator.HasStreamResponseTransformer(prepared.outputFormat, prepared.requestedFormat) {
 		in = deframeExecutorSSEChunks(ctx, in)
 	}
 	attempt, cancelAttempt := context.WithCancel(ctx)
@@ -1279,21 +1320,37 @@ func (a *executorAdapter) translateExecutorStreamChunks(ctx context.Context, pre
 	go func() {
 		defer cancelAttempt()
 		defer close(out)
+		if prepared.sourceStop != nil {
+			defer prepared.sourceStop()
+		}
 		var param any
+		failed := false
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case chunk, ok := <-in:
 				if !ok {
-					a.emitTranslatedExecutorStreamTail(ctx, prepared, out, &param)
+					if !failed {
+						a.emitTranslatedExecutorStreamTail(ctx, prepared, out, &param)
+					}
 					return
+				}
+				if failed {
+					continue // Drain the observer after canceling a failed source.
 				}
 				if chunk.Err != nil {
 					_ = sendExecutorPluginStreamChunk(ctx, out, chunk)
+					failed = a.source != nil
 					continue
 				}
 				frames := a.translateExecutorStreamPayload(ctx, prepared, chunk.Payload, &param)
+				if a.source != nil && sourceStreamTranslationFailed(prepared, frames, param) {
+					failed = true
+					prepared.sourceStop()
+					_ = sendExecutorPluginStreamChunk(ctx, out, pluginapi.ExecutorStreamChunk{Err: sourceTranslationError()})
+					continue
+				}
 				for _, frame := range frames {
 					if !sendExecutorPluginStreamChunk(ctx, out, pluginapi.ExecutorStreamChunk{Payload: frame}) {
 						return
@@ -1310,13 +1367,18 @@ func (a *executorAdapter) translateExecutorStreamPayload(ctx context.Context, pr
 	if len(originalRequest) == 0 {
 		originalRequest = prepared.req.Payload
 	}
-	frames := sdktranslator.TranslateStream(ctx, prepared.outputFormat, prepared.requestedFormat, prepared.req.Model, originalRequest, prepared.req.Payload, payload, param)
+	frames := executorTranslators(a.source != nil, prepared.outputFormat).TranslateStream(ctx, prepared.outputFormat, prepared.requestedFormat, prepared.req.Model, originalRequest, prepared.req.Payload, payload, param)
 	if executorStreamTranslationFellBack(prepared, payload, frames) {
 		return nil
 	}
 	if prepared.requestedFormat == sdktranslator.FormatOpenAIResponse {
 		for i, frame := range frames {
 			frames[i] = helps.EnsureResponsesUsageDetails(frame)
+		}
+	}
+	if a.source != nil && prepared.outputFormat == prepared.requestedFormat && prepared.outputFormat != sdktranslator.FormatOpenAI {
+		for i, frame := range frames {
+			frames[i] = sourceNamedEvent(frame)
 		}
 	}
 	return frames
@@ -1341,6 +1403,10 @@ func (a *executorAdapter) emitTranslatedExecutorStreamTail(ctx context.Context, 
 		return
 	}
 	frames := a.translateExecutorStreamPayload(ctx, prepared, tail, param)
+	if a.source != nil && sourceStreamTranslationFailed(prepared, frames, *param) {
+		_ = sendExecutorPluginStreamChunk(ctx, out, pluginapi.ExecutorStreamChunk{Err: sourceTranslationError()})
+		return
+	}
 	for _, frame := range frames {
 		if !sendExecutorPluginStreamChunk(ctx, out, pluginapi.ExecutorStreamChunk{Payload: frame}) {
 			return
@@ -1437,7 +1503,10 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 	}()
 
 	a.debugLogStaticSelection(ctx, auth, req.Model)
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
+	if a.source != nil {
+		opts.Stream = false
+	}
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, true)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, nil, errPrepare
 	}
@@ -1448,19 +1517,22 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 		ctx = reporter.Upstream.WithContext(ctx)
 	}
 
-	pluginReq := buildExecutorRequestForCall(ctx, a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
+	pluginReq := a.pluginRequest(ctx, auth, &prepared)
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return coreexecutor.Response{}, nil, errLocal
 		}
 	}
-	if a.homeAuthProvider != "" {
+	if a.homeAuthProvider != "" || a.source != nil {
 		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
 			return coreexecutor.Response{}, nil, errAvailable
 		}
 	}
-	pluginResp, errExecute := a.executor.Execute(ctx, pluginReq)
+	pluginResp, errExecute := a.executor.Execute(prepared.executionContext(ctx), pluginReq)
 	if errExecute != nil {
+		if a.source != nil && len(pluginResp.Payload) > 0 {
+			reporter.PublishFailureWithDetail(ctx, helps.ParsePluginExecutorResponseUsage(prepared.outputFormat.String(), pluginResp.Payload), errExecute)
+		}
 		return coreexecutor.Response{}, nil, a.homeLocalExecutorError(ctx, errExecute)
 	}
 
@@ -1476,10 +1548,23 @@ func (a *executorAdapter) executePreparedWithAttribution(ctx context.Context, au
 		helps.ObservePluginUsageMeasurements(ctx, a.pluginID, pluginResp.UsageMeasurements)
 	}
 
+	var state any
+	var param *any
+	if a.source != nil {
+		param = &state
+	}
 	translatedResp := coreexecutor.Response{
-		Payload:  a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, nil),
+		Payload:  a.translateExecutorResponse(ctx, prepared, pluginResp.Payload, false, param),
 		Metadata: cloneAnyMap(pluginResp.Metadata),
 		Headers:  cloneHeader(pluginResp.Headers),
+	}
+	if a.source != nil {
+		_, claudeError := helps.TranslatedClaudeErrorPayload(prepared.requestedFormat, translatedResp.Payload)
+		if len(translatedResp.Payload) == 0 || helps.ApplyPatchTranslationError(state) != nil || claudeError {
+			errTranslation := sourceTranslationError()
+			reporter.PublishFailureWithDetail(ctx, detail, errTranslation)
+			return coreexecutor.Response{}, nil, errTranslation
+		}
 	}
 	if finalize != nil {
 		finalResp, errFinalize := finalize(translatedResp)
@@ -1577,7 +1662,10 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 	}()
 
 	a.debugLogStaticSelection(ctx, auth, req.Model)
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
+	if a.source != nil {
+		opts.Stream = true
+	}
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, true)
 	if errPrepare != nil {
 		return nil, nil, errPrepare
 	}
@@ -1588,19 +1676,29 @@ func (a *executorAdapter) executeStreamWithAttribution(ctx context.Context, auth
 		streamCtx = reporter.Upstream.WithContext(streamCtx)
 	}
 
-	pluginReq := buildExecutorRequestForCall(streamCtx, a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
+	pluginReq := a.pluginRequest(streamCtx, auth, &prepared)
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return nil, nil, errLocal
 		}
 	}
-	if a.homeAuthProvider != "" {
+	if a.homeAuthProvider != "" || a.source != nil {
 		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
 			return nil, nil, errAvailable
 		}
 	}
-	pluginResp, errExecuteStream := a.executor.ExecuteStream(streamCtx, pluginReq)
-	if errExecuteStream != nil {
+	attemptCtx := prepared.executionContext(streamCtx)
+	if a.source != nil {
+		attemptCtx, prepared.sourceStop = context.WithCancel(attemptCtx)
+	}
+	pluginResp, errExecuteStream := a.executor.ExecuteStream(attemptCtx, pluginReq)
+	if errExecuteStream != nil || (a.source != nil && pluginResp.Chunks == nil) {
+		if prepared.sourceStop != nil {
+			prepared.sourceStop()
+		}
+		if errExecuteStream == nil {
+			errExecuteStream = sourceTranslationError()
+		}
 		return nil, nil, a.homeLocalExecutorError(ctx, errExecuteStream)
 	}
 
@@ -1738,6 +1836,10 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				}
 				if chunk.Err != nil {
 					mu.Lock()
+					if a.source != nil && len(chunk.Payload) > 0 {
+						helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), chunk.Payload, &streamUsage)
+						chunk.Payload = nil // Failure metering is not downstream output.
+					}
 					if streamErr == nil {
 						streamErr = chunk.Err
 					}
@@ -1759,20 +1861,25 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 					helps.ObservePluginExecutorStreamTTFT(prepared.outputFormat.String(), reporter, chunk.Payload)
 
 					mu.Lock()
-					lineBuffer = append(lineBuffer, chunk.Payload...)
-					for {
-						idx := bytes.IndexByte(lineBuffer, '\n')
-						if idx < 0 {
-							break
+					if a.source != nil {
+						// The source validates and joins a whole SSE event before delivery.
+						helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), chunk.Payload, &streamUsage)
+					} else {
+						lineBuffer = append(lineBuffer, chunk.Payload...)
+						for {
+							idx := bytes.IndexByte(lineBuffer, '\n')
+							if idx < 0 {
+								break
+							}
+							line := lineBuffer[:idx+1]
+							lineBuffer = lineBuffer[idx+1:]
+							helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), line, &streamUsage)
 						}
-						line := lineBuffer[:idx+1]
-						lineBuffer = lineBuffer[idx+1:]
-						helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), line, &streamUsage)
-					}
-					if len(lineBuffer) > 0 {
-						if jsonBytes := helps.ExtractStreamJSONPayload(lineBuffer); len(jsonBytes) > 0 && json.Valid(jsonBytes) {
-							helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), lineBuffer, &streamUsage)
-							lineBuffer = nil
+						if len(lineBuffer) > 0 {
+							if jsonBytes := helps.ExtractStreamJSONPayload(lineBuffer); len(jsonBytes) > 0 && json.Valid(jsonBytes) {
+								helps.ObservePluginExecutorStreamUsage(prepared.outputFormat.String(), lineBuffer, &streamUsage)
+								lineBuffer = nil
+							}
 						}
 					}
 					mu.Unlock()
@@ -1823,6 +1930,9 @@ func (a *executorAdapter) observeAndTranslateExecutorStream(ctx context.Context,
 				}
 			}
 			if mapped.Err != nil {
+				if a.source != nil {
+					publishFailure(mapped.Err)
+				}
 				// Release delivery support before sending the error chunk so an immediate
 				// AuthManager retry onto an executor without early cancellation cannot
 				// transiently observe StreamDeliverySupported == true.
@@ -1960,7 +2070,7 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 	}()
 
 	a.debugLogStaticSelection(ctx, auth, req.Model)
-	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts)
+	prepared, errPrepare := a.prepareExecutorCall(ctx, req, opts, false)
 	if errPrepare != nil {
 		return coreexecutor.Response{}, errPrepare
 	}
@@ -1968,13 +2078,13 @@ func (a *executorAdapter) CountTokens(ctx context.Context, auth *coreauth.Auth, 
 	if a.homeAuthProvider != "" {
 		ctx = countTarget.WithContext(ctx)
 	}
-	pluginReq := buildExecutorRequestForCall(ctx, a.host, a.Identifier(), auth, prepared.req, prepared.opts, binaryAdapter(a.executor))
+	pluginReq := a.pluginRequest(ctx, auth, &prepared)
 	if auth == nil {
 		if errLocal := a.validateHomeLocalExecutorRequest(ctx, pluginReq); errLocal != nil {
 			return coreexecutor.Response{}, errLocal
 		}
 	}
-	if a.homeAuthProvider != "" {
+	if a.homeAuthProvider != "" || a.source != nil {
 		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
 			return coreexecutor.Response{}, errAvailable
 		}
@@ -2047,6 +2157,13 @@ func pluginExecutorTokenCount(format sdktranslator.Format, payload []byte) (int6
 }
 
 func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, req *http.Request) (resp *http.Response, err error) {
+	if a != nil && a.source != nil || coreauth.IsMagpieAuth(auth) {
+		if errAvailable := a.executionAvailabilityError(auth); errAvailable != nil {
+			return nil, errAvailable
+		}
+		// A source grant authorizes inference, never a generic HTTP proxy.
+		return nil, coreauth.NewRequestScopedError("source account HTTP requests are unsupported", http.StatusForbidden)
+	}
 	if a == nil || a.executor == nil || a.host.isPluginFused(a.pluginID) || !a.host.pluginIdentityCurrent(a.pluginID, a.path, a.version) {
 		return nil, fmt.Errorf("plugin executor %s is unavailable", a.Identifier())
 	}
@@ -2091,6 +2208,16 @@ func (a *executorAdapter) HttpRequest(ctx context.Context, auth *coreauth.Auth, 
 		Request:    req,
 	}
 	return resp, nil
+}
+
+func (a *executorAdapter) pluginRequest(ctx context.Context, auth *coreauth.Auth, prepared *preparedExecutorCall) pluginapi.ExecutorRequest {
+	opts := prepared.opts
+	if a.source != nil {
+		// Keep the original body and client headers local to translation and
+		// rule matching. Neither is part of a source's inference grant.
+		opts.OriginalRequest, opts.Headers, opts.Query = nil, nil, nil
+	}
+	return buildExecutorRequestForCall(ctx, a.host, a.Identifier(), auth, prepared.req, opts, binaryAdapter(a.executor))
 }
 
 func buildExecutorRequest(host *Host, provider string, auth *coreauth.Auth, req coreexecutor.Request, opts coreexecutor.Options) pluginapi.ExecutorRequest {

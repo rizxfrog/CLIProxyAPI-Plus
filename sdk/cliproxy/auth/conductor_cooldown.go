@@ -3465,7 +3465,7 @@ func applyCredentialResult(ctx context.Context, auth *Auth, result Result, model
 					case 401, 402, 403:
 						if disableCooling {
 							state.NextRetryAfter = time.Time{}
-						} else if result.CredentialScope && isDevEcoSuspension(auth, statusCode, result.RetryAfter) {
+						} else if result.CredentialScope && hasAccountSuspensionDeadline(auth, statusCode, result.RetryAfter) {
 							state.NextRetryAfter = now.Add(*result.RetryAfter)
 						} else {
 							state.NextRetryAfter = now.Add(30 * time.Minute)
@@ -6645,10 +6645,11 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 	return applyAuthFailureWithPolicy(auth, resultErr, retryAfter, now, disableCooling, int(transientErrorCooldownSeconds.Load()))
 }
 
-// DevEco attaches a restoration deadline to temporary account suspensions.
-// This is not a terminal grant rejection or the usual 30-minute payment hold.
-func isDevEcoSuspension(auth *Auth, status int, retryAfter *time.Duration) bool {
-	return status == http.StatusForbidden && strings.EqualFold(auth.Provider, "deveco") && retryAfter != nil && *retryAfter > 0
+// DevEco and approved plugin accounts can report a specific restoration
+// deadline for temporary suspension rather than the usual payment hold.
+func hasAccountSuspensionDeadline(auth *Auth, status int, retryAfter *time.Duration) bool {
+	return status == http.StatusForbidden && retryAfter != nil && *retryAfter > 0 &&
+		(strings.EqualFold(auth.Provider, "deveco") || pluginExecutionEnabled(auth))
 }
 
 func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool, seconds int) (time.Time, time.Time) {
@@ -6756,7 +6757,7 @@ func applyAuthFailureWithPolicy(auth *Auth, resultErr *Error, retryAfter *time.D
 			auth.StatusMessage = "payment_required"
 			if disableCooling {
 				auth.NextRetryAfter = time.Time{}
-			} else if isDevEcoSuspension(auth, statusCode, retryAfter) {
+			} else if hasAccountSuspensionDeadline(auth, statusCode, retryAfter) {
 				auth.StatusMessage = "account temporarily suspended"
 				auth.NextRetryAfter = now.Add(*retryAfter)
 			} else {

@@ -363,8 +363,8 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 	if s == nil || s.coreManager == nil || a == nil {
 		return
 	}
-	// Stored bridge accounts remain catalog-only even when their plugin is
-	// unavailable. Never infer OpenAI compatibility from credential fields.
+	// Only the active source can register a bridge executor. Never infer
+	// OpenAI compatibility from credential fields, even after revocation.
 	if coreauth.IsMagpieAuth(a) {
 		return
 	}

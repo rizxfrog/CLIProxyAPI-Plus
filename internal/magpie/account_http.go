@@ -40,7 +40,11 @@ func fetchAccount(ctx context.Context, client pluginapi.HostHTTPClient, origins 
 			return denied, errAccountNetwork
 		}
 	}
+	reserved, _ := ctx.Value(reservedTargetsKey{}).([]string)
 	for hop := 0; hop < 6; hop++ {
+		if reservedTarget(u, reserved) {
+			return denied, errAccountNetwork
+		}
 		resp, errDo := pluginhost.DoAccountHTTP(ctx, client, req)
 		if errors.Is(errDo, pluginhost.ErrAccountResponseSize) {
 			return denied, errAccountOversized

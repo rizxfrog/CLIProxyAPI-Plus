@@ -237,6 +237,7 @@ func (m *Manager) RegisterFileSnapshotIfAbsent(ctx context.Context, auth *Auth) 
 }
 
 func (m *Manager) registerLocked(ctx context.Context, auth *Auth, releaseMutation func(), enrollment func() bool) (*Auth, error) {
+	auth.pluginGrantLineage = ""
 	restoreMagpieQuarantine(auth)
 	auth.localModelManager = nil
 	if m.usesPublishedModelRoutes(auth) {
@@ -631,6 +632,12 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 	if m.usesPublishedModelRoutes(auth) {
 		auth.localModelManager = m
 	}
+	pluginWrite := mode == updateModePrepare && enrollment != nil
+	auth.pluginGrantLineage = ""
+	if IsMagpieAuth(existing) && samePluginOwner(existing, auth) &&
+		(pluginRefresh || pluginWrite || magpieRevision(existing) == magpieRevision(auth)) {
+		auth.pluginGrantLineage = PluginGrantLineage(existing)
+	}
 	incomingFromExistingClone := !isFileSnapshot && existing.RegistrationEpoch > 0 && auth.RegistrationEpoch == existing.RegistrationEpoch
 	if auth.RegistrationEpoch != 0 && auth.RegistrationEpoch < m.authEpochs[auth.ID] {
 		m.mu.Unlock()
@@ -684,7 +691,8 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 		existingVersion = 1
 	}
 	credChanged := enrollment != nil || CredentialsChanged(existing, auth)
-	if credChanged {
+	// Re-enabling the same grant must not restore an old attempt's write access.
+	if credChanged || (IsMagpieAuth(existing) && pluginExecutionEnabled(existing) != pluginExecutionEnabled(auth)) {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
 	} else {
 		auth.CredentialVersion = existingVersion
@@ -757,7 +765,7 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
 				}
 				canServeWithAccessToken := !auth.RequiresSignIn || auth.HasValidAccessToken(now)
 				if canServeWithAccessToken {
-					preserveNonAuth := mode == updateModeRefresh ||
+					preserveNonAuth := mode == updateModeRefresh || pluginWrite ||
 						(credChanged && authRefreshToken(existing) != "" && authRefreshToken(existing) == authRefreshToken(auth))
 					if reconcileAuthGrantCooldownAfterRefresh(auth, existing, preserveNonAuth, now) {
 						clearedAuthGrantRetry = true
@@ -1472,6 +1480,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		}
 		restoreMagpieQuarantine(auth)
 		auth.EnsureIndex()
+		auth.pluginGrantLineage = ""
 		auth.localModelManager = nil
 		if m.usesPublishedModelRoutes(auth) {
 			auth.localModelManager = m

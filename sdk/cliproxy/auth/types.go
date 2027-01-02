@@ -126,7 +126,8 @@ type Auth struct {
 	ModelStates map[string]*ModelState `json:"model_states,omitempty"`
 	// Local registrations may publish a bare route independently of the qualified model.
 	// Host projections have their own catalogs and must not consult this process's registry.
-	localModelManager *Manager
+	localModelManager  *Manager
+	pluginGrantLineage string
 
 	// Runtime carries non-serialisable data used during execution (in-memory only).
 	Runtime any `json:"-"`

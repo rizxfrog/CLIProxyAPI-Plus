@@ -49,7 +49,7 @@ func accountRPCError(code string) error {
 
 func (p *process) account(ctx context.Context, instance string, req accountRequest, client pluginapi.HostHTTPClient, origins []string) (accountReply, error) {
 	switch req.Op {
-	case "start", "continue", "import", "refresh", "models":
+	case "start", "continue", "import", "refresh", "models", "usage":
 	default:
 		client, origins = nil, nil
 	}
@@ -98,15 +98,15 @@ func (r controlReply) validCallback() bool {
 
 // JS Headers yields lowercase names. Use Go's canonical keys for Header.Get
 // and Header.Del, including when redirect policy drops entity headers.
-func (f *accountFetch) canonicalHeaders() bool {
-	for name, values := range f.Headers {
+func canonicalHeaders(headers http.Header) bool {
+	for name, values := range headers {
 		key := http.CanonicalHeaderKey(name)
 		if key != name {
-			if _, duplicate := f.Headers[key]; duplicate {
+			if _, duplicate := headers[key]; duplicate {
 				return false
 			}
-			delete(f.Headers, name)
-			f.Headers[key] = values
+			delete(headers, name)
+			headers[key] = values
 		}
 	}
 	return true
@@ -122,7 +122,7 @@ func (c *controlCall) beginFetch(r controlReply, results chan<- accountFetchResu
 		result := accountFetchResult{id: r.ID, seq: r.Seq}
 		if ctx.Err() == nil {
 			f := r.Fetch
-			if !f.canonicalHeaders() {
+			if !canonicalHeaders(f.Headers) {
 				result.line = fetchError(r, "network")
 			} else {
 				resp, err := fetchAccount(ctx, c.client, c.origins, pluginapi.HTTPRequest{

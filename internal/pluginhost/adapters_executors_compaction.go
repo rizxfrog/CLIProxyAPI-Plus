@@ -91,13 +91,9 @@ func (a *executorAdapter) usesHostResponsesCompaction(req coreexecutor.Request, 
 		return false, nil
 	}
 	requestedFormat := executorRequestedFormat(req, opts)
-	inputFormat, errInput := a.selectExecutorInputFormat(inputRequested)
-	if errInput != nil {
-		return false, errInput
-	}
-	outputFormat, errOutput := a.selectExecutorOutputFormat(requestedFormat, inputFormat)
-	if errOutput != nil {
-		return false, errOutput
+	inputFormat, outputFormat, errFormats := a.selectExecutorFormats(req, opts)
+	if errFormats != nil {
+		return false, errFormats
 	}
 	if inputFormat == sdktranslator.FormatOpenAIResponse && outputFormat == sdktranslator.FormatOpenAIResponse {
 		return false, nil

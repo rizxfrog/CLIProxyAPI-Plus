@@ -23,14 +23,15 @@ type policy struct {
 }
 
 type approval struct {
-	Package   string            `yaml:"package"`
-	Version   string            `yaml:"version"`
-	SHA256    string            `yaml:"sha256"`
-	Group     string            `yaml:"trust-group"`
-	Providers map[string]string `yaml:"providers"`
-	Options   map[string]any    `yaml:"options,omitempty"`
-	Accounts  bool              `yaml:"accounts,omitempty"`
-	Origins   []string          `yaml:"origins,omitempty"`
+	Package   string                       `yaml:"package"`
+	Version   string                       `yaml:"version"`
+	SHA256    string                       `yaml:"sha256"`
+	Group     string                       `yaml:"trust-group"`
+	Providers map[string]string            `yaml:"providers"`
+	Options   map[string]any               `yaml:"options,omitempty"`
+	Accounts  bool                         `yaml:"accounts,omitempty"`
+	Origins   []string                     `yaml:"origins,omitempty"`
+	Execution map[string]executionApproval `yaml:"execution,omitempty"`
 }
 
 var (
@@ -101,6 +102,11 @@ func loadPolicy(path string) (*policy, error) {
 		for _, origin := range a.Origins {
 			if !a.Accounts || !validOrigin(origin) {
 				return nil, errors.New("invalid account origin approval")
+			}
+		}
+		for js, grant := range a.Execution {
+			if !a.Accounts || a.Providers[js] == "" || !grant.valid(a.Origins) {
+				return nil, fmt.Errorf("invalid execution approval for %s", id)
 			}
 		}
 		targets := make(map[string]bool, len(a.Providers))

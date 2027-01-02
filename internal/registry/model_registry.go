@@ -1618,6 +1618,30 @@ func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...stri
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 
+	info := r.lookupClientModelLocked(clientID, modelIDs)
+	if info == nil {
+		return ClientModelRouteInfo{}
+	}
+	return ClientModelRouteInfo{
+		UpstreamAPIFormat: info.UpstreamAPIFormat,
+		ID:                info.ID,
+		SourceModelID:     info.SourceModelID,
+		MetadataModelID:   info.MetadataModelID,
+		OAuthAlias:        info.OAuthAlias,
+		OAuthAliasSource:  info.OAuthAliasSource,
+		SupportsDecisions: info.SupportsDecisions,
+	}
+}
+
+// LookupClientModelInfo snapshots the capabilities of one credential's route
+// without falling back to another client's definition of the same model.
+func (r *ModelRegistry) LookupClientModelInfo(clientID string, modelIDs ...string) *ModelInfo {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	return CloneModelInfo(r.lookupClientModelLocked(clientID, modelIDs))
+}
+
+func (r *ModelRegistry) lookupClientModelLocked(clientID string, modelIDs []string) *ModelInfo {
 	models := r.clientModelInfos[clientID]
 	for _, modelID := range modelIDs {
 		if modelID == "" {
@@ -1635,18 +1659,10 @@ func (r *ModelRegistry) LookupClientModelRoute(clientID string, modelIDs ...stri
 			}
 		}
 		if info != nil {
-			return ClientModelRouteInfo{
-				UpstreamAPIFormat: info.UpstreamAPIFormat,
-				ID:                info.ID,
-				SourceModelID:     info.SourceModelID,
-				MetadataModelID:   info.MetadataModelID,
-				OAuthAlias:        info.OAuthAlias,
-				OAuthAliasSource:  info.OAuthAliasSource,
-				SupportsDecisions: info.SupportsDecisions,
-			}
+			return info
 		}
 	}
-	return ClientModelRouteInfo{}
+	return nil
 }
 
 // IsModelSuspendedForClient reports whether a model is currently suspended for a specific client.

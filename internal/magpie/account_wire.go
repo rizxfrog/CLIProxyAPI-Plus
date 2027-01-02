@@ -14,6 +14,8 @@ type accountCapabilities struct {
 	Single      bool  `json:"single"`
 	Import      bool  `json:"import"`
 	Same        bool  `json:"same"`
+	Usage       bool  `json:"usage"`
+	Loader      bool  `json:"loader"`
 }
 
 type LoginOption struct {
@@ -52,17 +54,20 @@ type accountRequest struct {
 	Other    json.RawMessage   `json:"other,omitempty"`
 	Account  string            `json:"account,omitempty"`
 	Revision string            `json:"revision,omitempty"`
+	Details  bool              `json:"details,omitempty"`
 }
 
 type accountReply struct {
-	Methods      []LoginMethod     `json:"methods,omitempty"`
-	Prompts      []LoginPrompt     `json:"prompts,omitempty"`
-	Step         string            `json:"step,omitempty"`
-	URL          string            `json:"url,omitempty"`
-	Instructions string            `json:"instructions,omitempty"`
-	Auth         json.RawMessage   `json:"auth,omitempty"`
-	Items        []json.RawMessage `json:"items,omitempty"`
-	Same         *bool             `json:"same,omitempty"`
-	Models       []string          `json:"models,omitempty"`
-	Fallback     bool              `json:"fallback,omitempty"`
+	Methods      []LoginMethod           `json:"methods,omitempty"`
+	Prompts      []LoginPrompt           `json:"prompts,omitempty"`
+	Step         string                  `json:"step,omitempty"`
+	URL          string                  `json:"url,omitempty"`
+	Instructions string                  `json:"instructions,omitempty"`
+	Auth         json.RawMessage         `json:"auth,omitempty"`
+	Usage        json.RawMessage         `json:"usage,omitempty"`
+	Items        []json.RawMessage       `json:"items,omitempty"`
+	Same         *bool                   `json:"same,omitempty"`
+	Models       []string                `json:"models,omitempty"`
+	Details      map[string]modelDetails `json:"details,omitempty"`
+	Fallback     bool                    `json:"fallback,omitempty"`
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/json"
+	"github.com/MoeForge/moego/ojson"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -496,11 +497,31 @@ func (h *Host) callQuotaDescribe(ctx context.Context, record capabilityRecord, p
 	return desc, true, nil
 }
 
-func (h *Host) callQuotaFetch(ctx context.Context, record capabilityRecord, provider pluginapi.QuotaProvider, req pluginapi.QuotaFetchRequest) (resp pluginapi.QuotaFetchResponse, handled bool, err error) {
-	if h == nil || provider == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
-		return pluginapi.QuotaFetchResponse{}, false, nil
-	}
+// Quota routes allow an explicit plugin ID independently of the credential.
+// Bind source probes to the live grant (also for non-file stores), never to
+// caller-supplied storage, a stale file, or a same-named native replacement.
+func (h *Host) prepareQuotaRequest(record capabilityRecord, req *pluginapi.QuotaFetchRequest) error {
 	var authRecord *coreauth.Auth
+	if record.source != nil {
+		if req.AuthID != "" {
+			if manager := h.currentAuthManager(); manager != nil {
+				authRecord, _ = manager.GetByID(req.AuthID)
+			}
+		} else {
+			authRecord, _ = h.authByIndex(req.AuthIndex)
+		}
+		if !coreauth.IsMagpieAuth(authRecord) || authRecord.Disabled || authRecord.Status == coreauth.StatusDisabled || authRecord.RequiresSignIn ||
+			authRecord.Metadata["magpie_instance"] != record.id || req.Provider != "" && req.Provider != authRecord.Provider ||
+			req.AuthIndex != "" && req.AuthIndex != authRecord.EnsureIndex() ||
+			req.Metadata != nil && req.Metadata["magpie_revision"] != authRecord.Metadata["magpie_revision"] {
+			return fmt.Errorf("quota credential does not belong to the active provider")
+		}
+		req.Provider, req.AuthID = authRecord.Provider, authRecord.ID
+		req.Metadata, req.Attributes = authRecord.Metadata, authAttributes(authRecord)
+		req.StorageJSON = storageJSONFromAuth(authRecord)
+		req.HTTPClient = h.AccountHTTPClient(authRecord)
+		return nil
+	}
 	if req.AuthIndex != "" {
 		if auth, rawJSON, errLookup := h.authPhysicalJSONByIndex(req.AuthIndex); errLookup == nil && auth != nil {
 			authRecord = auth
@@ -521,10 +542,29 @@ func (h *Host) callQuotaFetch(ctx context.Context, record capabilityRecord, prov
 			}
 		}
 	}
+	// A caller may override Provider or pass an unparsed snapshot without
+	// an index. Check the persisted identity independently of that override.
+	storedProvider, _ := req.Metadata["type"].(string)
+	if coreauth.IsMagpieAuth(authRecord) || coreauth.IsMagpieAuth(&coreauth.Auth{Provider: storedProvider, Metadata: req.Metadata}) ||
+		req.Metadata["magpie_instance"] != nil && req.Metadata["magpie_revision"] != nil ||
+		strings.HasPrefix(ojson.GetBytesNoCopy(req.StorageJSON, "type").String(), "magpie-") &&
+			(ojson.GetBytesNoCopy(req.StorageJSON, "magpie").Exists() || ojson.GetBytesNoCopy(req.StorageJSON, "magpie_revision").Exists()) {
+		return fmt.Errorf("source credential cannot be used by a native quota provider")
+	}
 	if req.HTTPClient == nil {
 		req.HTTPClient = h.newHTTPClient(authRecord, req.Provider)
 	}
 	req.Host = h.hostConfigSummary()
+	return nil
+}
+
+func (h *Host) callQuotaFetch(ctx context.Context, record capabilityRecord, provider pluginapi.QuotaProvider, req pluginapi.QuotaFetchRequest) (resp pluginapi.QuotaFetchResponse, handled bool, err error) {
+	if h == nil || provider == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
+		return pluginapi.QuotaFetchResponse{}, false, nil
+	}
+	if errPrepare := h.prepareQuotaRequest(record, &req); errPrepare != nil {
+		return pluginapi.QuotaFetchResponse{}, true, errPrepare
+	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			h.fusePlugin(record.id, "QuotaProvider.FetchQuota", recovered)
@@ -544,31 +584,9 @@ func (h *Host) callQuotaReset(ctx context.Context, record capabilityRecord, prov
 	if h == nil || provider == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
 		return pluginapi.QuotaResetResponse{}, false, nil
 	}
-	var authRecord *coreauth.Auth
-	if req.AuthIndex != "" {
-		if auth, rawJSON, errLookup := h.authPhysicalJSONByIndex(req.AuthIndex); errLookup == nil && auth != nil {
-			authRecord = auth
-			if req.AuthID == "" {
-				req.AuthID = auth.ID
-			}
-			if req.Provider == "" {
-				req.Provider = auth.Provider
-			}
-			if len(req.StorageJSON) == 0 {
-				req.StorageJSON = rawJSON
-			}
-			if req.Metadata == nil {
-				req.Metadata = auth.Metadata
-			}
-			if req.Attributes == nil {
-				req.Attributes = authAttributes(auth)
-			}
-		}
+	if errPrepare := h.prepareQuotaRequest(record, (*pluginapi.QuotaFetchRequest)(&req)); errPrepare != nil {
+		return pluginapi.QuotaResetResponse{}, true, errPrepare
 	}
-	if req.HTTPClient == nil {
-		req.HTTPClient = h.newHTTPClient(authRecord, req.Provider)
-	}
-	req.Host = h.hostConfigSummary()
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			h.fusePlugin(record.id, "QuotaProvider.ResetQuota", recovered)

@@ -126,6 +126,35 @@ type AuthModelResult struct {
 	Err      error
 }
 
+// The auth manager can select a newly rotated grant before the service has
+// finished discovering its models. Check the service's published catalog at
+// dispatch rather than trusting the account marker or an old registry row.
+type accountCatalogGate func(*coreauth.Auth, uint64) bool
+
+func (a *executorAdapter) hasCurrentAccountCatalog(auth *coreauth.Auth) bool {
+	gate := a.catalogGate.Load()
+	return gate != nil && (*gate)(auth, a.generation)
+}
+
+// BindAccountCatalog connects an account's actual executor to the service's
+// publication fence. Only the same live source may supply model approvals.
+func (h *Host) BindAccountCatalog(exec coreauth.ProviderExecutor, auth *coreauth.Auth, generation uint64, current func(*coreauth.Auth, uint64) bool) map[string]string {
+	a, ok := exec.(*executorAdapter)
+	if !ok || a == nil || a.host != h || a.generation != generation || current == nil || !a.ownsSourceAccount(auth) {
+		return nil
+	}
+	owner, active := h.AccountProvider(a.pluginID)
+	policy, ok := owner.(interface{ ExecutionModels() map[string]string })
+	if !ok || active != generation {
+		return nil
+	}
+	if a.catalogGate.Load() == nil {
+		gate := accountCatalogGate(current)
+		a.catalogGate.CompareAndSwap(nil, &gate)
+	}
+	return policy.ExecutionModels()
+}
+
 func cloneStringSlice(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -345,6 +374,10 @@ func (h *Host) modelsForAuth(ctx context.Context, onlyPluginID string, auth *cor
 			if record.source == nil || auth.Metadata["magpie_instance"] != record.id || !hasRecordAuthProvider(record) {
 				return AuthModelResult{}
 			}
+		} else if record.source != nil && record.plugin.Capabilities.Executor != nil {
+			// A provider name collision is not consent to send a native
+			// credential to an external account executor either.
+			return AuthModelResult{}
 		}
 		resp, errModels := h.callModelsForAuth(ctx, record, record.plugin.Capabilities.ModelProvider, auth)
 		if errModels != nil {

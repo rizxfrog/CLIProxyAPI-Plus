@@ -14,6 +14,7 @@ import (
 
 const (
 	resolvedAPIKeyModelInfoMetadataKey     = "cliproxy.resolved_api_key_model_info"
+	resolvedPluginModelInfoMetadataKey     = "cliproxy.resolved_plugin_model_info"
 	resolvedCodexOAuthModelInfoMetadataKey = "cliproxy.resolved_codex_oauth_model_info"
 	resolvedHomeModelInfoMetadataKey       = "cliproxy.resolved_home_model_info"
 	resolvedHomeModelOptionsMetadataKey    = "cliproxy.resolved_home_model_options"
@@ -65,6 +66,9 @@ func ResolvedAPIKeyModelInfo(req cliproxyexecutor.Request) (*registry.ModelInfo,
 
 // ResolvedModelInfo returns the authoritative model capabilities bound to this execution attempt.
 func ResolvedModelInfo(req cliproxyexecutor.Request) (*registry.ModelInfo, bool) {
+	if modelInfo, ok := req.Metadata[resolvedPluginModelInfoMetadataKey].(*registry.ModelInfo); ok && modelInfo != nil {
+		return modelInfo, true
+	}
 	if modelInfo, ok := req.Metadata[resolvedHomeModelInfoMetadataKey].(*registry.ModelInfo); ok && modelInfo != nil {
 		return modelInfo, true
 	}
@@ -195,6 +199,10 @@ func (m *Manager) attachResolvedAPIKeyModelInfo(req cliproxyexecutor.Request, au
 }
 
 func attachResolvedExecutionModelInfo(routing *apiKeyModelRoutingSnapshot, req cliproxyexecutor.Request, auth *Auth, routeModel, upstreamModel string, restoreExecutionModel bool) cliproxyexecutor.Request {
+	if IsMagpieAuth(auth) {
+		// Bind capabilities from the account catalog at the final dispatch gate.
+		return req
+	}
 	if restoreExecutionModel {
 		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 			return req

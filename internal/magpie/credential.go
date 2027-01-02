@@ -88,6 +88,9 @@ func (l *lease) invoke(ctx context.Context, p *process, r accountRequest, client
 	stop := context.AfterFunc(l.accounts.ctx, cancel)
 	defer stop()
 	r.Provider = l.js
+	if l.execution != nil {
+		ctx = context.WithValue(ctx, reservedTargetsKey{}, l.execution.Targets)
+	}
 	reply, err := p.account(ctx, l.instance, r, client, l.origins)
 	if err == nil && l.currentProcess() != p {
 		return accountReply{}, errProcessUnavailable
@@ -135,6 +138,11 @@ func (l *lease) project(raw json.RawMessage, revision string, previous map[strin
 		meta["expired"] = time.UnixMilli(g.Expires).UTC().Format(time.RFC3339Nano)
 	}
 	meta["magpie_package"] = l.packageName
+	if l.execution != nil {
+		meta["magpie_execution"] = true
+	} else {
+		delete(meta, "magpie_execution")
+	}
 	payload, err := json.Marshal(map[string]any{"type": l.provider, "magpie_revision": revision, "magpie": envelope{Version: 1, Instance: l.id, Package: l.packageName, Provider: l.js, Auth: raw}})
 	if err != nil {
 		return pluginapi.AuthData{}, errCredential
@@ -237,7 +245,7 @@ func (l *lease) ModelsForAuth(ctx context.Context, req pluginapi.AuthModelReques
 	if err != nil || req.Metadata["magpie_revision"] != revision || req.Metadata["magpie_instance"] != l.id || req.AuthID == "" || req.Metadata["magpie_refresh_pending"] == revision {
 		return result, errCredential
 	}
-	r, err := l.invoke(ctx, l.currentProcess(), accountRequest{Op: "models", Auth: e.Auth, Revision: revision, Account: req.AuthID}, req.HTTPClient)
+	r, err := l.invoke(ctx, l.currentProcess(), accountRequest{Op: "models", Auth: e.Auth, Revision: revision, Account: req.AuthID, Details: l.execution != nil}, req.HTTPClient)
 	if err != nil {
 		return result, err
 	}
@@ -250,7 +258,15 @@ func (l *lease) ModelsForAuth(ctx context.Context, req pluginapi.AuthModelReques
 		if strings.TrimSpace(id) != id || id == "" || len(id) > 512 || strings.ContainsAny(id, "\r\n\x00") {
 			return pluginapi.ModelResponse{}, errors.New("magpie: invalid model identifier")
 		}
-		result.Models = append(result.Models, pluginapi.ModelInfo{ID: id})
+		info := pluginapi.ModelInfo{ID: id}
+		if l.execution != nil {
+			detail := r.Details[id]
+			if format := l.execution.Models[id]; format != "" && !detail.supports(format) {
+				continue
+			}
+			info = detail.project(id)
+		}
+		result.Models = append(result.Models, info)
 	}
 	return result, nil
 }

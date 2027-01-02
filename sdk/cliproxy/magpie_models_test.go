@@ -182,30 +182,29 @@ func TestMagpieCatalogNeverDelegatesToNativeOwner(t *testing.T) {
 	}
 }
 
-type magpieCatalogStore struct{ saved *coreauth.Auth }
+type magpieCatalogStore map[string]*coreauth.Auth
 
-func (s *magpieCatalogStore) List(context.Context) ([]*coreauth.Auth, error) {
-	if s.saved == nil {
-		return nil, nil
+func (s magpieCatalogStore) List(context.Context) ([]*coreauth.Auth, error) {
+	entries := make([]*coreauth.Auth, 0, len(s))
+	for _, a := range s {
+		entries = append(entries, a.Clone())
 	}
-	return []*coreauth.Auth{s.saved.Clone()}, nil
+	return entries, nil
 }
 
-func (s *magpieCatalogStore) Save(_ context.Context, a *coreauth.Auth) (string, error) {
-	s.saved = a.Clone()
+func (s magpieCatalogStore) Save(_ context.Context, a *coreauth.Auth) (string, error) {
+	s[a.ID] = a.Clone()
 	return a.ID, nil
 }
 
-func (s *magpieCatalogStore) Delete(_ context.Context, id string) error {
-	if s.saved != nil && s.saved.ID == id {
-		s.saved = nil
-	}
+func (s magpieCatalogStore) Delete(_ context.Context, id string) error {
+	delete(s, id)
 	return nil
 }
 
 func TestMagpieCatalogObservesCommittedRenewal(t *testing.T) {
 	s, p := newMagpieCatalogService(t)
-	store := &magpieCatalogStore{}
+	store := magpieCatalogStore{}
 	s.coreManager = coreauth.NewManager(store, nil, nil)
 	s.coreManager.SetConfig(s.cfg)
 	synctest.Test(t, func(t *testing.T) {
@@ -224,7 +223,7 @@ func TestMagpieCatalogObservesCommittedRenewal(t *testing.T) {
 			t.Fatal(err)
 		}
 		synctest.Wait()
-		if store.saved == nil || store.saved.Metadata["magpie_revision"] != "rev-2" {
+		if store[a.ID] == nil || store[a.ID].Metadata["magpie_revision"] != "rev-2" {
 			t.Fatal("renewal did not commit")
 		}
 		if models, ok := s.MagpieAccountModels(a.ID); !ok || len(models) != 1 || models[0].ID != "renewed" || p.authCalls.Load() != 2 {
