@@ -15,4 +15,9 @@ func TestNoBunDistribution(t *testing.T) {
 	if h.PluginLoaded("one") {
 		t.Fatal("no-plugin build honored Bun policy")
 	}
+	t.Setenv("CLIPROXY_MAGPIE_MODE", modeManaged)
+	s := NewPluginStore()
+	if cat := s.Catalog(t.Context(), c.Plugins, false); cat.Mode != modeDisabled || cat.Supported || s.SetRuntime(&c.Plugins, true, true) == nil {
+		t.Fatal("managed mode enabled in a no-Bun build")
+	}
 }

@@ -289,6 +289,7 @@ func TestManagementV8IndependentContract(t *testing.T) {
 		"GET /v8/management/plugins/:id/quota", "POST /v8/management/plugins/:id/quota", "DELETE /v8/management/plugins/:id/quota",
 		"GET /v8/management/plugin-runtimes",
 		"GET /v8/management/magpie-store/catalog", "PUT /v8/management/magpie-store/sources/:id",
+		"PUT /v8/management/magpie-store/runtime", "PUT /v8/management/magpie-store/updates",
 		"POST /v8/management/magpie-store/plans", "POST /v8/management/magpie-store/plans/:id/apply",
 		"GET /v8/management/magpie-store/installations", "DELETE /v8/management/magpie-store/installations/:id",
 		"POST /v8/management/plugins/:id/models/refresh",

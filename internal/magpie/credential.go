@@ -88,7 +88,12 @@ func (l *lease) invoke(ctx context.Context, p *process, r accountRequest, client
 	stop := context.AfterFunc(l.accounts.ctx, cancel)
 	defer stop()
 	r.Provider = l.js
-	if l.execution != nil {
+	if l.profile != "" {
+		ctx = context.WithValue(ctx, reservedTargetsKey{}, l.reserved)
+		if r.Op == "models" || r.Op == "usage" {
+			ctx = context.WithValue(ctx, managedReadKey{}, managedRead{profile: l.profile, op: r.Op})
+		}
+	} else if l.execution != nil {
 		ctx = context.WithValue(ctx, reservedTargetsKey{}, l.execution.Targets)
 	}
 	reply, err := p.account(ctx, l.instance, r, client, l.origins)

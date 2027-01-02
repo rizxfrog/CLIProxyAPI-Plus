@@ -90,7 +90,7 @@ func prepareGroup(ctx context.Context, b *bridge, plan groupPlan) (*group, error
 			return nil, errMeta
 		}
 		g.metadata = append(g.metadata, meta)
-		g.specs = append(g.specs, packageSpec{ID: m.id, Dir: dir, Version: m.approved.Version, Providers: m.approved.Providers, Options: m.approved.Options, Locked: m.storePackage != ""})
+		g.specs = append(g.specs, packageSpec{ID: m.id, Dir: dir, Version: m.approved.Version, Providers: m.approved.Providers, Options: m.approved.Options, Locked: m.storePackage != "", Profile: m.approved.profile})
 	}
 	g.proc, err = g.spawn(ctx)
 	if err != nil {
@@ -208,7 +208,7 @@ func (g *group) supervise() {
 		}
 		delay *= 4
 		// Re-read the deployment authority before starting another process.
-		policy, err := loadPolicy(g.bridge.policyFile)
+		policy, err := g.bridge.load()
 		if err != nil || !g.plan.stillApproved(policy) {
 			g.setProcess(nil, true)
 			log.WithField("group", g.plan.name).Warn("magpie: restart authorization revoked")

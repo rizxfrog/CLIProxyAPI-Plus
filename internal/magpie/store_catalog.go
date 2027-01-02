@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -28,7 +27,7 @@ var (
 // PluginStore owns pending approvals for one local management server. The
 // committed selection is read separately by the bridge, never from this cache.
 type PluginStore struct {
-	policyFile string
+	deployment
 	clientMu   sync.Mutex
 	clientRoot string
 	client     *store.Client
@@ -39,15 +38,15 @@ type PluginStore struct {
 }
 
 func NewPluginStore() *PluginStore {
-	return &PluginStore{policyFile: os.Getenv(policyEnv), plans: make(map[string]*pendingPlan), now: time.Now, previews: make(chan struct{}, 2)}
+	return &PluginStore{deployment: captureDeployment(), plans: make(map[string]*pendingPlan), now: time.Now, previews: make(chan struct{}, 2)}
 }
 
 func (s *PluginStore) policy() (*storePolicy, error) {
-	if !RuntimeSupported || s.policyFile == "" {
-		return nil, errStoreUnavailable
+	p, err := s.load()
+	if err != nil {
+		return nil, err
 	}
-	p, err := loadPolicy(s.policyFile)
-	if err != nil || p.Store == nil || p.Store.init() != nil {
+	if p.Store == nil || s.managed == nil && p.Store.init() != nil {
 		return nil, errStoreUnavailable
 	}
 	return p.Store, nil
@@ -112,21 +111,77 @@ type CatalogSource struct {
 	Enabled bool `json:"enabled"`
 }
 
+type storeSwitches struct {
+	Plugins bool `json:"plugins"`
+	Bun     bool `json:"bun"`
+}
+
+func runtimeSwitches(cfg config.PluginsConfig) storeSwitches {
+	return storeSwitches{Plugins: cfg.Enabled, Bun: cfg.Runtimes.Bun.Enabled}
+}
+
+type storeCapabilities struct {
+	ManagedInstall   bool `json:"managed_install"`
+	AutomaticMapping bool `json:"automatic_mapping"`
+	AutomaticDigest  bool `json:"automatic_digest"`
+	CustomSources    bool `json:"custom_sources"`
+	AutoInstall      bool `json:"auto_install"`
+}
+
+// SetUpdateCheck permits metadata refresh, not automatic installation.
+func (s *PluginStore) SetUpdateCheck(cfg *config.PluginsConfig, check bool) error {
+	if s.managed == nil {
+		return errStoreDenied
+	}
+	cfg.MagpieUpdates.Check = check
+	return nil
+}
+
+// SetRuntime only changes ordinary switches. Turning the runtime off remains
+// possible if a deployment has lost its executable or store directory.
+func (s *PluginStore) SetRuntime(cfg *config.PluginsConfig, plugins, bun bool) error {
+	if s.managed == nil {
+		return errStoreDenied
+	}
+	if bun && plugins {
+		if _, err := s.policy(); err != nil {
+			return err
+		}
+	}
+	cfg.Enabled, cfg.Runtimes.Bun.Enabled = plugins, bun
+	return nil
+}
+
 type StoreCatalog struct {
-	Supported bool            `json:"supported"`
-	Check     bool            `json:"check"`
-	Sources   []CatalogSource `json:"sources"`
-	Grants    []StoreGrant    `json:"grants"`
+	Mode         string            `json:"mode"`
+	Reason       string            `json:"reason,omitempty"`
+	Capabilities storeCapabilities `json:"capabilities"`
+	Switches     storeSwitches     `json:"switches"`
+	Profiles     []profileInfo     `json:"profiles"`
+	Supported    bool              `json:"supported"`
+	Check        bool              `json:"check"`
+	Sources      []CatalogSource   `json:"sources"`
+	Grants       []StoreGrant      `json:"grants"`
 }
 
 func (s *PluginStore) Catalog(ctx context.Context, cfg config.PluginsConfig, refresh bool) StoreCatalog {
-	result := StoreCatalog{Sources: []CatalogSource{}, Grants: []StoreGrant{}, Check: cfg.MagpieUpdates.Check}
+	result := StoreCatalog{Mode: s.mode, Switches: runtimeSwitches(cfg), Profiles: []profileInfo{}, Sources: []CatalogSource{}, Grants: []StoreGrant{}, Check: cfg.MagpieUpdates.Check}
 	p, err := s.policy()
 	if err != nil {
+		if s.mode != modeDisabled {
+			result.Reason = err.Error()
+		}
 		return result
 	}
 	result.Supported = true
-	result.Grants = p.Grants
+	if p.Grants != nil {
+		result.Grants = p.Grants
+	}
+	for _, m := range p.profiles {
+		result.Profiles = append(result.Profiles, m.info())
+	}
+	managed := len(result.Profiles) > 0
+	result.Capabilities = storeCapabilities{ManagedInstall: managed, AutomaticDigest: managed, AutomaticMapping: managed, CustomSources: slices.ContainsFunc(p.Sources, func(src store.Source) bool { return src.Type != "community" })}
 	client := s.clientFor(p)
 	for _, source := range p.Sources {
 		row := CatalogSource{Source: source, Enabled: sourceEnabled(cfg, source)}
@@ -140,7 +195,7 @@ func (s *PluginStore) Catalog(ctx context.Context, cfg config.PluginsConfig, ref
 
 // Maintenance never downloads package bytes, executes a plugin, or commits an update.
 func (s *PluginStore) Maintain(ctx context.Context, configSnapshot func() *config.Config) {
-	if !RuntimeSupported || s.policyFile == "" {
+	if s.mode == modeDisabled {
 		return
 	}
 	checks := time.NewTicker(time.Hour)

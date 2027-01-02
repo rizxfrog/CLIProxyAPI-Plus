@@ -23,6 +23,37 @@ func validOrigin(origin string) bool {
 	return u.Scheme == "https" || u.Scheme == "http" && net.ParseIP(u.Hostname()).IsLoopback()
 }
 
+type managedReadKey struct{}
+type managedRead struct{ profile, op string }
+
+// Account reads must not renew a token or silently retry discovery as a
+// different principal. Regional origins are selected by the individual lease.
+func (r managedRead) allows(u *url.URL, req pluginapi.HTTPRequest) bool {
+	switch r.profile {
+	case "minimax":
+		if r.op == "models" {
+			return req.Method == http.MethodGet && u.Path == "/mavis/api/v1/models" && strings.HasPrefix(req.Headers.Get("Authorization"), "Bearer ")
+		}
+		switch u.Path {
+		case "/v1/api/user/info", "/minimax-cloud/api/v1/credit/details", "/backend/account/token_plan/remains_percent", "/v1/api/openplatform/coding_plan/remains", "/v1/api/openplatform/charge/combo/cycle_audio_resource_package", "/backend/account/reset_card/list":
+			return req.Method == http.MethodGet
+		case "/matrix/api/v1/user/get_user_extra_info", "/matrix/api/v1/commerce/get_membership_info":
+			return req.Method == http.MethodPost
+		}
+		return false
+	case "deveco":
+		if r.op == "models" {
+			return req.Method == http.MethodGet && u.Path == "/codeGenie/modelConfig"
+		}
+		return req.Method == http.MethodPost && (u.Path == "/codeGenie/credit/query" || u.Path == "/sse/codeGenie/queryUsageQuota")
+	case "loomy":
+		return req.Method == http.MethodGet && (r.op == "models" && u.Path == "/api/v1/models" || r.op == "usage" && u.Path == "/api/v2/points/records")
+	case "zen-free":
+		return req.Method == http.MethodGet
+	}
+	return true
+}
+
 func fetchAccount(ctx context.Context, client pluginapi.HostHTTPClient, origins []string, req pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
 	var denied pluginapi.HTTPResponse
 	u, err := url.Parse(req.URL)
@@ -41,8 +72,9 @@ func fetchAccount(ctx context.Context, client pluginapi.HostHTTPClient, origins 
 		}
 	}
 	reserved, _ := ctx.Value(reservedTargetsKey{}).([]string)
+	read, _ := ctx.Value(managedReadKey{}).(managedRead)
 	for hop := 0; hop < 6; hop++ {
-		if reservedTarget(u, reserved) {
+		if reservedTarget(u, reserved) || !read.allows(u, req) {
 			return denied, errAccountNetwork
 		}
 		resp, errDo := pluginhost.DoAccountHTTP(ctx, client, req)

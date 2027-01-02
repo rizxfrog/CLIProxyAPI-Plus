@@ -1,16 +1,23 @@
 name: docker-image
 
 on:
-  push:
-    tags:
-      - v*
+  workflow_call:
+    inputs:
+      image:
+        required: true
+        type: string
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: true
+      DOCKERHUB_TOKEN:
+        required: true
 
 permissions:
   contents: write
 
 env:
   APP_NAME: CLIProxyAPI
-  DOCKERHUB_REPO: rizxfrog/cli-proxy-api
+  DOCKERHUB_REPO: ${{ inputs.image }}
 
 jobs:
   docker_amd64:

@@ -11,6 +11,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/checkin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/magpie"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/schedule"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -33,6 +34,7 @@ type serverOptionConfig struct {
 	configReloadHook               func(context.Context, *config.Config)
 	pluginModelRefreshHook         managementHandlers.PluginModelRefreshFunc
 	magpieCatalog                  managementHandlers.MagpieCatalogFunc
+	magpieStore                    *magpie.PluginStore
 	magpieRefresh                  func(context.Context)
 	enabledPluginsModelRefreshHook managementHandlers.EnabledPluginsModelRefreshFunc
 	exampleAPIKeySafeMode          bool
@@ -163,6 +165,11 @@ func WithScheduleService(service *schedule.Service) ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.scheduleService = service
 	}
+}
+
+// WithMagpieStore shares the startup deployment snapshot with the HTTP handlers.
+func WithMagpieStore(store *magpie.PluginStore) ServerOption {
+	return func(cfg *serverOptionConfig) { cfg.magpieStore = store }
 }
 
 // WithMagpieRefresh reconciles model and executor registrations after a hot store swap.

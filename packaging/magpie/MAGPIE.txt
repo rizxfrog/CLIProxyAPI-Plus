@@ -1,0 +1,49 @@
+Magpie local assembly kit — Bun version and checksums: bun-lock.json
+
+Verify the kit against the release checksums before extracting it into a
+fresh directory controlled by the service owner. No Bun binary or community
+plugin is redistributed here. The local assembly step fetches the official
+runtime and notices over HTTPS, verifies pinned SHA-256 hashes and does not
+run the downloaded binary. It does not turn on managed mode.
+
+Native kit: use native Python 3.8+ in the extracted directory. Linux requires
+glibc (Bun may require a newer glibc than the server). Prepare config.yaml as
+usual. Install once, then explicitly opt in when starting the service:
+
+  Linux / macOS:
+    python3 -I install-bun.py
+    CLIPROXY_MAGPIE_BUN="$PWD/bun" CLIPROXY_MAGPIE_MODE=managed ./cli-proxy-api
+
+  Windows PowerShell:
+    py -3 -I install-bun.py
+    $env:CLIPROXY_MAGPIE_BUN = (Resolve-Path .\bun.exe).Path
+    $env:CLIPROXY_MAGPIE_MODE = 'managed'
+    .\cli-proxy-api.exe
+
+To override the store location set CLIPROXY_MAGPIE_ROOT to a private,
+absolute directory owned by the service account (0700 or equivalent ACL).
+Keep the runtime, the store, and the server configuration separate. Do not
+share the store between processes. Protect credentials and management access;
+plugins are trusted code, not sandboxed.
+
+Docker kit (Linux amd64 or arm64, BuildKit): build locally from the extracted
+kit directory. The runtime is installed in the image, not at server startup.
+
+  docker build --target magpie -t cliproxy:magpie .
+
+Use cliproxy:magpie instead of the standard image, keeping the usual config,
+authentication and port options. Add the following docker run options:
+
+  -e CLIPROXY_MAGPIE_MODE=managed -v cpa-magpie:/var/lib/cliproxy/magpie
+
+Without CLIPROXY_MAGPIE_MODE=managed normal disabled/strict behavior applies.
+
+Use the version and commit from bun-lock.json beside install-bun.py:
+https://github.com/oven-sh/bun/releases/tag/bun-v<version>
+https://github.com/oven-sh/bun/blob/<commit>/LICENSE.md
+The installer never follows a newer release or upgrades a running instance.
+Bun itself is MIT-licensed; the executable also statically links LGPL code,
+including JavaScriptCore/WebKit and TinyCC. See BUN-LICENSE.txt installed
+beside Bun (Docker: /usr/local/share/doc/bun/BUN-LICENSE.txt). This kit is for
+local use; review all notice and source/relinking obligations before any
+redistribution of a completed bundle or image.

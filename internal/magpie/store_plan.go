@@ -44,6 +44,7 @@ type pendingPlan struct {
 	owner, root, stage string
 	generation         map[string]uint64
 	enabled            bool
+	switches           storeSwitches
 	applied            uint64
 	baseRevision       uint64
 }
@@ -199,8 +200,22 @@ func permissionChanges(old, next []string) []string {
 	return diff
 }
 
-func (s *PluginStore) Preview(ctx context.Context, cfg config.PluginsConfig, host *pluginhost.Host, actor string, request StoreRequest) (*StorePlan, error) {
-	if actor == "" || !policyID.MatchString(request.Instance) {
+// Neither a returned preview nor an applied installation may alias the
+// immutable profile maps or a pending approval retained by the store.
+func (r Release) clone() Release {
+	r.Providers = maps.Clone(r.Providers)
+	r.Permissions = slices.Clone(r.Permissions)
+	r.Dependencies = slices.Clone(r.Dependencies)
+	if r.Authorization != nil {
+		a := *r.Authorization
+		a.Operations = slices.Clone(a.Operations)
+		r.Authorization = &a
+	}
+	return r
+}
+
+func (s *PluginStore) Preview(ctx context.Context, t StoreTarget, actor string, request StoreRequest) (*StorePlan, error) {
+	if actor == "" || !policyID.MatchString(request.Instance) && !(s.managed != nil && request.Action == "install" && request.Instance == "") {
 		return nil, errStoreInvalid
 	}
 	select {
@@ -213,15 +228,21 @@ func (s *PluginStore) Preview(ctx context.Context, cfg config.PluginsConfig, hos
 	if err != nil {
 		return nil, err
 	}
+	g, profile, err := s.selection(p, &request)
+	if err != nil {
+		return nil, err
+	}
 	state, err := p.read()
 	if err != nil {
 		return nil, err
 	}
+	cfg, host := t.Config(), t.Host
 	id := request.Instance
 	current, installed := state.Installations[id]
 	plan := &pendingPlan{owner: actor, root: p.Root, generation: storeGenerations(host, id), enabled: enabledStoreItem(cfg, id)}
 	plan.Action, plan.Instance, plan.Revision = request.Action, id, current.Revision
 	plan.baseRevision = state.Revision
+	plan.switches = runtimeSwitches(cfg)
 	if installed {
 		plan.Current = &current.Current
 	}
@@ -231,16 +252,28 @@ func (s *PluginStore) Preview(ctx context.Context, cfg config.PluginsConfig, hos
 			return nil, errStoreConflict
 		}
 		src, ok := p.source(request.Source)
-		g, granted := p.grant(id, request.Source, request.Package)
-		if !ok || !granted || !sourceEnabled(cfg, src) {
+		if !ok || !sourceEnabled(cfg, src) {
 			return nil, errStoreDenied
-		}
-		if !store.ValidVersion(request.Version) {
-			return nil, errStoreInvalid
 		}
 		plan.Next, plan.stage, err = s.stage(ctx, p, src, request, g)
 		if err != nil {
 			return nil, err
+		}
+		if profile != nil {
+			plan.Next.Authorization = profile.authorization(plan.Next)
+			if plan.Next.Authorization != nil {
+				plan.Next.Compatibility = "reviewed"
+			} else if slices.ContainsFunc(profile.Releases, func(t reviewedTree) bool { return t.Version == request.Version }) {
+				discardTree(plan.stage)
+				return nil, errStoreArtifact
+			}
+		}
+		if id == "" || profile != nil && plan.Next.Authorization == nil {
+			// Inspection does not reserve a plan, create an instance or trust
+			// the package's own declarations as a source of permissions.
+			plan.Next.Permissions = []string{}
+			plan.Next.Providers = map[string]string{}
+			plan.Conflicts = []string{"unverified_release"}
 		}
 	case "rollback":
 		prev := current.Previous
@@ -252,17 +285,27 @@ func (s *PluginStore) Preview(ctx context.Context, cfg config.PluginsConfig, hos
 		return nil, errStoreInvalid
 	}
 	next := plan.Next
-	plan.Conflicts = storeConflicts(cfg, host, state, id, next)
-	if m, ok := p.authorize(id, next); !ok {
-		plan.Conflicts = append(plan.Conflicts, "local_approval_required")
-	} else if request.Action == "rollback" && verifyPackage(p.artifacts(), next.Digest, "", m.approved) != nil {
-		return nil, errStoreArtifact
+	if len(plan.Conflicts) == 0 {
+		plan.Conflicts = storeConflicts(cfg, host, state, id, next)
+		if t.accountConflict(id, next) {
+			plan.Conflicts = append(plan.Conflicts, "account_in_use")
+		}
+		if m, ok := p.authorize(id, next); !ok {
+			plan.Conflicts = append(plan.Conflicts, "local_approval_required")
+		} else if request.Action == "rollback" && verifyPackage(p.artifacts(), next.Digest, "", m.approved) != nil {
+			return nil, errStoreArtifact
+		}
 	}
 	old := current.Current
 	plan.Changes = permissionChanges(old.Permissions, next.Permissions)
 	if installed {
 		if old.Source != next.Source || old.Origin != next.Origin || old.SourceIdentity != next.SourceIdentity {
 			plan.Changes = append(plan.Changes, "source_changed")
+		}
+		if a, b := old.Authorization, next.Authorization; a != nil && b != nil {
+			plan.Changes = append(plan.Changes, permissionChanges(a.Operations, b.Operations)...)
+		} else if a != b && len(plan.Conflicts) == 0 {
+			plan.Conflicts = append(plan.Conflicts, "authority_changed")
 		}
 		if !maps.Equal(old.Providers, next.Providers) {
 			plan.Changes = append(plan.Changes, "providers_changed")
@@ -289,13 +332,24 @@ func (s *PluginStore) Preview(ctx context.Context, cfg config.PluginsConfig, hos
 		return &plan.StorePlan, nil
 	}
 	s.plans[plan.ID] = plan
-	return &plan.StorePlan, nil
+	out := plan.StorePlan
+	out.Next = plan.Next.clone()
+	if plan.Current != nil {
+		prev := plan.Current.clone()
+		out.Current = &prev
+	}
+	out.Changes = slices.Clone(plan.Changes)
+	return &out, nil
 }
 
 // Never log the deterministic fingerprint of a management key and IP.
 var auditSalt = rand.Text()
 
-func auditStore(actor, action, outcome, instance string, r Release, changes []string) {
+func storeActor(actor string) string {
 	tag := sha256.Sum256([]byte(auditSalt + actor))
-	log.WithFields(log.Fields{"actor": fmt.Sprintf("%x", tag[:12]), "action": action, "result": outcome, "instance": instance, "source": r.Source, "package": r.Package, "origin": r.Origin, "version": r.Version, "digest": r.Digest, "changes": strings.Join(changes, ",")}).Info("magpie: store transaction")
+	return fmt.Sprintf("%x", tag[:12])
+}
+
+func auditStore(actor, action, outcome, instance string, r Release, changes []string) {
+	log.WithFields(log.Fields{"actor": storeActor(actor), "action": action, "result": outcome, "instance": instance, "source": r.Source, "package": r.Package, "origin": r.Origin, "version": r.Version, "digest": r.Digest, "changes": strings.Join(changes, ",")}).Info("magpie: store transaction")
 }

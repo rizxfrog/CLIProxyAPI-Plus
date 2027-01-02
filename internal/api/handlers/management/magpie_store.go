@@ -15,6 +15,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// SetMagpieStore installs the host's store before routes or maintenance start.
+func (h *Handler) SetMagpieStore(store *magpie.PluginStore) {
+	h.magpieStore = store
+}
+
 func (h *Handler) SetMagpieRefreshHook(refresh func(context.Context)) {
 	h.mu.Lock()
 	h.magpieRefresh = refresh
@@ -47,7 +52,7 @@ func (h *Handler) storeTarget(c *gin.Context) (magpie.StoreTarget, bool) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "not_found"})
 		return magpie.StoreTarget{}, false
 	}
-	return magpie.StoreTarget{Host: h.pluginHost, Config: h.storeConfig, Configure: h.configureStoreInstance, Refresh: h.magpieRefresh}, true
+	return magpie.StoreTarget{Host: h.pluginHost, Accounts: h.authManager, Config: h.storeConfig, Configure: h.configureStoreInstance, Refresh: h.magpieRefresh}, true
 }
 
 // Save only the ordinary instance switch. Neither the chosen artifact nor
@@ -141,6 +146,52 @@ func (h *Handler) ListMagpieInstallations(c *gin.Context) {
 	storeReply(c, gin.H{"installations": items}, err)
 }
 
+// SetMagpieRuntime changes both user-visible switches in a single config save.
+func (h *Handler) SetMagpieRuntime(c *gin.Context) {
+	if _, ok := h.storeTarget(c); !ok {
+		return
+	}
+	var in struct {
+		Plugins *bool `json:"plugins"`
+		Bun     *bool `json:"bun"`
+	}
+	if !magpieBody(c, &in) {
+		return
+	}
+	if in.Plugins == nil || in.Bun == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_input"})
+		return
+	}
+	err := h.updateStoreConfig(func(cfg *config.PluginsConfig) error {
+		return h.magpieStore.SetRuntime(cfg, *in.Plugins, *in.Bun)
+	})
+	if err == nil {
+		log.WithFields(log.Fields{"client": c.ClientIP(), "plugins": *in.Plugins, "bun": *in.Bun}).Info("magpie: runtime switches changed")
+	}
+	storeReply(c, in, err)
+}
+
+// SetMagpieUpdates controls discovery only; installation always needs a plan.
+func (h *Handler) SetMagpieUpdates(c *gin.Context) {
+	if _, ok := h.storeTarget(c); !ok {
+		return
+	}
+	var in struct {
+		Check *bool `json:"check"`
+	}
+	if !magpieBody(c, &in) {
+		return
+	}
+	if in.Check == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_input"})
+		return
+	}
+	err := h.updateStoreConfig(func(cfg *config.PluginsConfig) error {
+		return h.magpieStore.SetUpdateCheck(cfg, *in.Check)
+	})
+	storeReply(c, in, err)
+}
+
 func (h *Handler) SetMagpieSource(c *gin.Context) {
 	if _, ok := h.storeTarget(c); !ok {
 		return
@@ -173,7 +224,7 @@ func (h *Handler) PreviewMagpieInstallation(c *gin.Context) {
 	if !magpieBody(c, &body) {
 		return
 	}
-	plan, err := h.magpieStore.Preview(c.Request.Context(), t.Config(), t.Host, c.GetString(magpiePrincipalKey), body)
+	plan, err := h.magpieStore.Preview(c.Request.Context(), t, c.GetString(magpiePrincipalKey), body)
 	storeReply(c, plan, err)
 }
 

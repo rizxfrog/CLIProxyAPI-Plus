@@ -5,6 +5,7 @@ on:
     # run only against tags
     tags:
       - '*'
+      - '!bun-materials-*'
 
 permissions:
   contents: write
@@ -44,12 +45,18 @@ jobs:
 
           - `CLIProxyAPI_<version>_freebsd_aarch64_no-plugin.tar.gz` is the FreeBSD arm64 build. It is built without CGO and does not support dynamic library plugins.
 
+          ## Optional Magpie kits
+
+          - `*_magpie.tar.gz` and `*_magpie.zip` native kits pair the standard server with a local installer for Linux (glibc), macOS and Windows on amd64/arm64. Verify `checksums.txt`, extract into a fresh directory, then run `python3 -I install-bun.py` (`py -3 -I install-bun.py` on Windows).
+          - For Docker tags, verify the separate `*_docker_magpie.tar.gz` kit against `docker-magpie-checksums.txt`, extract and run `docker build --target magpie -t cliproxy:magpie .` locally.
+          - `bun-lock.json` identifies the tested stable Bun version, source commit and six platform checksums. Local kits verify downloads against this lock without redistributing Bun. Preinstalled `:magpie` and `:<version>-magpie` images expose `io.cliproxyapi.bun.version` and link to the corresponding `bun-materials-<version>` release in `/usr/local/share/doc/bun/REDISTRIBUTION.txt`. Managed mode remains opt-in; see `MAGPIE.txt`.
+
           <!-- cliproxyapi-linux-release-assets:end -->
           EOF
 
           git fetch --force --tags
           previous_tag=""
-          if previous_tag_value="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null)"; then
+          if previous_tag_value="$(git describe --tags --exclude='bun-materials-*' --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null)"; then
             previous_tag="$previous_tag_value"
             changelog_range="${previous_tag}..${GITHUB_REF_NAME}"
           else
@@ -688,6 +695,185 @@ jobs:
           )
           gh release upload "$GITHUB_REF_NAME" "$tmp_dir/checksums.txt" --clobber
 
+  docker:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      image: &docker-image rizxfrog/cli-proxy-api
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  bun:
+    needs: prepare-release
+    uses: ./.github/workflows/magpie-platforms.yml
+
+  bun-fallback:
+    needs: bun
+    if: needs.bun.outputs.rejected != ''
+    uses: ./.github/workflows/magpie-platforms.yml
+    with:
+      rejected-version: ${{ needs.bun.outputs.rejected }}
+
+  bun-lock:
+    needs: [bun, bun-fallback]
+    if: >-
+      !cancelled() && needs.bun.result == 'success' &&
+      (needs.bun.outputs.lock != '' ||
+       (needs.bun-fallback.result == 'success' && needs.bun-fallback.outputs.lock != ''))
+    runs-on: ubuntu-latest
+    outputs:
+      lock: ${{ steps.record.outputs.lock }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/magpie
+      - id: record
+        name: Keep one tested Bun lock per product release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUN_LOCK: ${{ needs.bun.outputs.lock || needs.bun-fallback.outputs.lock }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$BUN_LOCK" > packaging/magpie/bun-lock.json
+          python3 -I packaging/magpie/resolve-bun.py record
+          echo "lock=$BUN_LOCK" >> "$GITHUB_OUTPUT"
+
+  docker-magpie:
+    name: Package Magpie kit and publish the verified Bun image
+    needs: [docker, bun-lock]
+    if: ${{ !cancelled() && needs.docker.result == 'success' && needs.bun-lock.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      DOCKERHUB_REPO: *docker-image
+      BUN_LOCK: ${{ needs.bun-lock.outputs.lock }}
+      BUN_VERSION: ${{ fromJSON(needs.bun-lock.outputs.lock).version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/magpie
+      - uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@v3
+      - name: Pin the standard multi-arch image and package only the local build inputs
+        run: |
+          set -euo pipefail
+          manifest=$(docker buildx imagetools inspect "${DOCKERHUB_REPO}:${GITHUB_REF_NAME}")
+          digest=$(awk '$1 == "Digest:" {print $2; exit}' <<< "$manifest")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          mkdir -p kit/packaging/magpie dist
+          printf '%s\n' "$BUN_LOCK" > packaging/magpie/bun-lock.json
+          cp packaging/magpie/{install-bun.py,bun-lock.json} kit/packaging/magpie/
+          cp packaging/magpie/MAGPIE.txt kit/
+          {
+            printf 'FROM %s@%s AS server\n' "$DOCKERHUB_REPO" "$digest"
+            awk '/^FROM server AS magpie-runtime$/ { emit=1 } /^FROM server AS standard$/ { exit } emit' Dockerfile
+          } > kit/Dockerfile
+          archive="CLIProxyAPI_${GITHUB_REF_NAME}_docker_magpie.tar.gz"
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -czf "dist/$archive" -C kit .
+          (cd dist && sha256sum "$archive" > docker-magpie-checksums.txt)
+      - name: Check local assembly without publishing runtime layers
+        run: |
+          set -euo pipefail
+          docker buildx build --target magpie --load -t cliproxy:magpie kit
+          docker run --rm --network none --entrypoint sh cliproxy:magpie -ec '
+            test -z "${CLIPROXY_MAGPIE_MODE:-}"
+            test "$CLIPROXY_MAGPIE_ROOT" = /var/lib/cliproxy/magpie
+            test "$(stat -c %a "$CLIPROXY_MAGPIE_ROOT")" = 700
+            test -s /usr/local/share/doc/bun/BUN-LICENSE.txt
+            test "$("$CLIPROXY_MAGPIE_BUN" --version)" = "$1"
+          ' sh "$BUN_VERSION"
+      - name: Publish the Docker kit and its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+      - name: Publish and verify versioned Bun redistribution materials
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I packaging/magpie/bun-materials.py
+      - name: Include verified notices in both published images
+        run: |
+          cat >> kit/Dockerfile <<'EOF'
+          FROM magpie AS publish
+          COPY redistribution/ /usr/local/share/doc/bun/
+          ARG BUN_VERSION
+          RUN --network=none test "$("$CLIPROXY_MAGPIE_BUN" --version)" = "$BUN_VERSION"
+          LABEL io.cliproxyapi.bun.version="$BUN_VERSION"
+          EOF
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Publish the verified multi-arch Magpie image
+        uses: docker/build-push-action@v6
+        with:
+          context: kit
+          target: publish
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: BUN_VERSION=${{ env.BUN_VERSION }}
+          tags: |
+            ${{ env.DOCKERHUB_REPO }}:${{ github.ref_name }}-magpie
+            ${{ env.DOCKERHUB_REPO }}:magpie
+
+  package-magpie:
+    name: package optional Magpie kit (${{ matrix.target }})
+    needs: [build-hosted, build-linux-glibc, bun-lock]
+    if: >-
+      !cancelled() && needs.build-hosted.result == 'success' &&
+      needs.build-linux-glibc.result == 'success' && needs.bun-lock.result == 'success'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [linux-amd64, linux-arm64, darwin-amd64, darwin-arm64, windows-amd64, windows-arm64]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/magpie
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: standard
+      - name: Reuse the standard server without redistributing Bun
+        env:
+          TARGET: ${{ matrix.target }}
+          BUN_LOCK: ${{ needs.bun-lock.outputs.lock }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(standard/CLIProxyAPI_*.tar.gz standard/CLIProxyAPI_*.zip)
+          test "${#archives[@]}" -eq 1
+          archive=${archives[0]}
+          name=${archive##*/}
+          mkdir kit dist
+          cp packaging/magpie/{install-bun.py,MAGPIE.txt} kit/
+          printf '%s\n' "$BUN_LOCK" > kit/bun-lock.json
+          printf '%s\n' "$TARGET" > kit/magpie-target.txt
+          if [[ $TARGET == windows-* ]]; then
+            unzip -q "$archive" -d kit
+            test -s kit/cli-proxy-api.exe
+            (cd kit && TZ=UTC touch -t 198001010000 ./* && zip -q -X "../dist/${name%.zip}_magpie.zip" ./*)
+          else
+            tar -xzf "$archive" -C kit
+            test -x kit/cli-proxy-api
+            tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+              -czf "dist/${name%.tar.gz}_magpie.tar.gz" -C kit .
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: magpie-${{ matrix.target }}
+          path: dist/CLIProxyAPI_*
+          if-no-files-found: error
+      - name: Upload optional Magpie kit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/CLIProxyAPI_* --clobber
+
   publish-checksums:
     runs-on: ubuntu-latest
     if: always()
@@ -696,10 +882,12 @@ jobs:
       - build-linux-glibc
       - build-linux-no-plugin
       - build-freebsd
+      - package-magpie
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: dist
+          pattern: '{linux,darwin,windows,freebsd,magpie}-*'
           merge-multiple: true
       - name: Publish final checksums
         env:

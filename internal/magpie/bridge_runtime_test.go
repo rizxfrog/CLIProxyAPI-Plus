@@ -59,7 +59,7 @@ func runtimeFixture(t *testing.T, p *policy) (*bridge, *config.Config) {
 		}
 		c.Plugins.Configs[id] = item
 	}
-	return &bridge{policyFile: file}, c
+	return &bridge{deployment: deployment{mode: modeStrict, policyFile: file}}, c
 }
 
 func writePolicy(t *testing.T, file string, p *policy) {

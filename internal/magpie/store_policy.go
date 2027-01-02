@@ -20,13 +20,15 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Store authority exists only in the deployment file. A registry, a package
+// Store authority comes from local policy or built-in reviews enabled at startup. A registry, a package
 // manifest and the remotely editable runtime configuration cannot grant code
 // execution. Each installation is isolated in a separate worker group.
 type storePolicy struct {
-	Root    string         `yaml:"root"`
-	Sources []store.Source `yaml:"sources"`
-	Grants  []StoreGrant   `yaml:"grants"`
+	Root            string         `yaml:"root"`
+	Sources         []store.Source `yaml:"sources"`
+	Grants          []StoreGrant   `yaml:"grants"`
+	ManagedProfiles *[]string      `yaml:"managed-profiles,omitempty"`
+	profiles        []managedProfile
 }
 
 type StoreGrant struct {
@@ -154,12 +156,24 @@ func storeIdentity(v any) string {
 }
 
 func (p *storePolicy) authorize(id string, r Release) (instance, bool) {
-	g, ok := p.grant(id, r.Source, r.Package)
+	g, ok := p.effectiveGrant(id, r)
 	s, found := p.source(r.Source)
-	if !ok || !found || !slices.Contains(g.Digests, r.Digest) || !store.ValidVersion(r.Version) || r.SourceIdentity != storeIdentity(s) || !maps.Equal(g.Providers, r.Providers) || !slices.Equal(g.permissions(), r.Permissions) || r.Platform != storePlatform || r.CredentialFormat != 1 {
+	if !ok || !found || !store.ValidVersion(r.Version) || r.SourceIdentity != storeIdentity(s) || !maps.Equal(g.Providers, r.Providers) || !slices.Equal(g.permissions(), r.Permissions) || r.Platform != storePlatform || r.CredentialFormat != 1 {
 		return instance{}, false
 	}
-	return instance{id: id, approved: g.approved(r), storePackage: r.Package}, true
+	a := g.approved(r)
+	if r.Authorization != nil {
+		profile := p.profile(r.Source, r.Package)
+		a.profile = profile.ID
+		a.providerOrigins = profile.ProviderOrigins
+		a.operations = profile.Operations
+		a.reserved = slices.Clone(profile.Reserved)
+		for _, execution := range profile.Execution {
+			a.reserved = append(a.reserved, execution.Targets...)
+		}
+		slices.Sort(a.reserved)
+	}
+	return instance{id: id, approved: a, storePackage: r.Package}, true
 }
 
 func IsStoreInstance(item config.PluginInstanceConfig) bool {
@@ -189,6 +203,7 @@ type Release struct {
 	Compatibility    string             `json:"compatibility"`
 	Platform         string             `json:"platform"`
 	CredentialFormat int                `json:"credential_format"`
+	Authorization    *managedApproval   `json:"authorization,omitempty"`
 }
 
 type Installation struct {
@@ -206,6 +221,7 @@ type storeState struct {
 	Revision      uint64                  `json:"revision"`
 	Installations map[string]Installation `json:"installations"`
 	Pins          map[string]string       `json:"pins"`
+	Seal          string                  `json:"seal,omitempty" yaml:"-"`
 }
 
 func (r Release) pinKey() string         { return r.Source + ":" + r.Package + "@" + r.Version }
@@ -261,12 +277,15 @@ func (p *storePolicy) read() (*storeState, error) {
 	if err != nil || len(data) > maxLockBytes || json.Unmarshal(data, &state) != nil || state.Installations == nil || state.Pins == nil {
 		return nil, errStoreUnavailable
 	}
+	if !p.verifySeal(&state) {
+		return nil, errStoreUnavailable
+	}
 	for id, rec := range state.Installations {
 		if !policyID.MatchString(id) || id != rec.Instance || rec.Revision == 0 || rec.Revision > state.Revision {
 			return nil, errStoreUnavailable
 		}
 		for _, r := range []*Release{&rec.Current, rec.Previous} {
-			if r != nil && (!policyDigest.MatchString(r.Digest) || state.Pins[r.pinKey()] != r.pin()) {
+			if r != nil && (!policyDigest.MatchString(r.Digest) || state.Pins[r.pinKey()] != r.pin() || r.Authorization != nil && (r.Authorization.ApprovedAt == "" || r.Authorization.Actor == "")) {
 				return nil, errStoreUnavailable
 			}
 		}
@@ -275,6 +294,13 @@ func (p *storePolicy) read() (*storeState, error) {
 }
 
 func (p *storePolicy) save(state *storeState) error {
+	if state.Seal != "" || len(p.profiles) != 0 {
+		seal, err := p.stateSeal(state, state.Seal == "")
+		if err != nil {
+			return err
+		}
+		state.Seal = seal
+	}
 	data, err := json.Marshal(state)
 	if err != nil || len(data) > maxLockBytes || misc.WriteFileAtomic(p.lockPath(), data, 0600) != nil {
 		return errStoreUnavailable

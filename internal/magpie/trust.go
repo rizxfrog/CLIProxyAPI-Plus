@@ -24,15 +24,19 @@ type policy struct {
 }
 
 type approval struct {
-	Package   string                       `yaml:"package"`
-	Version   string                       `yaml:"version"`
-	SHA256    string                       `yaml:"sha256"`
-	Group     string                       `yaml:"trust-group"`
-	Providers map[string]string            `yaml:"providers"`
-	Options   map[string]any               `yaml:"options,omitempty"`
-	Accounts  bool                         `yaml:"accounts,omitempty"`
-	Origins   []string                     `yaml:"origins,omitempty"`
-	Execution map[string]executionApproval `yaml:"execution,omitempty"`
+	Package         string            `yaml:"package"`
+	Version         string            `yaml:"version"`
+	SHA256          string            `yaml:"sha256"`
+	Group           string            `yaml:"trust-group"`
+	Providers       map[string]string `yaml:"providers"`
+	Options         map[string]any    `yaml:"options,omitempty"`
+	profile         string
+	providerOrigins map[string][]string
+	operations      []string
+	reserved        []string
+	Accounts        bool                         `yaml:"accounts,omitempty"`
+	Origins         []string                     `yaml:"origins,omitempty"`
+	Execution       map[string]executionApproval `yaml:"execution,omitempty"`
 }
 
 var (

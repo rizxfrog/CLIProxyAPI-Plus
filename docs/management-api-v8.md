@@ -547,12 +547,26 @@ those as authorizations. See the [deployment guide](providers/magpie-store_CN.md
 
 | Method and suffix | Request and result |
 |---|---|
-| `GET /catalog` | `?refresh=true` revalidates discovery. Returns `supported`, `check`, deployment `grants` and `sources` with `enabled`, `checked_at`, `stale`, optional `error` and `entries`. A failed refresh is not a delisting. |
+| `GET /catalog` | `?refresh=true` revalidates discovery. Returns `supported`, `mode` (`disabled`, `strict`, `managed`), optional `reason`, `capabilities`, `switches`, `profiles`, `check`, local `grants` and `sources` with `enabled`, `checked_at`, `stale`, optional `error` and `entries`. A failed refresh is not a delisting. |
+| `PUT /runtime` | Managed only. Both booleans are required: `{"plugins":true,"bun":true}`. Returns the saved pair. This changes the global plugin and Bun switches, not deployment mode or individual instances. |
+| `PUT /updates` | Managed only. `{"check":true}` enables hourly metadata checks. No automatic installations. |
 | `PUT /sources/:id` | JSON `{"enabled":false}` changes discovery only. It does not revoke a running instance. |
 | `GET /installations` | Returns `installations` with instance, revision, enabled and ready flags, `current` and optional `previous` releases, independently of the online catalog. |
 | `POST /plans` | JSON `{"action":"install","instance":"js-demo","source":"local","package":"@demo/proof","version":"1.0.0"}`. `update` and `pin` also require an exact version. `rollback` needs only the instance and action. |
 | `POST /plans/:id/apply` | JSON `{"approval":"…"}` confirms the plan and returns the installation. The first install is disabled. Repeating a current successful plan does not start another worker. |
 | `DELETE /installations/:id` | `?revision=<current revision>` is required. Removes the instance and its unreferenced snapshots, not its credentials or external source. |
+
+Only the process environment can opt into `CLIPROXY_MAGPIE_MODE=managed`.
+Match a profile by source and exact package, not the display name. It supplies
+`instance`, `providers`, `operations` and `versions` (recommended first).
+For example, `{"action":"install","source":"magpie-community","package":"@magpie-community/opencode-loomy-auth","version":"0.1.27"}` omits the instance.
+An installed package keeps its instance on update or pin. An `unverified_release`
+preview can have no instance or mapping and never has an approval. A reviewed
+release has `compatibility: "reviewed"` and `authorization` containing `profile`,
+`profile_digest` and `operations`; commit adds `approved_at` and a pseudonymous
+`actor`. Approval does not enable a worker or authorize an unlisted model.
+`account_in_use` means a different instance or package already owns credentials
+for the requested provider. Resolve the conflict before previewing again.
 
 Review `next` against `current`, including source, commit, SHA-512 integrity,
 tree `digest`, dependencies, providers and permission `changes`. A preview

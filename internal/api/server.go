@@ -278,6 +278,9 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.mgmt.SetAutoCheckinService(optionState.autoCheckinService)
 	s.mgmt.SetScheduleService(optionState.scheduleService)
 	s.mgmt.SetPluginModelRefreshHook(optionState.pluginModelRefreshHook)
+	if optionState.magpieStore != nil {
+		s.mgmt.SetMagpieStore(optionState.magpieStore)
+	}
 	s.mgmt.SetMagpieCatalogHook(optionState.magpieCatalog)
 	s.mgmt.SetMagpieRefreshHook(optionState.magpieRefresh)
 	s.mgmt.SetEnabledPluginsModelRefreshHook(optionState.enabledPluginsModelRefreshHook)

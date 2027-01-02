@@ -6,9 +6,11 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // Only the bridge invoked by this serialized host apply sees the candidate.
@@ -24,9 +26,35 @@ type storeChange struct {
 // switch writer and the existing model registration pass after a live change.
 type StoreTarget struct {
 	Host      *pluginhost.Host
+	Accounts  *coreauth.Manager
 	Config    func() config.PluginsConfig
 	Configure func(instance string, install bool) error
 	Refresh   func(context.Context)
+}
+
+// A disabled or previously uninstalled provider may still own credentials.
+// Never move those accounts to a new package or a different logical child.
+func (t StoreTarget) accountConflict(id string, r Release) bool {
+	if t.Accounts == nil || r.Authorization == nil {
+		return false
+	}
+	owner := instance{id: id, approved: approval{Providers: r.Providers}}
+	for js, provider := range r.Providers {
+		for _, key := range t.Accounts.IDsByProvider(provider) {
+			a, ok := t.Accounts.GetByID(key)
+			if !ok {
+				continue
+			}
+			instanceID, pkg := a.Metadata["magpie_instance"], a.Metadata["magpie_package"]
+			if raw, ok := a.Metadata["magpie"].(map[string]any); ok && instanceID == nil && pkg == nil {
+				instanceID, pkg = raw["instance"], raw["package"]
+			}
+			if instanceID != owner.logicalID(js) || pkg != r.Package {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (p *storePolicy) promote(plan *pendingPlan, a approval) error {
@@ -101,6 +129,9 @@ func (s *PluginStore) Apply(ctx context.Context, t StoreTarget, actor, id, appro
 	if current.Revision != plan.Revision || plan.Revision == 0 && state.Revision != plan.baseRevision || plan.enabled != enabledStoreItem(cfg, instance) || !maps.Equal(plan.generation, storeGenerations(t.Host, instance)) || len(storeConflicts(cfg, t.Host, state, instance, plan.Next)) != 0 {
 		return result, errStoreConflict
 	}
+	if s.managed != nil && plan.switches != runtimeSwitches(cfg) || t.accountConflict(instance, plan.Next) {
+		return result, errStoreConflict
+	}
 	src, _ := p.source(plan.Next.Source)
 	m, ok := p.authorize(instance, plan.Next)
 	if !ok || plan.Action != "rollback" && !sourceEnabled(cfg, src) {
@@ -115,6 +146,11 @@ func (s *PluginStore) Apply(ctx context.Context, t StoreTarget, actor, id, appro
 		}
 	}()
 	next := Installation{Instance: instance, Revision: state.Revision + 1, Current: plan.Next, Previous: plan.Current}
+	if next.Current.Authorization != nil {
+		a := *next.Current.Authorization
+		a.Actor, a.ApprovedAt = storeActor(actor), s.now().UTC().Format(time.RFC3339Nano)
+		next.Current.Authorization = &a
+	}
 	if current.Current.Digest == next.Current.Digest {
 		next.Previous = current.Previous
 	}
@@ -128,7 +164,7 @@ func (s *PluginStore) Apply(ctx context.Context, t StoreTarget, actor, id, appro
 			return errStoreDenied
 		}
 		active := t.Config()
-		if !IsStoreInstance(active.Configs[instance]) || enabledStoreItem(active, instance) != plan.enabled || active.Enabled != cfg.Enabled || active.Runtimes.Bun != cfg.Runtimes.Bun {
+		if !IsStoreInstance(active.Configs[instance]) || enabledStoreItem(active, instance) != plan.enabled || active.Enabled != cfg.Enabled || active.Runtimes.Bun != cfg.Runtimes.Bun || t.accountConflict(instance, plan.Next) {
 			return errStoreConflict
 		}
 		if plan.Action != "rollback" && !sourceEnabled(active, src) {
@@ -215,6 +251,7 @@ func (s *PluginStore) Apply(ctx context.Context, t StoreTarget, actor, id, appro
 	if current.Previous != nil {
 		p.collect(state, current.Previous.Digest)
 	}
+	next.Current = next.Current.clone()
 	return installationStatus(next, t.Config(), t.Host.RuntimeRegistrations()), nil
 }
 

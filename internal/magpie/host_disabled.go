@@ -8,3 +8,5 @@ const RuntimeSupported = false
 
 // NewHost keeps no-plugin distribution builds independent of the environment.
 func NewHost() *pluginhost.Host { return pluginhost.New() }
+
+func newHost(deployment) *pluginhost.Host { return pluginhost.New() }

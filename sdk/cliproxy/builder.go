@@ -291,8 +291,10 @@ func (b *Builder) Build() (*Service, error) {
 
 	configaccess.Register(&b.cfg.SDKConfig)
 	pluginHost := b.pluginHost
+	var store *magpie.PluginStore
 	if pluginHost == nil {
-		pluginHost = magpie.NewHost()
+		store = magpie.NewPluginStore()
+		pluginHost = store.NewHost()
 	}
 	if b.cfg != nil {
 		pluginHost.ApplyConfig(context.Background(), b.cfg)
@@ -348,6 +350,9 @@ func (b *Builder) Build() (*Service, error) {
 		discoveryManager:      newDiscoveryAdvertiserManager(),
 		appliedRoutingState:   appliedRoutingState,
 		serverOptions:         append([]api.ServerOption(nil), b.serverOptions...),
+	}
+	if store != nil {
+		service.serverOptions = append(service.serverOptions, api.WithMagpieStore(store))
 	}
 	coreManager.SetLazyAntigravityCatalogResolver(service.ensureLazyAntigravityCatalog)
 	service.proxyPoolPublisher = helps.RegisterProxyPoolPublisher()

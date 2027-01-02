@@ -73,7 +73,7 @@ func (f *storeFixture) version(t *testing.T, version, source string) string {
 func (f *storeFixture) preview(t *testing.T, action, version string) *StorePlan {
 	t.Helper()
 	r := StoreRequest{Action: action, Instance: "js-proof", Source: "offline", Package: "@demo/proof", Version: version}
-	p, err := f.Preview(t.Context(), f.cfg.Plugins, f.target.Host, "admin", r)
+	p, err := f.Preview(t.Context(), f.target, "admin", r)
 	if err != nil {
 		t.Fatalf("%s preview: %v", action, err)
 	}
@@ -268,7 +268,7 @@ func TestMagpieStoreGuards(t *testing.T) {
 	f.policy.Store.Grants = append(f.policy.Store.Grants, other)
 	grant = &f.policy.Store.Grants[0]
 	writePolicy(t, f.policyFile, f.policy)
-	cross, err := f.Preview(t.Context(), f.cfg.Plugins, f.target.Host, "admin", StoreRequest{Action: "pin", Instance: other.Instance, Source: alt.ID, Package: other.Package, Version: "1.0.0"})
+	cross, err := f.Preview(t.Context(), f.target, "admin", StoreRequest{Action: "pin", Instance: other.Instance, Source: alt.ID, Package: other.Package, Version: "1.0.0"})
 	if err != nil || cross.Approval != "" || !slices.Contains(cross.Changes, "source_changed") || !slices.Contains(cross.Conflicts, "version_changed") {
 		t.Fatalf("cross-source rewrite not blocked: %+v %v", cross, err)
 	}

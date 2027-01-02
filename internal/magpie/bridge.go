@@ -29,6 +29,7 @@ type packageSpec struct {
 	Providers map[string]string `json:"providers"`
 	Options   map[string]any    `json:"options"`
 	Locked    bool              `json:"locked,omitempty"`
+	Profile   string            `json:"profile,omitempty"`
 }
 
 type descriptor struct {
@@ -71,9 +72,9 @@ func (p groupPlan) permits(old groupPlan) bool {
 }
 
 type bridge struct {
-	policyFile string
-	mu         sync.Mutex // protects membership and leases, never held for I/O
-	groups     map[*group]struct{}
+	deployment
+	mu     sync.Mutex // protects membership and leases, never held for I/O
+	groups map[*group]struct{}
 }
 
 func (b *bridge) candidates(ctx context.Context, cfg *config.Config) []pluginhost.CapabilityCandidate {
@@ -167,10 +168,7 @@ func (b *bridge) plans(c config.PluginsConfig, change *storeChange) (map[string]
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	if b.policyFile == "" {
-		return nil, errors.New("CLIPROXY_BUN_POLICY not set")
-	}
-	p, err := loadPolicy(b.policyFile)
+	p, err := b.load()
 	if err != nil {
 		return nil, err
 	}
@@ -263,6 +261,8 @@ type lease struct {
 	id, instance, js, provider, packageName string
 	caps                                    accountCapabilities
 	origins                                 []string
+	reserved                                []string
+	profile                                 string
 	accounts                                *accountState
 	execution                               *executionApproval
 	streams                                 *streamAuthority
@@ -284,8 +284,16 @@ func (g *group) candidatesLocked() []pluginhost.CapabilityCandidate {
 			caps := pluginapi.Capabilities{ModelRegistrar: l}
 			if a := m.approved; a.Accounts {
 				l.caps = g.capabilities[m.id][js]
+				if a.operations != nil {
+					l.caps.Usage = l.caps.Usage && slices.Contains(a.operations, "quota")
+					l.caps.Models = l.caps.Models && slices.Contains(a.operations, "models")
+				}
 				if l.caps.Auth {
 					l.origins = a.Origins
+					l.profile, l.reserved = a.profile, a.reserved
+					if a.providerOrigins != nil {
+						l.origins = a.providerOrigins[js]
+					}
 					l.accounts = newAccountState(g.ctx)
 					caps.AuthProvider = l
 					if l.caps.Usage {

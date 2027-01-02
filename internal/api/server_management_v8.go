@@ -137,6 +137,8 @@ func (s *Server) registerManagementV8Routes() {
 
 	v8.GET("/plugin-runtimes", s.mgmt.ListPluginRuntimes)
 	v8.GET("/magpie-store/catalog", s.mgmt.GetMagpieCatalog)
+	v8.PUT("/magpie-store/runtime", s.mgmt.SetMagpieRuntime)
+	v8.PUT("/magpie-store/updates", s.mgmt.SetMagpieUpdates)
 	v8.PUT("/magpie-store/sources/:id", s.mgmt.SetMagpieSource)
 	v8.POST("/magpie-store/plans", s.mgmt.PreviewMagpieInstallation)
 	v8.POST("/magpie-store/plans/:id/apply", s.mgmt.ApplyMagpieInstallation)

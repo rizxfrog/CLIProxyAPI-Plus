@@ -24,7 +24,7 @@ switch ($choice) {
         Write-Host "--- Building from Source and Running ---"
 
         # Get Version Information
-        $VERSION = (git describe --tags --always --dirty)
+        $VERSION = (git describe --tags '--exclude=bun-materials-*' --always --dirty)
         $COMMIT  = (git rev-parse --short HEAD)
         $BUILD_DATE = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 

@@ -198,8 +198,15 @@ async function hostFetch(input, init) {
     const reply = result.fetch
     const incoming = webHeaders(reply.headers)
     const empty = method === 'HEAD' || [204, 205, 304].includes(reply.status)
-    const response = new Response(empty ? null : Buffer.from(reply.body ?? '', 'base64'),
-      {status:reply.status, headers:incoming})
+    const bytes = empty ? null : Buffer.from(reply.body ?? '', 'base64')
+    if (call.owner?.pkg.profile === 'minimax' && call.owner.op === 'models' && reply.status === 200) {
+      // The reviewed hook falls back to its static catalog even for an empty
+      // account. Keep only IDs witnessed on the authenticated discovery call.
+      const rows = JSON.parse(bytes.toString('utf8')).providers
+      const models = record(rows.find(row => row?.providerId === 'minimax')?.config?.models)
+      call.listed = new Set(Object.keys(models))
+    }
+    const response = new Response(bytes, {status:reply.status, headers:incoming})
     Object.defineProperty(response, 'url', {value:url})
     call.failedFetch = !response.ok
     return response
@@ -509,10 +516,12 @@ async function catalog(s, hook, cfg, includeDetails) {
   const call = s.call
   const next = await hook.models(providerInfo(s, cfg), {auth:s.auth, signal:call.signal})
   if (call.denied) fail('unsupported')
-  const fallback = next?.[Symbol.for('magpie.fellBack')] === true || call.failedFetch === true
+  const fallback = next?.[Symbol.for('magpie.fellBack')] === true || call.failedFetch === true ||
+    (s.pkg.profile === 'minimax' && !call.listed)
   const ids = []
   const details = includeDetails ? Object.create(null) : undefined
   for (const [id, model] of Object.entries(record(next))) {
+    if (call.listed && !call.listed.has(id)) continue
     if (!id.trim()) fail('account')
     if (cfg.models?.[id]?.disabled || record(model).status === 'deprecated') continue
     ids.push(id)
@@ -571,7 +580,10 @@ async function account(call, pkg, req) {
     return catalog(s, hook.provider, state.config.provider[provider] ?? {}, req.details)
   }
   if (a?.provider !== provider) fail('unsupported')
-  if (op === 'methods') return {methods:(a.methods ?? []).map(methodInfo)}
+  // The private worker cannot host the interactive Studio loopback listener.
+  // Use the same ordering when listing and starting the remaining login method.
+  const methods = pkg.profile === 'deveco' ? a.methods.filter(m => m.type === 'api') : a.methods ?? []
+  if (op === 'methods') return {methods:methods.map(methodInfo)}
   if (op === 'same' && typeof a.same === 'function') {
     const same = await a.same(req.auth, req.other)
     return typeof same === 'boolean' ? {same} : {}
@@ -584,7 +596,7 @@ async function account(call, pkg, req) {
     return {usage}
   }
   if (op === 'start') {
-    s.method = a.methods?.[req.method]
+    s.method = methods[req.method]
     return login(s, req)
   }
   if (op === 'import' && typeof a.import === 'function') {
@@ -910,6 +922,8 @@ async function invokeProvider(call, pkg, req, body) {
   if (session) headers.set('x-magpie-session', session)
   headers.set('x-magpie-caller-agent', 'cpa')
   headers.set('x-magpie-caller-name', 'CLIProxyAPI')
+  // The client's workspace is never the server's checkout.
+  if (pkg.profile === 'zen-free') headers.set('x-magpie-caller-elsewhere', '1')
   if (call.commit) await call.commit
   signal.throwIfAborted()
   if (call.denied) fail('auth')
@@ -1070,7 +1084,7 @@ async function serve() {
         stage = 'import'
         const mod = await import(pathToFileURL(file).href)
         stage = 'factory'
-        const pkg = {id:instance, directory:mkdtempSync(join(process.cwd(), 'instance-')),
+        const pkg = {id:instance, profile:spec.profile, directory:mkdtempSync(join(process.cwd(), 'instance-')),
           factories:factories(mod), options:spec.options ?? {}, allowed:new Set(Object.keys(spec.providers))}
         pkg.initial = await instantiate(pkg, undefined, next => { stage = next })
         stage = 'describe'

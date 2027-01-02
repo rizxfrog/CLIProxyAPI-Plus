@@ -242,7 +242,9 @@ func run() (exitStatus int) {
 		})
 	}
 
-	pluginHost := magpie.NewHost()
+	// Capture executable and store authority before reading the project's .env.
+	magpieStore := magpie.NewPluginStore()
+	pluginHost := magpieStore.NewHost()
 	defer pluginHost.ShutdownAll()
 	if !isDiscoverMode && !isCheckConfigMode {
 		if bootstrapCfg := loadPluginBootstrapConfig(pluginBootstrapConfigPath(os.Args[1:], DefaultConfigPath)); bootstrapCfg != nil {
@@ -692,7 +694,7 @@ func run() (exitStatus int) {
 	cloudConfigMissing := isCloudDeploy && !configFileExists
 	homeMode := configLoadedFromHome || (cfg != nil && cfg.Home.Enabled)
 	exampleAPIKeySafeMode := shouldEnableExampleAPIKeySafeMode(cfg, commandMode, tuiMode, standalone, cloudConfigMissing, homeMode)
-	serverOptions := []api.ServerOption(nil)
+	serverOptions := []api.ServerOption{api.WithMagpieStore(magpieStore)}
 	if exampleAPIKeySafeMode {
 		matches := safemode.ExampleAPIKeys(cfg.APIKeys)
 		log.WithField("api_keys", strings.Join(matches, ",")).Error("unsafe example API key configured; proxy API endpoints disabled until api-keys is updated")

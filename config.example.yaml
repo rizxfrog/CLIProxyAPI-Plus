@@ -1570,12 +1570,10 @@ observability:
 plugins:
   enabled: false
   dir: "plugins"
-  # Optional trusted local Magpie provider discovery. Requires a separate
-  # CLIPROXY_BUN_POLICY file, Bun >=1.4 and <2, and explicitly enabled instances.
-  # Static discovery only unless the local policy also grants accounts: true.
-  # Inference requires a separate per-provider execution grant in that file.
-  # Optional Magpie store: discovery never grants installation or execution.
-  # Define the store root, sources and tree pins in the local deployment policy.
+  # Optional Magpie providers require Bun >=1.4 and <2. In the service environment
+  # set CLIPROXY_MAGPIE_MODE=managed for reviewed community packages, or use
+  # CLIPROXY_BUN_POLICY for explicit local grants. Without either, Bun stays off.
+  # Discovery and the switches below cannot authorize new code or network rights.
   # See docs/providers/magpie-store_CN.md. No automatic package installation.
   # magpie-sources:
   #   - {id: magpie-community, type: community}
