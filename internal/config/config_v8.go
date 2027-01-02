@@ -1243,5 +1243,8 @@ func ValidateV8Config(data []byte) error {
 	if errKVStore := cfg.KVStore.Validate(); errKVStore != nil {
 		return errKVStore
 	}
+	if errUpdates := cfg.Plugins.MagpieUpdates.validate(); errUpdates != nil {
+		return errUpdates
+	}
 	return cfg.AutoCheckin.Validate()
 }

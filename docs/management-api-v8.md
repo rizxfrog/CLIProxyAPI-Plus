@@ -537,6 +537,33 @@ routes. A provider with `auth.usage` can report read-only quota; querying it
 does not clear cooldowns or reset the upstream allowance. See the
 [account guide](providers/magpie-p2_CN.md) and [execution policy](providers/magpie-p3_CN.md).
 
+### Magpie package store
+
+Use `/v8/management/magpie-store` with the same management authentication as
+above. This is independent of the native binary store. The deployment policy
+selects repositories, private credential selectors, offline paths, provider
+mappings, capabilities and accepted tree hashes. The API never accepts any of
+those as authorizations. See the [deployment guide](providers/magpie-store_CN.md).
+
+| Method and suffix | Request and result |
+|---|---|
+| `GET /catalog` | `?refresh=true` revalidates discovery. Returns `supported`, `check`, deployment `grants` and `sources` with `enabled`, `checked_at`, `stale`, optional `error` and `entries`. A failed refresh is not a delisting. |
+| `PUT /sources/:id` | JSON `{"enabled":false}` changes discovery only. It does not revoke a running instance. |
+| `GET /installations` | Returns `installations` with instance, revision, enabled and ready flags, `current` and optional `previous` releases, independently of the online catalog. |
+| `POST /plans` | JSON `{"action":"install","instance":"js-demo","source":"local","package":"@demo/proof","version":"1.0.0"}`. `update` and `pin` also require an exact version. `rollback` needs only the instance and action. |
+| `POST /plans/:id/apply` | JSON `{"approval":"…"}` confirms the plan and returns the installation. The first install is disabled. Repeating a current successful plan does not start another worker. |
+| `DELETE /installations/:id` | `?revision=<current revision>` is required. Removes the instance and its unreferenced snapshots, not its credentials or external source. |
+
+Review `next` against `current`, including source, commit, SHA-512 integrity,
+tree `digest`, dependencies, providers and permission `changes`. A preview
+with `conflicts` returns 200 for inspection but **no usable approval**. For
+`local_approval_required`, independently review the tree and update the local
+policy before requesting a new plan. Use the same authenticated key and client
+address within ten minutes. Never put an approval in a URL or persist it.
+Re-preview after expiry (410), a changed selection or generation (409), or an
+authorization change (403). Invalid artifacts return 422, unavailable storage
+returns 503. Activation uses the existing v8 plugin enablement operation.
+
 The following plugin paths retain their original contracts.
 
 - `/v0/management/plugins` and its plugin-specific configuration, enablement,

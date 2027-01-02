@@ -94,16 +94,18 @@ jobs:
             TestMagpieAccountEnrollmentRestartRotation TestMagpieQuotaAccountIsolation
             TestExecutionIPCBunBinaryRoundTrip TestExecutionIPCBunCancellationAndCrash
             TestMagpieCapacityRecovery TestExecutionIPCRejectsInvalidFrames
+            TestMagpieStoreGuards TestMagpieStoreUpgradeRollbackAndOfflineRestart TestMagpieStoreLockedModuleBoundary
           )
           if [[ $RUNNER_OS == Windows ]]; then
             cases+=(TestSnapshotRejectsDirectoryJunction)
           fi
           smoke ./internal/magpie "${cases[@]}"
           smoke ./sdk/cliproxy TestMagpieExecutionPublicProtocols TestMagpieRollbackApprovedArtifact TestMagpieRollbackInFlight
-          smoke ./internal/api TestManagementResponseExposesPluginSupportHeaderForCORS TestMagpieRuntimeVisibility
+          smoke ./internal/api TestManagementResponseExposesPluginSupportHeaderForCORS TestMagpieRuntimeVisibility TestMagpieStoreManagement
+          go test -count=1 ./internal/magpie/store
           # Keep Bun installed and the policy valid: the build tag itself must veto loading.
           GOFLAGS=-tags=cpa_no_bun smoke ./internal/magpie TestNoBunDistribution
-          GOFLAGS=-tags=cpa_no_bun smoke ./internal/api TestMagpieRuntimeVisibility
+          GOFLAGS=-tags=cpa_no_bun smoke ./internal/api TestMagpieRuntimeVisibility TestMagpieStoreManagement
       - name: Build no-plugin Linux distribution
         if: runner.os == 'Linux' && matrix.cgo == '0'
         run: go build -tags cpa_no_bun -o server-no-plugin ./cmd/server

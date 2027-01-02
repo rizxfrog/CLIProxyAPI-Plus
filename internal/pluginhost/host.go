@@ -309,6 +309,10 @@ func (h *Host) PluginBusy(id string) bool {
 }
 
 func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
+	h.applyConfig(ctx, cfg, nil)
+}
+
+func (h *Host) applyConfig(ctx context.Context, cfg *config.Config, change *sourceChange) {
 	if h == nil || !h.lockApply(ctx) {
 		return
 	}
@@ -320,6 +324,14 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 		return
 	}
 
+	if change != nil {
+		h.mu.Lock()
+		cfg = h.runtimeConfig
+		h.mu.Unlock()
+		if cfg == nil || !cfg.Plugins.Enabled || h.source == nil {
+			return
+		}
+	}
 	var candidates []CapabilityCandidate
 	if h.source != nil && cfg != nil && cfg.Plugins.Enabled {
 		candidates = h.source(ctx, cfg)
@@ -333,6 +345,9 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	}
 	rc, errRuntimeConfig := runtimeConfigFromConfig(cfg)
 	if errRuntimeConfig != nil {
+		if change != nil {
+			return
+		}
 		h.revokeUnselectedSources(ctx, candidates, cfg)
 		log.WithError(errRuntimeConfig).Error("failed to apply plugin runtime config")
 		return
@@ -357,12 +372,26 @@ func (h *Host) ApplyConfig(ctx context.Context, cfg *config.Config) {
 	desiredVersions := desiredPluginVersions(rc.Items)
 	files, errSelect := selectPluginFiles(rc.Dir, desiredVersions)
 	if errSelect != nil {
+		if change != nil {
+			return
+		}
 		h.revokeUnselectedSources(ctx, candidates, cfg)
 		log.Warnf("pluginhost: failed to select plugin files: %v", errSelect)
 		return
 	}
 	files = h.withLoadedPluginFallbacks(files, rc.Items, desiredVersions)
 	selected := enabledPluginIDs(files, rc.Items)
+	if change != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		change.err = change.commit(cfg, candidates, selected)
+		if change.err != nil {
+			return
+		}
+		// Once durable, finish publication even if the management client left.
+		ctx = context.WithoutCancel(ctx)
+	}
 	prepared := h.prepareSources(ctx, candidates, selected, rc.Items)
 	h.detachUnselectedPlugins(ctx, selected)
 

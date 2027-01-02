@@ -50,7 +50,7 @@ func TestManagementV8RoutesShareAccessControl(t *testing.T) {
 			s := &Server{cfg: cfg, engine: gin.New(), mgmt: h}
 			s.managementRoutesEnabled.Store(tc.enabled)
 			s.registerManagementRoutes()
-			for _, route := range []string{"/v8/management/config", "/v0/management/plugins", "/v8/management/plugins"} {
+			for _, route := range []string{"/v8/management/config", "/v0/management/plugins", "/v8/management/plugins", "/v8/management/magpie-store/catalog", "/v8/management/magpie-store/installations"} {
 				req := httptest.NewRequest(http.MethodGet, route, nil)
 				req.RemoteAddr = "127.0.0.1:1234"
 				if tc.authorized {
@@ -288,6 +288,9 @@ func TestManagementV8IndependentContract(t *testing.T) {
 		"PUT /v8/management/provider-models/:provider", "DELETE /v8/management/provider-models/:provider",
 		"GET /v8/management/plugins/:id/quota", "POST /v8/management/plugins/:id/quota", "DELETE /v8/management/plugins/:id/quota",
 		"GET /v8/management/plugin-runtimes",
+		"GET /v8/management/magpie-store/catalog", "PUT /v8/management/magpie-store/sources/:id",
+		"POST /v8/management/magpie-store/plans", "POST /v8/management/magpie-store/plans/:id/apply",
+		"GET /v8/management/magpie-store/installations", "DELETE /v8/management/magpie-store/installations/:id",
 		"POST /v8/management/plugins/:id/models/refresh",
 		"POST /v8/management/plugins/store/:id/install", "DELETE /v8/management/plugins/:id",
 	} {

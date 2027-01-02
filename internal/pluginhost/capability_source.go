@@ -43,6 +43,21 @@ func NewWithCapabilitySource(source CapabilitySource, drain func(context.Context
 	return h
 }
 
+// ApplySourceChange prepares against the current runtime configuration under
+// the ordinary apply lock. The caller may commit its durable selection only
+// after native discovery and source preparation succeed, before any detach.
+// The callback must not re-enter lifecycle methods or retain candidates.
+func (h *Host) ApplySourceChange(ctx context.Context, commit func(*config.Config, []CapabilityCandidate, map[string]struct{}) error) error {
+	change := sourceChange{commit: commit, err: fmt.Errorf("source change not prepared")}
+	h.applyConfig(ctx, nil, &change)
+	return change.err
+}
+
+type sourceChange struct {
+	commit func(*config.Config, []CapabilityCandidate, map[string]struct{}) error
+	err    error
+}
+
 type sourceLease struct {
 	generation uint64
 	digest     string

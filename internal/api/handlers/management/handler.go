@@ -17,6 +17,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/checkin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/magpie"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginstore"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/schedule"
@@ -60,6 +61,8 @@ type Handler struct {
 	configReloadHook               func(context.Context, *config.Config)
 	pluginModelRefreshHook         PluginModelRefreshFunc
 	magpieCatalog                  MagpieCatalogFunc
+	magpieStore                    *magpie.PluginStore
+	magpieRefresh                  func(context.Context)
 	enabledPluginsModelRefreshHook EnabledPluginsModelRefreshFunc
 	pluginStoreRegistryURL         string
 	pluginStoreHTTPClient          pluginstore.HTTPDoer
@@ -94,6 +97,7 @@ func NewHandler(cfg *config.Config, configFilePath string, manager *coreauth.Man
 
 	h := &Handler{
 		cfg:                 cfg.CloneForRuntime(),
+		magpieStore:         magpie.NewPluginStore(),
 		configFilePath:      configFilePath,
 		failedAttempts:      make(map[string]*attemptInfo),
 		authManager:         manager,

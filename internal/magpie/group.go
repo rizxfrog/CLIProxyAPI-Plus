@@ -20,6 +20,7 @@ type group struct {
 	bridge       *bridge
 	plan         groupPlan
 	work         string
+	drainDigest  string // previously authorized selection during a live store swap
 	specs        []packageSpec
 	metadata     []packageMetadata
 	capabilities map[string]map[string]accountCapabilities
@@ -89,7 +90,7 @@ func prepareGroup(ctx context.Context, b *bridge, plan groupPlan) (*group, error
 			return nil, errMeta
 		}
 		g.metadata = append(g.metadata, meta)
-		g.specs = append(g.specs, packageSpec{ID: m.id, Dir: dir, Version: m.approved.Version, Providers: m.approved.Providers, Options: m.approved.Options})
+		g.specs = append(g.specs, packageSpec{ID: m.id, Dir: dir, Version: m.approved.Version, Providers: m.approved.Providers, Options: m.approved.Options, Locked: m.storePackage != ""})
 	}
 	g.proc, err = g.spawn(ctx)
 	if err != nil {
@@ -233,6 +234,18 @@ func (g *group) supervise() {
 }
 
 func (p groupPlan) stillApproved(policy *policy) bool {
+	if len(p.members) == 1 && p.members[0].storePackage != "" {
+		if policy.Store == nil || policy.Executable != p.executable || policy.Store.artifacts() != p.root {
+			return false
+		}
+		state, err := policy.Store.read()
+		if err != nil {
+			return false
+		}
+		id := p.members[0].id
+		m, ok := policy.Store.authorize(id, state.Installations[id].Current)
+		return ok && reflect.DeepEqual(m.approved, p.members[0].approved) && m.storePackage == p.members[0].storePackage
+	}
 	current := groupPlan{name: p.name, executable: policy.Executable, root: policy.PackageRoot}
 	for _, m := range p.members {
 		current.members = append(current.members, instance{id: m.id, approved: policy.Instances[m.id]})
@@ -253,13 +266,27 @@ type streamAuthority struct {
 
 func (g *group) streamAuthorityLocked(id string) *streamAuthority {
 	for previous := range g.bridge.groups {
-		if old := previous.leases[id]; old != nil && old.streams != nil && previous != g && g.plan.permits(previous.plan) {
+		if old := previous.leases[id]; old != nil && old.streams != nil && previous != g && (g.plan.permits(previous.plan) || g.drainsStore(previous)) {
 			old.streams.holders++
 			return old.streams
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &streamAuthority{ctx: ctx, cancel: cancel, holders: 1}
+}
+
+// Only a still-authorized predecessor from this same source may drain.
+func (g *group) drainsStore(old *group) bool {
+	if g.drainDigest == "" || g.plan.name != old.plan.name || g.plan.executable != old.plan.executable || g.plan.root != old.plan.root || len(old.plan.members) != 1 {
+		return false
+	}
+	prior := old.plan.members[0]
+	next := g.plan.members[0]
+	if prior.storePackage != next.storePackage || prior.approved.SHA256 != g.drainDigest {
+		return false
+	}
+	prior.approved.Package, prior.approved.SHA256, prior.approved.Version = next.approved.Package, next.approved.SHA256, next.approved.Version
+	return reflect.DeepEqual(prior.approved, next.approved)
 }
 
 func (l *lease) release() {

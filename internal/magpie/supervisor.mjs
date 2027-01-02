@@ -62,7 +62,7 @@ const builtins = new Set([
 ])
 const admitted = new Map()
 const scanners = new Map()
-function admit(directory, file) {
+function admit(directory, file, locked) {
   const root = realpathSync(directory)
   const pending = [file]
   while (pending.length) {
@@ -77,9 +77,15 @@ function admit(directory, file) {
     const text = readFileSync(path, 'utf8').replace(/^#![^\n]*/, '')
     for (const {path: spec} of scanners.get(loader).scanImports(text)) {
       if (builtins.has(spec.replace(/^node:/, ''))) continue
-      if (!spec.startsWith('./') && !spec.startsWith('../')) throw new Error('external module')
-      inside(root, resolve(dirname(path), spec))
-      pending.push(realpathSync(Bun.resolveSync(spec, dirname(path))))
+      if (spec.startsWith('./') || spec.startsWith('../')) {
+        inside(root, resolve(dirname(path), spec))
+        pending.push(realpathSync(Bun.resolveSync(spec, dirname(path))))
+        continue
+      }
+      // Only store snapshots have a separately verified, lock-derived module tree.
+      if (!locked || !/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*(?:\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*)*$/.test(spec)) throw new Error('external module')
+      const module = realpathSync(Bun.resolveSync(spec, dirname(path)))
+      pending.push(inside(join(root, 'node_modules'), module))
     }
   }
 }
@@ -1060,7 +1066,7 @@ async function serve() {
         stage = 'entry'
         const file = entry(spec.dir, spec.version)
         stage = 'dependencies'
-        admit(spec.dir, file)
+        admit(spec.dir, file, spec.locked === true)
         stage = 'import'
         const mod = await import(pathToFileURL(file).href)
         stage = 'factory'

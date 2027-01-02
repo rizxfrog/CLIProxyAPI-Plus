@@ -1,6 +1,33 @@
 package config
 
-import "gopkg.in/yaml.v3"
+import (
+	"errors"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Discovery settings cannot introduce a new deployment source or choose its token.
+type MagpieSource struct {
+	ID         string `yaml:"id" json:"id"`
+	Type       string `yaml:"type,omitempty" json:"type,omitempty"`
+	Repository string `yaml:"repository,omitempty" json:"repository,omitempty"`
+	Ref        string `yaml:"ref,omitempty" json:"ref,omitempty"`
+	Registry   string `yaml:"registry,omitempty" json:"registry,omitempty"`
+	DistRef    string `yaml:"dist-ref,omitempty" json:"dist-ref,omitempty"`
+	Disabled   bool   `yaml:"disabled" json:"disabled"`
+}
+
+type MagpieUpdates struct {
+	Check       bool `yaml:"check" json:"check"`
+	AutoInstall bool `yaml:"auto-install" json:"auto-install"`
+}
+
+func (m MagpieUpdates) validate() error {
+	if m.AutoInstall {
+		return errors.New("plugins.magpie-updates.auto-install requires manual approval; set it to false")
+	}
+	return nil
+}
 
 // PluginRuntimes contains runtime switches, not executable permissions.
 type PluginRuntimes struct {

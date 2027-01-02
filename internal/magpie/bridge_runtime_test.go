@@ -237,7 +237,7 @@ func TestBridgeRejectsConfigEscalation(t *testing.T) {
 	} {
 		cfg := c.CloneForRuntime()
 		change(cfg)
-		if plans, err := b.plans(cfg.Plugins); err == nil || len(plans) != 0 {
+		if plans, err := b.plans(cfg.Plugins, nil); err == nil || len(plans) != 0 {
 			t.Fatal("accepted config outside deployment authority")
 		}
 	}
@@ -249,7 +249,7 @@ func TestBridgeRejectsConfigEscalation(t *testing.T) {
 				item.Raw.Content[i+1] = &yaml.Node{Kind: yaml.ScalarNode, Value: "changed"}
 			}
 		}
-		if plans, _ := b.plans(cfg.Plugins); len(plans) != 0 {
+		if plans, _ := b.plans(cfg.Plugins, nil); len(plans) != 0 {
 			t.Errorf("accepted changed %s", field)
 		}
 	}

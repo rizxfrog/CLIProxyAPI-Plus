@@ -84,6 +84,23 @@ type packageScan struct {
 }
 
 func verifyPackage(root, name, dest string, a approval) error {
+	scan := packageScan{}
+	if err := scan.tree(root, name, dest); err != nil {
+		return err
+	}
+	if fmt.Sprintf("%x", scan.digest.Sum(nil)) != a.SHA256 {
+		return errors.New("package SHA-256 mismatch")
+	}
+	var manifest map[string]json.RawMessage
+	var version string
+	if json.Unmarshal(scan.manifest.Bytes(), &manifest) != nil || json.Unmarshal(manifest["version"], &version) != nil || version != a.Version {
+		return errors.New("invalid package.json or unapproved version")
+	}
+	return nil
+}
+
+// Copy and hash the same opened files, even when a preview does not yet have a pin.
+func (scan *packageScan) tree(root, name, dest string) error {
 	info, err := os.Lstat(root)
 	if err != nil || info.Mode().Type() != os.ModeDir {
 		return errors.New("invalid package root")
@@ -97,21 +114,13 @@ func verifyPackage(root, name, dest string, a approval) error {
 	if err != nil || !os.SameFile(info, opened) {
 		return errors.New("package root changed during open")
 	}
-	scan := packageScan{src: src, dest: dest, digest: sha256.New(), buf: make([]byte, 32<<10)}
+	*scan = packageScan{src: src, dest: dest, digest: sha256.New(), buf: make([]byte, 32<<10)}
 	if err := scan.visit(name, ".", 0); err != nil {
 		return err
 	}
 	current, err := os.Lstat(root)
 	if err != nil || !os.SameFile(info, current) {
 		return errors.New("package root replaced")
-	}
-	if fmt.Sprintf("%x", scan.digest.Sum(nil)) != a.SHA256 {
-		return errors.New("package SHA-256 mismatch")
-	}
-	var manifest map[string]json.RawMessage
-	var version string
-	if json.Unmarshal(scan.manifest.Bytes(), &manifest) != nil || json.Unmarshal(manifest["version"], &version) != nil || version != a.Version {
-		return errors.New("invalid package.json or unapproved version")
 	}
 	return nil
 }

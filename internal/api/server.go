@@ -279,6 +279,7 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	s.mgmt.SetScheduleService(optionState.scheduleService)
 	s.mgmt.SetPluginModelRefreshHook(optionState.pluginModelRefreshHook)
 	s.mgmt.SetMagpieCatalogHook(optionState.magpieCatalog)
+	s.mgmt.SetMagpieRefreshHook(optionState.magpieRefresh)
 	s.mgmt.SetEnabledPluginsModelRefreshHook(optionState.enabledPluginsModelRefreshHook)
 	if optionState.localPassword != "" {
 		s.mgmt.SetLocalPassword(optionState.localPassword)
@@ -356,6 +357,12 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) Start() error {
 	if s == nil || s.server == nil {
 		return fmt.Errorf("failed to start HTTP server: server not initialized")
+	}
+
+	if s.mgmt != nil {
+		storeCtx, cancelStore := context.WithCancel(context.Background())
+		defer cancelStore()
+		go s.mgmt.MaintainMagpieStore(storeCtx)
 	}
 
 	addr := s.server.Addr

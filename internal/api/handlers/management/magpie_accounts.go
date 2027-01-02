@@ -25,7 +25,7 @@ const magpiePrincipalKey = "cpa.magpie.principal"
 // Bind a turn to the authenticated management key and client, not a field
 // supplied inside the plugin payload. Do not retain the key in the session.
 func setMagpiePrincipal(c *gin.Context, key, ip string) {
-	if strings.Contains(c.FullPath(), "/login-sessions") {
+	if strings.Contains(c.FullPath(), "/login-sessions") || strings.HasPrefix(c.FullPath(), "/v8/management/magpie-store/") {
 		digest := sha256.Sum256([]byte(key + "\x00" + ip))
 		c.Set(magpiePrincipalKey, string(digest[:]))
 	}

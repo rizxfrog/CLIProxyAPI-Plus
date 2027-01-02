@@ -96,6 +96,9 @@ func validateStartupConfig(data []byte, optional bool) (*startupConfig, error) {
 	if errValidate := validateTrustedProxies(cfg.TrustedProxies); errValidate != nil {
 		return nil, errValidate
 	}
+	if errValidate := cfg.Plugins.MagpieUpdates.validate(); errValidate != nil {
+		return nil, errValidate
+	}
 	if errValidate := cfg.AutoCheckin.Validate(); errValidate != nil {
 		return nil, errValidate
 	}

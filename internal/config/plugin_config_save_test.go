@@ -18,6 +18,16 @@ func parseTestPluginConfig(t *testing.T, yamlText string) PluginInstanceConfig {
 	return item
 }
 
+func TestMagpieStoreRequiresManualApproval(t *testing.T) {
+	data := []byte("plugins:\n  magpie-updates: {check: true, auto-install: true}\n")
+	if _, err := ParseConfigBytes(data); err == nil || !strings.Contains(err.Error(), "auto-install") {
+		t.Fatalf("startup allowed unreviewed installs: %v", err)
+	}
+	if err := ValidateV8Config(data); err == nil || !strings.Contains(err.Error(), "auto-install") {
+		t.Fatalf("v8 allowed unreviewed installs: %v", err)
+	}
+}
+
 func TestPluginBunConfigRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	input := []byte(`plugins:

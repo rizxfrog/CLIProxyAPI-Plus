@@ -366,6 +366,7 @@ func (b *Builder) Build() (*Service, error) {
 		}),
 		api.WithPluginModelRefreshHook(service.RefreshPluginModels),
 		api.WithMagpieCatalog(service.MagpieAccountModels),
+		api.WithMagpieRefresh(service.syncPluginModelRuntime),
 		api.WithEnabledPluginsModelRefreshHook(service.RefreshEnabledPluginModels),
 	)
 	return service, nil

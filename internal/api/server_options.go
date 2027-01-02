@@ -33,6 +33,7 @@ type serverOptionConfig struct {
 	configReloadHook               func(context.Context, *config.Config)
 	pluginModelRefreshHook         managementHandlers.PluginModelRefreshFunc
 	magpieCatalog                  managementHandlers.MagpieCatalogFunc
+	magpieRefresh                  func(context.Context)
 	enabledPluginsModelRefreshHook managementHandlers.EnabledPluginsModelRefreshFunc
 	exampleAPIKeySafeMode          bool
 	autoCheckinService             *checkin.Service
@@ -162,6 +163,11 @@ func WithScheduleService(service *schedule.Service) ServerOption {
 	return func(cfg *serverOptionConfig) {
 		cfg.scheduleService = service
 	}
+}
+
+// WithMagpieRefresh reconciles model and executor registrations after a hot store swap.
+func WithMagpieRefresh(hook func(context.Context)) ServerOption {
+	return func(cfg *serverOptionConfig) { cfg.magpieRefresh = hook }
 }
 
 // WithMagpieCatalog exposes only previously committed, non-routable catalogs.

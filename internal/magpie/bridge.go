@@ -28,6 +28,7 @@ type packageSpec struct {
 	Version   string            `json:"version"`
 	Providers map[string]string `json:"providers"`
 	Options   map[string]any    `json:"options"`
+	Locked    bool              `json:"locked,omitempty"`
 }
 
 type descriptor struct {
@@ -37,9 +38,10 @@ type descriptor struct {
 }
 
 type instance struct {
-	id       string
-	priority int
-	approved approval
+	id           string
+	priority     int
+	approved     approval
+	storePackage string
 }
 
 func (i instance) logicalID(js string) string {
@@ -78,7 +80,8 @@ func (b *bridge) candidates(ctx context.Context, cfg *config.Config) []pluginhos
 	if cfg == nil || cfg.Home.Enabled || !cfg.Plugins.Enabled || !cfg.Plugins.Runtimes.Bun.Enabled {
 		return nil
 	}
-	plans, err := b.plans(cfg.Plugins)
+	change, _ := ctx.Value(storeChangeKey{}).(*storeChange)
+	plans, err := b.plans(cfg.Plugins, change)
 	if err != nil {
 		log.WithError(err).Warn("magpie: local runtime authorization rejected")
 		return nil
@@ -99,6 +102,9 @@ func (b *bridge) candidates(ctx context.Context, cfg *config.Config) []pluginhos
 			retained, _ := b.reuse(plan, true)
 			out = append(out, retained...)
 			continue
+		}
+		if change != nil && plan.name == "store:"+change.instance {
+			g.drainDigest = change.drainDigest
 		}
 		b.mu.Lock()
 		if b.groups == nil {
@@ -151,7 +157,7 @@ func (b *bridge) reuse(plan groupPlan, fallback bool) ([]pluginhost.CapabilityCa
 	return nil, false
 }
 
-func (b *bridge) plans(c config.PluginsConfig) (map[string]groupPlan, error) {
+func (b *bridge) plans(c config.PluginsConfig, change *storeChange) (map[string]groupPlan, error) {
 	var ids []string
 	for id, item := range c.Configs {
 		if item.Enabled != nil && *item.Enabled && item.ExternalRuntime() {
@@ -179,21 +185,49 @@ func (b *bridge) plans(c config.PluginsConfig) (map[string]groupPlan, error) {
 	plans := make(map[string]groupPlan)
 	claimed := make(map[string]string)
 	rejected := make(map[string]bool)
+	var locks *storeState
 	for _, id := range ids {
 		item := c.Configs[id]
-		var requested struct {
-			Package   string            `yaml:"package"`
-			Version   string            `yaml:"version"`
-			Group     string            `yaml:"trust-group"`
-			Providers map[string]string `yaml:"providers"`
-			Options   map[string]any    `yaml:"options"`
+		m := instance{id: id, priority: item.Priority}
+		root := p.PackageRoot
+		if IsStoreInstance(item) {
+			if p.Store == nil {
+				continue
+			}
+			if locks == nil {
+				locks, err = p.Store.read()
+				if err != nil {
+					log.Warn("magpie: installation lock unavailable")
+					continue
+				}
+			}
+			release := locks.Installations[id].Current
+			if change != nil && change.instance == id && change.root == p.Store.Root {
+				release = change.next
+			}
+			var ok bool
+			m, ok = p.Store.authorize(id, release)
+			if !ok {
+				continue
+			}
+			m.priority = item.Priority
+			root = p.Store.artifacts()
+		} else {
+			var requested struct {
+				Package   string            `yaml:"package"`
+				Version   string            `yaml:"version"`
+				Group     string            `yaml:"trust-group"`
+				Providers map[string]string `yaml:"providers"`
+				Options   map[string]any    `yaml:"options"`
+			}
+			a, ok := p.Instances[id]
+			if !ok || item.Raw.Decode(&requested) != nil || a.Package != requested.Package || a.Version != requested.Version || a.Group != requested.Group || !maps.Equal(a.Providers, requested.Providers) || !sameOptions(a.Options, requested.Options) {
+				log.WithField("instance", id).Warn("magpie: instance does not match local approval")
+				continue
+			}
+			m.approved = a
 		}
-		a, ok := p.Instances[id]
-		if !ok || item.Raw.Decode(&requested) != nil || a.Package != requested.Package || a.Version != requested.Version || a.Group != requested.Group || !maps.Equal(a.Providers, requested.Providers) || !sameOptions(a.Options, requested.Options) {
-			log.WithField("instance", id).Warn("magpie: instance does not match local approval")
-			continue
-		}
-		m := instance{id: id, priority: item.Priority, approved: a}
+		a := m.approved
 		for js, target := range a.Providers {
 			child := m.logicalID(js)
 			_, configured := c.Configs[child]
@@ -207,7 +241,7 @@ func (b *bridge) plans(c config.PluginsConfig) (map[string]groupPlan, error) {
 			claimed[target] = a.Group
 		}
 		plan := plans[a.Group]
-		plan.name, plan.executable, plan.root = a.Group, p.Executable, p.PackageRoot
+		plan.name, plan.executable, plan.root = a.Group, p.Executable, root
 		plan.members = append(plan.members, m)
 		plans[a.Group] = plan
 	}
@@ -244,6 +278,9 @@ func (g *group) candidatesLocked() []pluginhost.CapabilityCandidate {
 				continue
 			}
 			l := &lease{group: g, id: id, instance: m.id, js: js, provider: m.approved.Providers[js], packageName: m.approved.Package}
+			if m.storePackage != "" {
+				l.packageName = m.storePackage
+			}
 			caps := pluginapi.Capabilities{ModelRegistrar: l}
 			if a := m.approved; a.Accounts {
 				l.caps = g.capabilities[m.id][js]

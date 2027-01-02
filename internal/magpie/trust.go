@@ -18,6 +18,7 @@ type policy struct {
 	Executable  string              `yaml:"executable"`
 	PackageRoot string              `yaml:"package-root"`
 	Instances   map[string]approval `yaml:"instances"`
+	Store       *storePolicy        `yaml:"store,omitempty"`
 
 	requestedExecutable string
 }
@@ -74,7 +75,7 @@ func loadPolicy(path string) (*policy, error) {
 	var p policy
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
-	if dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF || len(p.Instances) == 0 {
+	if dec.Decode(&p) != nil || dec.Decode(new(any)) != io.EOF || len(p.Instances) == 0 && p.Store == nil {
 		return nil, errors.New("expected one deployment policy with approved instances")
 	}
 	if !cleanAbsolute(p.Executable) || !cleanAbsolute(p.PackageRoot) {
@@ -99,23 +100,35 @@ func loadPolicy(path string) (*policy, error) {
 		if !policyID.MatchString(id) || !a.validArtifact() || !policyID.MatchString(a.Group) || len(a.Providers) == 0 {
 			return nil, errors.New("invalid deployment instance approval")
 		}
-		for _, origin := range a.Origins {
-			if !a.Accounts || !validOrigin(origin) {
-				return nil, errors.New("invalid account origin approval")
-			}
+		if err := validateRights(id, a); err != nil {
+			return nil, err
 		}
-		for js, grant := range a.Execution {
-			if !a.Accounts || a.Providers[js] == "" || !grant.valid(a.Origins) {
-				return nil, fmt.Errorf("invalid execution approval for %s", id)
-			}
-		}
-		targets := make(map[string]bool, len(a.Providers))
-		for js, cpa := range a.Providers {
-			if !policyID.MatchString(js) || !policyID.MatchString(cpa) || targets[cpa] {
-				return nil, fmt.Errorf("invalid provider mapping for %s", id)
-			}
-			targets[cpa] = true
+	}
+	if p.Store != nil {
+		if err := p.Store.validate(&p); err != nil {
+			return nil, err
 		}
 	}
 	return &p, nil
+}
+
+func validateRights(id string, a approval) error {
+	for _, origin := range a.Origins {
+		if !a.Accounts || !validOrigin(origin) {
+			return errors.New("invalid account origin approval")
+		}
+	}
+	for js, grant := range a.Execution {
+		if !a.Accounts || a.Providers[js] == "" || !grant.valid(a.Origins) {
+			return fmt.Errorf("invalid execution approval for %s", id)
+		}
+	}
+	targets := make(map[string]bool, len(a.Providers))
+	for js, cpa := range a.Providers {
+		if !policyID.MatchString(js) || !policyID.MatchString(cpa) || targets[cpa] {
+			return fmt.Errorf("invalid provider mapping for %s", id)
+		}
+		targets[cpa] = true
+	}
+	return nil
 }

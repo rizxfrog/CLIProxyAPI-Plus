@@ -136,6 +136,12 @@ func (s *Server) registerManagementV8Routes() {
 	v8.POST("/airjelly/signup/resend", s.mgmt.ResendAirJellySignUpCode)
 
 	v8.GET("/plugin-runtimes", s.mgmt.ListPluginRuntimes)
+	v8.GET("/magpie-store/catalog", s.mgmt.GetMagpieCatalog)
+	v8.PUT("/magpie-store/sources/:id", s.mgmt.SetMagpieSource)
+	v8.POST("/magpie-store/plans", s.mgmt.PreviewMagpieInstallation)
+	v8.POST("/magpie-store/plans/:id/apply", s.mgmt.ApplyMagpieInstallation)
+	v8.GET("/magpie-store/installations", s.mgmt.ListMagpieInstallations)
+	v8.DELETE("/magpie-store/installations/:id", s.mgmt.RemoveMagpieInstallation)
 	v8.GET("/plugins", s.mgmt.ListPlugins)
 	v8.DELETE("/plugins/:id", s.mgmt.DeletePlugin)
 	v8.GET("/plugins/store", s.mgmt.ListPluginStore)
